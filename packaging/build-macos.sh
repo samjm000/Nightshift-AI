@@ -1,4 +1,12 @@
 #!/bin/sh
+# Build "Night Shift AI.app" and a drag-to-Applications DMG on an Apple Silicon Mac.
+#
+#   NIGHTSHIFT_BUILD_PYTHON      Python 3.12+ with pywebview and PyInstaller (default python3)
+#   NIGHTSHIFT_CODESIGN_IDENTITY "Developer ID Application: …" to sign (optional)
+#   NIGHTSHIFT_NOTARY_PROFILE    notarytool keychain profile to notarise (needs the identity)
+#
+# Git, GitHub CLI, Aider, LM Studio or Ollama, the provider CLIs and all model weights stay
+# separate installs; none of them is bundled.
 set -eu
 
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
@@ -12,9 +20,12 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
 python_bin=${NIGHTSHIFT_BUILD_PYTHON:-python3}
 identity=${NIGHTSHIFT_CODESIGN_IDENTITY:-}
 profile=${NIGHTSHIFT_NOTARY_PROFILE:-}
+version=$("$python_bin" -c 'import tomllib; print(tomllib.load(open("'"$root"'/pyproject.toml", "rb"))["project"]["version"])')
+name="Night Shift AI"
 output="$root/dist/macos"
-bundle="$output/NightShift.app"
-archive="$output/NightShift-macOS-arm64.zip"
+bundle="$output/$name.app"
+archive="$output/NightShift-AI-$version-macOS-arm64.zip"
+dmg="$output/NightShift-AI-$version-macOS-arm64.dmg"
 
 if [ -n "$profile" ] && [ -z "$identity" ]; then
     printf 'Notarization requires NIGHTSHIFT_CODESIGN_IDENTITY.\n' >&2
@@ -23,7 +34,20 @@ fi
 
 "$python_bin" -c 'import platform, webview; assert platform.machine() == "arm64"'
 mkdir -p "$output"
-set -- --noconfirm --onedir --windowed --target-arch arm64 --name NightShift \
+rm -rf "$bundle" "$archive" "$dmg"
+
+# The app icon, from the Zz logo.
+iconset="$build/NightShift.iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$root/packaging/icons/icon-1024.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$root/packaging/icons/icon-1024.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$build/NightShift.icns"
+
+set -- --noconfirm --onedir --windowed --target-arch arm64 --name "$name" \
+    --icon "$build/NightShift.icns" \
     --osx-bundle-identifier io.github.samjm000.nightshift \
     --add-data "$root/LICENSE:." \
     --add-data "$root/src/nightshift/webapp/static:nightshift/webapp/static" \
@@ -32,16 +56,32 @@ if [ -n "$identity" ]; then
     set -- "$@" --codesign-identity "$identity"
 fi
 "$python_bin" -m PyInstaller "$@" "$root/packaging/desktop_entry.py"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$bundle/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :NSHumanReadableCopyright string 'Doctors that Code · MIT licence'" \
+    "$bundle/Contents/Info.plist" 2>/dev/null || true
+if [ -n "$identity" ]; then
+    # The plist edit invalidates PyInstaller's signature; sign the finished bundle with the hardened runtime.
+    codesign --force --deep --options runtime --timestamp --sign "$identity" "$bundle"
+fi
 codesign --verify --deep --strict "$bundle"
-"$bundle/Contents/MacOS/NightShift" --help >/dev/null
+"$bundle/Contents/MacOS/$name" --help >/dev/null
 
+# Drag-to-Applications disk image.
+stage="$build/dmg"
+mkdir -p "$stage"
+ditto "$bundle" "$stage/$name.app"
+ln -s /Applications "$stage/Applications"
+hdiutil create -quiet -volname "$name" -srcfolder "$stage" -ov -format UDZO "$dmg"
+if [ -n "$identity" ]; then
+    codesign --force --timestamp --sign "$identity" "$dmg"
+fi
 if [ -n "$profile" ]; then
-    ditto -c -k --sequesterRsrc --keepParent "$bundle" "$build/notarize.zip"
-    xcrun notarytool submit "$build/notarize.zip" --keychain-profile "$profile" --wait
+    xcrun notarytool submit "$dmg" --keychain-profile "$profile" --wait
+    xcrun stapler staple "$dmg"
+    xcrun stapler validate "$dmg"
     xcrun stapler staple "$bundle"
-    xcrun stapler validate "$bundle"
 fi
 
 ditto -c -k --sequesterRsrc --keepParent "$bundle" "$archive"
-du -h "$archive"
-shasum -a 256 "$archive"
+du -h "$dmg" "$archive"
+shasum -a 256 "$dmg" "$archive" | tee "$output/SHA256SUMS.txt"

@@ -20,6 +20,12 @@ case "$1 $2" in
              echo "no pull requests found" >&2; exit 1 ;;
   "pr create") touch "$FAKE_GH_STATE"; echo "https://github.com/me/repo/pull/7" ;;
   "pr edit") echo "https://github.com/me/repo/pull/7" ;;
+  "api --hostname")
+    case "$4 $5" in
+      "user "*) echo '{"id": 42, "login": "night-owl", "name": "Night Owl"}' ;;
+      "--paginate user/repos"*) echo '[{"name": "me/repo", "private": true}]'
+                                echo '[{"name": "me/other", "private": false}]' ;;
+    esac ;;
 esac
 """
 
@@ -94,6 +100,48 @@ class EndOfNightPublishing(unittest.TestCase):
         self.assertEqual(git(self.origin, "rev-list", "--count", "main..nightshift/mon"), "2")
         self.assertIn("pr edit nightshift/mon", self.log.read_text())
         self.assertEqual(self.log.read_text().count("pr create"), 1)
+
+    def test_each_checklist_step_is_pushed_as_it_finishes(self):
+        from nightshift.database import Database
+        from nightshift.reporting import step_lights, task_light
+        from nightshift.supervisor import Supervisor
+        self.cli("project", "publishing", "pull-request")
+        self.cli("task", "add", "Tidy", "--step", "One", "--step", "Two")
+        pushed_during_night = []
+        real = Supervisor.publish_progress
+
+        def watch(supervisor, task):
+            task = real(supervisor, task)
+            pushed_during_night.append(git(self.origin, "rev-list", "--count", "main..nightshift/wed"))
+            return task
+
+        with patch.object(Supervisor, "publish_progress", watch):
+            self.cli("run", "--once", "--branch-name", "wed")
+        self.assertEqual(pushed_during_night, ["1", "2"])
+        task = Database(self.home / "queue.sqlite3").list()[0]
+        self.assertEqual(task_light(task, True), "green")
+        self.assertEqual([step["light"] for step in step_lights(task, True)], ["green", "green"])
+        self.assertEqual(task.report["github"]["pull_request"], "https://github.com/me/repo/pull/7")
+        self.assertEqual(self.log.read_text().count("pr create"), 1)
+        # With publishing off the same work is only amber: it is not on GitHub.
+        self.assertEqual(task_light(task, False), "amber")
+
+    def test_missing_commit_identity_comes_from_the_github_account(self):
+        from nightshift.cli import ensure_identity
+        from nightshift.git_manager import Git
+        from nightshift.process import Runner
+        bare = self.repo.parent / "fresh"
+        git(self.repo.parent, "init", "-q", str(bare))
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}):
+            ensure_identity(Git(Runner(), self.home), bare, self.home)
+        self.assertEqual(git(bare, "config", "--local", "user.name"), "Night Owl")
+        self.assertEqual(git(bare, "config", "--local", "user.email"), "42+night-owl@users.noreply.github.com")
+
+    def test_lists_repositories_for_the_connect_dialog(self):
+        import json
+        code, said = self.cli("project", "github-repos")
+        self.assertEqual(code, 0)
+        self.assertEqual([item["name"] for item in json.loads(said)], ["me/repo", "me/other"])
 
     def test_never_overwrites_github(self):
         self.cli("project", "publishing", "push")

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nightshift-ai"
-version = "0.1.0"
-description = "A local development task runner for cloud and local coding models"
+version = "0.2.0"
+description = "Night Shift AI: your computer works while you sleep. A Doctors that Code project."
 readme = "README.md"
 requires-python = ">=3.12"
 license = {file = "LICENSE"}

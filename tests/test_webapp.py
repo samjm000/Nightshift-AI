@@ -1,5 +1,7 @@
 import contextlib
 import io
+import json
+import sys
 import subprocess
 import tempfile
 import time
@@ -76,7 +78,8 @@ class WindowBridge(unittest.TestCase):
         self.assertEqual([task["status"] for task in state["tasks"]], ["completed", "completed"])
         self.assertTrue(state["handover"]["content"].startswith("# NightShift over"))
         self.assertIn("nightshift/friday-night", state["handover"]["content"])
-        self.assertEqual(git(self.repo, "rev-list", "--count", "main..nightshift/friday-night"), "2")
+        # One commit for the single task, one for each of the note's two checklist steps.
+        self.assertEqual(git(self.repo, "rev-list", "--count", "main..nightshift/friday-night"), "3")
 
     def test_rejects_bad_notes(self):
         self.connect()
@@ -108,6 +111,77 @@ class WindowBridge(unittest.TestCase):
     def test_architect_order(self):
         self.assertTrue(self.api.save_architects([])["ok"])
         self.assertEqual([a["key"] for a in self.api.state()["architects"]], ["mock"])
+
+    def test_lights_dashboard_history_and_share_card(self):
+        self.connect()
+        self.api.add_task("Fix the login bug")
+        self.assertEqual(self.api.state()["tasks"][0]["light"], "grey")
+        self.api.start_night("sat")
+        self.wait_for_run()
+        state = self.api.state()
+        task = state["tasks"][0]
+        # Committed but publishing is off: amber, never green, because GitHub doesn't have it.
+        self.assertEqual((task["light"], task["light_label"]), ("amber", "Done, not yet on GitHub"))
+        dashboard = state["dashboard"]
+        self.assertEqual(dashboard["branch"], "nightshift/sat")
+        self.assertEqual((dashboard["completed"], dashboard["outstanding"]), (1, 0))
+        self.assertEqual(dashboard["latest_commit"], git(self.repo, "rev-parse", "--short=7", "nightshift/sat"))
+        history = self.api.history("model")
+        self.assertEqual(len(history["shifts"]), 1)
+        self.assertEqual(history["compare"][0]["group"], "mock")
+        card = self.api.share_card(history["shifts"][0]["id"])
+        self.assertTrue(card["ok"])
+        shared = json.dumps(card)
+        for private in ("login bug", str(self.repo), "nightshift/sat", git(self.repo, "rev-parse", "nightshift/sat")[:7]):
+            self.assertNotIn(private, shared)
+        self.assertEqual(card["summary"]["completion"], "100%")
+        self.assertIn("Doctors that Code", card["caption"])
+        self.assertFalse(self.api.share_to("example", "text"))
+
+    def test_readiness_from_the_window(self):
+        self.connect()
+        result = self.api.ready()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["ready"])
+        keys = [check["key"] for check in result["checks"]]
+        self.assertIn("project", keys)
+        self.assertIn("architect:mock", keys)
+        # Not ready: the checks still come back in full, with the fixes to offer.
+        with contextlib.redirect_stdout(io.StringIO()):
+            main(["--home", str(self.home), "architect", "queue", "claude"])
+        result = self.api.ready()
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["ready"])
+        failing = {check["key"]: check for check in result["checks"] if check["state"] == "fail"}
+        self.assertIn("validation", failing)
+
+    def test_stop_saves_progress_and_retry_resumes(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            main(["--home", str(self.home), "project", "add", str(self.repo),
+                  "--test", f"{sys.executable} -c 'import time; time.sleep(20)'"])
+        self.api.add_task("Slow task")
+        self.assertFalse(self.api.stop_night()["ok"])
+        self.api.start_night("sun")
+        deadline = time.monotonic() + 30
+        while self.api.state()["tasks"][0]["status"] != "validating":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.1)
+        self.assertTrue(self.api.stop_night()["ok"])
+        self.wait_for_run()
+        self.assertEqual(self.api.last_run["message"], "Stopped. Progress is saved; Retry carries on.")
+        state = self.api.state()
+        self.assertEqual(state["tasks"][0]["status"], "interrupted")
+        self.assertEqual(state["tasks"][0]["light"], "blocked")
+        self.assertTrue(state["selected"]["can_retry"])
+        self.assertIn("Stopped by you", state["handover"]["content"])
+        self.assertEqual(self.api.db.shifts()[0]["status"], "stopped")
+
+    def test_retry_settings_from_the_window(self):
+        self.assertEqual(self.api.state()["retries"], {"attempts": 5, "takeover": 2})
+        self.assertTrue(self.api.set_retries(8, 0)["ok"])
+        self.assertEqual(self.api.state()["retries"], {"attempts": 8, "takeover": 0})
+        self.assertFalse(self.api.set_retries(50, 1)["ok"])
+        self.assertFalse(self.api.set_retries("x", 1)["ok"])
 
     def test_labels(self):
         self.assertEqual(source_label("refs/heads/main"), "main (local)")

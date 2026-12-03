@@ -23,7 +23,16 @@ handoff baseline.
 - The Apple Silicon build script packages Python and Tkinter. Git, Aider, LM
   Studio, cloud CLIs, and model files are separate.
 
-## Verification and open items
+## v0.2.0 (3 December 2026)
+
+Per-step commits and pushes with one draft PR per night, ready-for-tonight checks,
+keep-awake, Stop, traffic-light dashboard, shift records and benchmarks, controlled
+benchmark suites, Share my shift, Ollama, Windows support in the engine, DMG and Windows
+installer scripts, CI and release workflows. See the [roadmap](docs/roadmap.md) for
+status against the specification and the [development ledger](docs/development-ledger.md)
+for what was verified. 84 tests pass on Ubuntu under WSL 2.
+
+## Verification and open items (v0.1)
 
 The most recent deterministic run on Ubuntu under WSL 2 finished with 50
 passes and 2 opt-in live tests skipped.

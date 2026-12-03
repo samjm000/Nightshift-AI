@@ -135,6 +135,8 @@ function render() {
   $("#setupSource").textContent = s.project.connected ? `starts from ${s.project.source}` : "";
   $("#setupValidation").textContent = s.project.validation || "none";
   if (document.activeElement !== $("#publishing")) $("#publishing").value = s.publishing;
+  if (document.activeElement !== $("#attempts")) $("#attempts").value = s.retries.attempts;
+  if (document.activeElement !== $("#takeover")) $("#takeover").value = s.retries.takeover;
   $("#connectBtn").textContent = s.project.connected && !s.demo ? "Change project" : "Connect GitHub";
   $("#modelName").textContent = s.local.model || (s.local.provider === "mock" ? "Mock executor" : "No model");
   $("#modelLed").classList.toggle("on", Boolean(s.local.model));
@@ -153,6 +155,7 @@ function render() {
 
   $("#branchName").placeholder = s.default_branch;
   renderTasks();
+  renderDash();
   renderLedger();
   renderHandover();
   setHtml($("#log"), "log", escapeHtml(s.log || "Nothing has run yet."));
@@ -161,6 +164,11 @@ function render() {
   const busy = Boolean(s.busy);
   $("#startBtn").disabled = busy || !s.project.connected;
   $("#onceBtn").disabled = busy || !s.project.connected;
+  $("#readyBtn").disabled = busy || !s.project.connected;
+  $("#stopBtn").hidden = !s.running;
+  $("#stopBtn").disabled = s.stopping;
+  $("#startBtn").hidden = s.running;
+  $("#awakeHint").textContent = s.keep_awake || "This computer can't be kept awake automatically; turn off sleep for tonight.";
   if (busy) {
     const status = $("#status");
     const label = `<span class="spinner"></span>${escapeHtml(s.busy)}…`;
@@ -205,20 +213,56 @@ function renderTasks() {
   const tasks = state.tasks;
   $("#taskCount").textContent = tasks.length ? String(tasks.length) : "";
   if (!state.selected || !tasks.some(t => t.id === selectedId)) selectedId = state.selected?.id || "";
+  const stepDots = task => task.step_lights.length
+    ? `<span class="lights" aria-hidden="true">${task.step_lights.map(step =>
+        `<i class="${step.light}" title="${escapeHtml(step.label)}: ${escapeHtml(step.description)}"></i>`).join("")}</span>`
+    : "";
+  const steps = task => task.id === selectedId && task.step_lights.length
+    ? `<ul class="steps-list">${task.step_lights.map(step => `
+        <li><span class="light ${step.light}">${escapeHtml(step.label)}</span>
+        <span class="desc">${escapeHtml(step.description)}</span>${step.commit ? `<code>${step.commit}</code>` : ""}</li>`).join("")}</ul>`
+    : "";
   const html = tasks.length ? tasks.map((task, index) => `
     <div class="task ${task.status}${task.id === selectedId ? " selected" : ""}" data-id="${task.id}">
       <span class="num">${index + 1}</span>
       <span class="title">${escapeHtml(task.title)}</span>
       <span class="meta">
+        ${stepDots(task)}
         ${task.steps ? `<span>${task.done}/${task.steps}</span>` : ""}
         ${task.commit ? `<span title="Commit">${task.commit}</span>` : ""}
-        <span class="state ${task.status}">${task.status}</span>
+        <span class="light ${task.light}">${escapeHtml(task.light_label)}</span>
       </span>
-    </div>`).join("")
+    </div>${steps(task)}`).join("")
+    + `<div class="legend">${Object.entries(state.lights).map(([key, label]) =>
+        `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}</div>`
     : `<div class="empty"><svg><use href="#i-list"/></svg><strong>No tasks yet</strong>
        Type one above, or drop a Markdown note anywhere.<br>
        ${state.project.connected ? "" : "Connect a project first, or try the demo in Setup."}</div>`;
   setHtml($("#tasklist"), "tasks", html);
+}
+
+function clock(seconds) {
+  if (seconds == null) return "—";
+  const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60);
+  return h ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m ${String(Math.floor(seconds % 60)).padStart(2, "0")}s`;
+}
+
+function renderDash() {
+  const d = state.dashboard;
+  const tiles = [
+    [d.architect || "—", "Architect"],
+    [d.model || "—", "Local model"],
+    [d.active || (state.running ? "Starting…" : "—"), "Working on"],
+    [clock(d.elapsed_seconds), "Shift time"],
+    [`${d.completed} / ${d.outstanding}`, "Done / to do"],
+    [String(d.retries), "Retries"],
+    [d.pull_request ? `<a data-url="${escapeHtml(d.pull_request)}">${escapeHtml(d.latest_commit || "PR")}</a>`
+      : escapeHtml(d.latest_commit || "—"), d.github_problem ? "Push failed" : "Latest commit", Boolean(d.github_problem)],
+    [String(d.handovers), "Handovers"],
+  ];
+  setHtml($("#dash"), "dash", tiles.map(([value, label, problem], index) =>
+    `<div${problem ? ' class="problem"' : ""} title="${index === 6 && d.github_problem ? escapeHtml(d.github_problem) : ""}">
+      <b>${index === 6 ? value : escapeHtml(value)}</b><span>${label}</span></div>`).join(""));
 }
 
 function renderLedger() {
@@ -291,6 +335,7 @@ async function refresh() {
 /* ---------- tabs ---------- */
 
 function showTab(name) {
+  if (name === "history") renderHistory();
   $$(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === name));
   $$(".pane").forEach(pane => pane.classList.toggle("active", pane.id === `pane-${name}`));
   if (name === "handover") { $("#handoverNew").hidden = true; overDismissed = true; renderPill(); }
@@ -328,15 +373,31 @@ function projectDialog() {
   const connect = $('[data-act="connect"]', modal);
   let found = null;
   let polling = null;
+  let retryAfterSignIn = false;
   validation.value = state.project.validation;
   if (state.project.connected && !state.demo && state.project.name.includes("/")) repo.value = state.project.name;
   setTimeout(() => repo.focus(), 30);
+  const publish = $('[name="publish"]', modal);
+  publish.checked = state.publishing !== "off" || !state.project.connected || state.demo;
+  const suggest = () => api("github_repositories").then(result => {
+    $("#repoSuggestions").innerHTML = (result.repositories || []).map(r =>
+      `<option value="${escapeHtml(r.name)}">${r.private ? "private" : "public"}</option>`).join("");
+  });
+  suggest();
+  let autoSignIn = true;
 
   const listed = result => {
     if (!result.ok) {
       if (result.cancelled) return;
       const auth = /access failed|sign in|authentication|not found/i.test(result.message);
-      notice(modal, auth ? "Couldn't read that repository. If it's private, sign in to GitHub first." : result.message, "error");
+      if (auth && autoSignIn) {
+        // Probably private: start GitHub sign-in straight away, then retry the lookup when it's done.
+        autoSignIn = false;
+        retryAfterSignIn = true;
+        $('[data-act="signin"]', modal).click();
+        return;
+      }
+      notice(modal, auth ? "Couldn't read that repository. Check the name, and that this GitHub account can see it." : result.message, "error");
       return;
     }
     found = result;
@@ -371,6 +432,10 @@ function projectDialog() {
       stopPolling();
       $('[data-part="device"]', modal).hidden = true;
       notice(modal, status.message || "", status.ok === false ? "error" : "ok");
+      if (status.ok !== false) {
+        suggest();
+        if (retryAfterSignIn && repo.value.trim()) { retryAfterSignIn = false; $('[data-act="find"]', modal).click(); }
+      }
     }, 700);
   };
 
@@ -387,6 +452,10 @@ function projectDialog() {
       $('[data-part="install"]', modal).hidden = !result.needs_install;
       notice(modal, result.message, result.ok === false ? "error" : result.account ? "ok" : "");
       if (result.pending) pollSignIn();
+      if (result.account) {
+        suggest();
+        if (retryAfterSignIn && repo.value.trim()) { retryAfterSignIn = false; listed(await busy("Loading branches…", api("inspect_github", repo.value))); }
+      }
     }
     if (action === "copycode") {
       navigator.clipboard?.writeText($('[data-part="code"]', modal).textContent);
@@ -402,7 +471,12 @@ function projectDialog() {
     if (action === "connect" && found) {
       const result = await busy("Connecting…",
         api("connect_project", found.repository, found.protected_branch, branch.value, validation.value));
-      if (result.ok) { closeModal(); say("Project connected."); refresh(); }
+      if (result.ok) {
+        // The ready check confirms the push actually works before the night starts.
+        const mode = publish.checked ? "pull-request" : "off";
+        if (mode !== state.publishing) await api("set_publishing", mode);
+        closeModal(); say("Project connected."); refresh();
+      }
       else notice(modal, result.message, "error");
     }
   });
@@ -445,6 +519,219 @@ function architectDialog() {
   });
 }
 
+/* ---------- ready for tonight ---------- */
+
+let startNight = null;
+
+function checkRows(checks) {
+  const marks = {ok: "✓", warn: "!", fail: "✗"};
+  const fixes = {connect_project: "Connect", github_sign_in: "Sign in to GitHub", detect_model: "Find model",
+    publishing: "Publishing…", architect_sign_in: "Sign in"};
+  return checks.map(check => {
+    const [fix, key] = check.fix.split(":");
+    const label = fixes[fix];
+    const button = label && check.state !== "ok"
+      ? `<button class="btn small" data-fix="${escapeHtml(check.fix)}">${label}</button>` : "<span></span>";
+    return `<div class="check-row ${check.state}"><span class="mark" aria-label="${check.state}">${marks[check.state]}</span>
+      <span class="name">${escapeHtml(check.label)}</span><span class="detail">${escapeHtml(check.detail)}</span>${button}</div>`;
+  }).join("");
+}
+
+async function fixCheck(fix) {
+  const [action, key] = fix.split(":");
+  closeModal();
+  if (action === "connect_project") projectDialog();
+  if (action === "github_sign_in") { projectDialog(); setTimeout(() => $('[data-act="signin"]')?.click(), 60); }
+  if (action === "detect_model" || action === "publishing") showTab("setup");
+  if (action === "architect_sign_in") {
+    if (key) {
+      const result = await api("architect_sign_in", key);
+      say(result.message + (result.command && !result.opened ? ` ${result.command}` : ""), !result.ok);
+    } else showTab("setup");
+  }
+}
+
+async function readyDialog({thenStart}) {
+  const modal = openModal("tpl-ready");
+  const run = async () => {
+    $('[data-part="lead"]', modal).textContent = "Checking sign-ins, GitHub, the model and sleep settings…";
+    $('[data-part="checks"]', modal).innerHTML = "";
+    $('[data-act="start"]', modal).hidden = true;
+    const result = await api("ready", false);
+    if (!result.ok) { $('[data-part="lead"]', modal).textContent = result.message; return; }
+    $('[data-part="checks"]', modal).innerHTML = checkRows(result.checks);
+    // Only warnings that need a decision (a skipped architect, no sleep prevention) hold up the start.
+    const warnings = result.checks.filter(c => c.state === "warn" && (c.key.startsWith("architect") || c.key === "awake")).length;
+    if (result.ready && thenStart && !warnings) { closeModal(); startNight(false); return; }
+    $('[data-part="title"]', modal).textContent = result.ready ? "Ready for tonight" : "Not ready yet";
+    $('[data-part="lead"]', modal).textContent = result.ready
+      ? (warnings ? "NightShift can run. Check the notes marked ! before you go to bed." : "Everything checks out.")
+      : "Fix the items marked ✗ now, so nothing stops the night while you sleep.";
+    $('[data-act="start"]', modal).hidden = !result.ready;
+  };
+  modal.addEventListener("click", event => {
+    const fix = event.target.closest("[data-fix]")?.dataset.fix;
+    if (fix) { fixCheck(fix); return; }
+    const action = event.target.dataset.act;
+    if (action === "close") closeModal();
+    if (action === "recheck") run();
+    if (action === "start") { closeModal(); startNight(false); }
+  });
+  run();
+}
+
+async function readySetup(live) {
+  const list = $("#readyList");
+  list.innerHTML = `<div class="hint">${live ? "Sending each architect a tiny test request. This can take a minute…" : "Checking…"}</div>`;
+  const result = await api("ready", live);
+  list.innerHTML = result.ok ? checkRows(result.checks) : `<div class="hint">${escapeHtml(result.message)}</div>`;
+  list.onclick = event => { const fix = event.target.closest("[data-fix]")?.dataset.fix; if (fix) fixCheck(fix); };
+}
+
+/* ---------- history and sharing ---------- */
+
+async function renderHistory() {
+  const kind = $("#compareKind").value;
+  const data = await api("history", $("#compareBy").value, kind);
+  const shifts = data.shifts.filter(shift => !kind || shift.kind === kind);
+  const compare = data.compare;
+  const pct = value => value === "unavailable" ? "—" : escapeHtml(value);
+  $("#compare").innerHTML = compare.length
+    ? `<table><tr><th>Group</th><th>Shifts</th><th>Completion</th><th>First pass</th><th>Retry rate</th><th>Tokens/s</th><th>Interventions</th><th>Per step</th></tr>${
+      compare.map(row => `<tr><td>${escapeHtml(row.group)}</td><td>${row.shifts}</td>
+        <td>${row.completion_percent ?? "—"}%</td><td>${row.first_pass_percent ?? "—"}%</td>
+        <td>${row.retry_rate_percent ?? "—"}%</td><td>${row.tokens_per_second ?? "—"}</td>
+        <td>${row.corrective_interventions ?? "—"}</td><td>${row.average_successful_subtask_seconds != null ? clock(row.average_successful_subtask_seconds) : "—"}</td></tr>`).join("")}</table>`
+    : `<p class="hint">Finished shifts appear here, grouped for comparison.</p>`;
+  $("#shifts").innerHTML = shifts.length
+    ? `<table><tr><th>Started</th><th>Kind</th><th>Model</th><th>Steps</th><th>Completion</th><th>Duration</th><th>Badges</th><th></th></tr>${
+      shifts.map(shift => {
+        const s = shift.summary;
+        return `<tr><td>${escapeHtml(shift.started.slice(0, 16).replace("T", " "))}</td>
+          <td><span class="kind">${shift.kind === "benchmark" ? `bench · ${escapeHtml(shift.benchmark)}` : escapeHtml(shift.status)}</span></td>
+          <td>${s ? escapeHtml(s.model) : "—"}</td><td>${s ? escapeHtml(s.tasks) : "—"}</td>
+          <td>${s ? pct(s.completion) : "—"}</td><td>${s ? escapeHtml(s.duration) : "—"}</td>
+          <td><span class="badges">${s ? s.badges.map(b => `<span>${escapeHtml(b)}</span>`).join("") : ""}</span></td>
+          <td>${s ? `<button class="btn small" data-share="${shift.id}"><svg><use href="#i-share"/></svg>Share</button>` : ""}</td></tr>`;
+      }).join("")}</table>`
+    : `<div class="empty"><svg><use href="#i-chart"/></svg><strong>No shifts yet</strong>Each run is recorded here with its benchmark results.</div>`;
+}
+
+const SHARE_FIELDS = [
+  ["model", "Local model", true], ["hardware", "Hardware", true], ["architect", "Architect", false],
+  ["duration", "Shift duration", true], ["completion", "Task completion", true], ["tasks", "Steps done", true],
+  ["first_pass", "First-pass success", false], ["retry_rate", "Retry rate", true],
+  ["interventions", "Architect interventions", true], ["tokens_per_second", "Tokens per second", false],
+  ["badges", "Achievement badges", true],
+];
+
+function drawCard(canvas, summary, chosen) {
+  const g = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+  const sky = g.createLinearGradient(0, 0, W, H);
+  sky.addColorStop(0, "#2c2163"); sky.addColorStop(.45, "#191533"); sky.addColorStop(1, "#0f0e18");
+  g.fillStyle = sky; g.fillRect(0, 0, W, H);
+  for (let i = 0; i < 70; i++) {  // a fixed starfield
+    const x = (i * 397) % W, y = (i * 211) % (H * .55);
+    g.fillStyle = `rgba(255,255,255,${.15 + (i % 5) * .1})`; g.fillRect(x, y, i % 3 ? 2 : 3, i % 3 ? 2 : 3);
+  }
+  // The Zz logo
+  g.save(); g.translate(70, 60); g.scale(3.2, 3.2);
+  g.strokeStyle = "#c4bcfb"; g.lineWidth = 2.6; g.lineCap = "round"; g.lineJoin = "round";
+  g.beginPath(); g.moveTo(4.5, 11.5); g.lineTo(17.5, 11.5); g.lineTo(4.5, 25.5); g.lineTo(17.5, 25.5); g.stroke();
+  g.globalAlpha = .7; g.beginPath(); g.moveTo(20, 4.5); g.lineTo(27, 4.5); g.lineTo(20, 12); g.lineTo(27, 12); g.stroke();
+  g.restore();
+  g.fillStyle = "#ececf1"; g.font = "600 52px -apple-system, Segoe UI, sans-serif";
+  g.fillText("Night Shift AI", 190, 118);
+  g.fillStyle = "#9d9daa"; g.font = "26px -apple-system, Segoe UI, sans-serif";
+  g.fillText(summary.kind === "benchmark" ? "Controlled benchmark" : "My computer worked while I slept", 192, 158);
+  // Shrink text to fit its column rather than letting it run into the next one.
+  const fit = (text, width, size, weight, family) => {
+    let px = size;
+    do { g.font = `${weight} ${px}px ${family}`; px -= 2; } while (g.measureText(text).width > width && px > 14);
+    if (g.measureText(text).width > width) {
+      while (text.length > 1 && g.measureText(text + "…").width > width) text = text.slice(0, -1);
+      text += "…";
+    }
+    return text;
+  };
+  const MONO = "ui-monospace, Menlo, Consolas, monospace", SANS = "-apple-system, Segoe UI, sans-serif";
+  const stats = SHARE_FIELDS.filter(([key]) => chosen[key] && !["badges", "model", "hardware", "architect"].includes(key));
+  stats.slice(0, 6).forEach(([key, label], index) => {
+    const x = 70 + (index % 3) * 360, y = 260 + Math.floor(index / 3) * 125;
+    g.fillStyle = "#ffffff";
+    g.fillText(fit(String(summary[key]), 330, 54, 600, MONO), x, y);
+    g.fillStyle = "#9d9daa"; g.font = `22px ${SANS}`;
+    g.fillText(label, x, y + 34);
+  });
+  if (chosen.badges && summary.badges.length) {
+    let x = 70;
+    g.font = `600 20px ${SANS}`;
+    summary.badges.forEach(badge => {
+      const w = g.measureText(badge).width + 28;
+      if (x + w > W - 70) return;
+      g.fillStyle = "rgba(139,124,246,.28)"; g.fillRect(x, 452, w, 38);
+      g.fillStyle = "#e0dbff"; g.fillText(badge, x + 14, 478); x += w + 10;
+    });
+  }
+  const facts = [chosen.model && summary.model, chosen.hardware && summary.hardware,
+    chosen.architect && `Architect: ${summary.architect}`].filter(Boolean);
+  g.fillStyle = "#c4bcfb";
+  facts.slice(-2).forEach((fact, index, shown) =>
+    g.fillText(fit(fact, W - 140, 24, 400, MONO), 70, 552 + index * 32 - (shown.length - 1) * 16));
+  g.fillStyle = "#9d9daa"; g.font = "20px -apple-system, Segoe UI, sans-serif"; g.textAlign = "right";
+  g.fillText("A Doctors that Code project", W - 70, 78);
+  g.textAlign = "left";
+}
+
+async function shareDialog(shiftId) {
+  const result = await api("share_card", shiftId);
+  if (!result.ok) { say(result.message, true); return; }
+  const summary = result.summary;
+  const modal = openModal("tpl-share");
+  const chosen = Object.fromEntries(SHARE_FIELDS.map(([key, , on]) => [key, on]));
+  const caption = $('[name="caption"]', modal);
+  const approve = $('[name="approve"]', modal);
+  const canvas = $('[data-part="card"]', modal);
+  caption.value = result.caption;
+  $('[data-part="fields"]', modal).innerHTML = SHARE_FIELDS.map(([key, label, on]) =>
+    `<label><input type="checkbox" data-field="${key}"${on ? " checked" : ""}> ${escapeHtml(label)}</label>`).join("");
+  const text = () => {
+    const lines = SHARE_FIELDS.filter(([key]) => chosen[key] && key !== "badges")
+      .map(([key, label]) => `${label}: ${summary[key]}`);
+    if (chosen.badges && summary.badges.length) lines.push(`Badges: ${summary.badges.join(", ")}`);
+    return `${caption.value.trim()}\n\n${lines.join("\n")}`;
+  };
+  const redraw = () => {
+    drawCard(canvas, summary, chosen);
+    $$("[data-act]:not([data-act=close])", modal).forEach(button => button.disabled = !approve.checked);
+  };
+  modal.addEventListener("change", event => {
+    if (event.target.dataset.field) { chosen[event.target.dataset.field] = event.target.checked; approve.checked = false; }
+    redraw();
+  });
+  caption.addEventListener("input", () => { approve.checked = false; redraw(); });
+  modal.addEventListener("click", async event => {
+    const button = event.target.closest("[data-act]");
+    if (!button) return;
+    const action = button.dataset.act;
+    if (action === "close") { closeModal(); return; }
+    if (!approve.checked) return;
+    if (action === "copy") { await navigator.clipboard?.writeText(text()); notice(modal, "Copied. Paste it wherever you like.", "ok"); }
+    if (action === "png") {
+      const saved = await api("save_share_image", canvas.toDataURL("image/png"));
+      if (!saved.cancelled) notice(modal, saved.message, saved.ok ? "ok" : "error");
+    }
+    if (action === "site") {
+      await navigator.clipboard?.writeText(text());
+      const opened = await api("share_to", button.dataset.site, text());
+      notice(modal, opened ? "Opened in your browser with the text filled in. Attach the PNG there if you want the card." :
+        "Couldn't open the browser. The text is copied.", opened ? "ok" : "error");
+    }
+  });
+  redraw();
+}
+
 /* ---------- notes ---------- */
 
 async function importFile(file) {
@@ -466,6 +753,13 @@ function wire() {
     {onOk: result => { selectedId = result.task_id || ""; rendered = {}; lastHandover = null; }}));
   $("#detectBtn").addEventListener("click", () => act(api("detect_model", $("#endpoint").value)));
   $("#publishing").addEventListener("change", event => act(api("set_publishing", event.target.value)));
+  const saveRetries = () => {
+    const attempts = Math.min(20, Math.max(1, parseInt($("#attempts").value, 10) || 5));
+    const takeover = Math.min(5, Math.max(0, parseInt($("#takeover").value, 10) || 0));
+    act(api("set_retries", attempts, takeover));
+  };
+  $("#attempts").addEventListener("change", saveRetries);
+  $("#takeover").addEventListener("change", saveRetries);
   document.addEventListener("click", event => {
     const link = event.target.closest("a[data-url]");
     if (link) { event.preventDefault(); api("open_link", link.dataset.url); }
@@ -495,8 +789,30 @@ function wire() {
   });
   const start = onlyNext => act(api("start_night", branchInput.value.replace(/-$/, ""), onlyNext),
     {onOk: () => { sawRun = true; overDismissed = true; }});
-  $("#startBtn").addEventListener("click", () => start(false));
+  startNight = start;
+  $("#startBtn").addEventListener("click", () => readyDialog({thenStart: true}));
   $("#onceBtn").addEventListener("click", () => start(true));
+  $("#readyBtn").addEventListener("click", () => readyDialog({thenStart: false}));
+  $("#stopBtn").addEventListener("click", () => {
+    if (confirm("Stop NightShift? The current step is saved as interrupted, and Retry carries on from it.")) act(api("stop_night"));
+  });
+  $("#readyQuickBtn").addEventListener("click", () => readySetup(false));
+  $("#readyLiveBtn").addEventListener("click", () => readySetup(true));
+  $("#findBtn").addEventListener("click", () => act(api("find_model"), {onOk: result => {
+    if (result.endpoint) { $("#endpoint").value = result.endpoint; }
+  }}));
+  $("#compareBy").addEventListener("change", renderHistory);
+  $("#compareKind").addEventListener("change", renderHistory);
+  $("#exportCsvBtn").addEventListener("click", () => act(api("export_history", "csv")));
+  $("#exportJsonBtn").addEventListener("click", () => act(api("export_history", "json")));
+  $("#deleteHistoryBtn").addEventListener("click", () => {
+    if (confirm("Delete finished tasks, shift records, ledgers and reports from this computer? Queued tasks are kept. This can't be undone."))
+      act(api("delete_history"), {onOk: () => { rendered = {}; renderHistory(); }});
+  });
+  $("#shifts").addEventListener("click", event => {
+    const id = event.target.closest("[data-share]")?.dataset.share;
+    if (id) shareDialog(id);
+  });
 
   // Architect order: drag to reorder, × to remove.
   const list = $("#architects");

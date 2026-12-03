@@ -122,7 +122,9 @@ def render_ledger(task: Task) -> str:
     if attempts:
         lines.extend(["", "## Latest attempt", ""])
         attempt = attempts[-1]
-        lines.append(f"Attempt {attempt['number']}: {attempt.get('outcome', 'in progress')}")
+        by = attempt.get("by", "local")
+        writer = "the local model" if by == "local" else f"written by the architect ({by.split(':', 1)[1]}) after the local model's attempts"
+        lines.append(f"Attempt {attempt['number']}: {attempt.get('outcome', 'in progress')} · {writer}")
         lines.append(attempt["plan"]["summary"][:1000])
         for test in attempt.get("tests", []):
             lines.append(f"- Validation: exit {test['returncode']}" + (" (timeout)" if test["timed_out"] else ""))
@@ -238,7 +240,9 @@ def task_tokens(task: Task) -> dict | None:
 def task_timing(task: Task) -> dict[str, float]:
     """Split a task's active time into executor, validation, and architect (the remainder)."""
     attempts = task.report.get("attempts", [])
-    executor = sum((attempt.get("executor") or {}).get("duration_seconds", 0) for attempt in attempts)
+    # Time the architect spent writing a takeover change counts as architect time, not local model time.
+    executor = sum((attempt.get("executor") or {}).get("duration_seconds", 0) for attempt in attempts
+                   if attempt.get("by", "local") == "local")
     validation = sum(test.get("duration_seconds", 0) for attempt in attempts for test in attempt.get("tests", []))
     total = task.report.get("elapsed_seconds", 0)
     return {"total": total, "executor": executor, "validation": validation,
@@ -333,3 +337,60 @@ def write_handover(output: Path, content: str, finished: str) -> Path:
     atomic_write(path, content)
     atomic_write(output / "handovers" / f"{finished[:19].replace(':', '')}.md", content)
     return path
+
+
+LIGHTS = {"grey": "Queued", "red": "Working", "amber": "Done, not yet on GitHub",
+          "green": "On GitHub", "blocked": "Failed or blocked"}
+
+
+def task_light(task: Task, pushing: bool) -> str:
+    """The dashboard light. Green only when GitHub has the task's last commit, never on a model's say-so."""
+    status = task.status
+    if status in {"failed", "blocked", "interrupted"}:
+        return "blocked"
+    if status in {"planning", "implementing", "validating"}:
+        return "red"
+    if status == "completed":
+        if task.checkpoint:
+            return "amber"
+        commits = task.report.get("commits", [])
+        if pushing and commits and task.report.get("pushed_commit") == commits[-1]:
+            return "green"
+        return "amber"
+    return "grey"
+
+
+def step_lights(task: Task, pushing: bool) -> list[dict]:
+    lights = []
+    active = task.next_step if task.status in {"planning", "implementing", "validating"} else None
+    for index, step in enumerate(task.report.get("steps", []), 1):
+        if step.get("completed_at"):
+            if step.get("commit"):
+                light = "green" if pushing and step.get("pushed") else "amber"
+            else:  # nothing to commit for this step: it is as safe as the task's last push
+                commits = task.report.get("commits", [])
+                light = "green" if pushing and (not commits or task.report.get("pushed_commit") == commits[-1]) \
+                    else "amber"
+        elif index == active:
+            light = "red"
+        elif index == task.next_step and task.status in {"failed", "blocked", "interrupted"}:
+            light = "blocked"
+        else:
+            light = "grey"
+        lights.append({"description": " ".join(step["description"].split())[:200], "light": light,
+                       "commit": (step.get("commit") or "")[:7]})
+    return lights
+
+
+def render_progress(tasks: list[Task], branch: str) -> str:
+    """The draft pull request body while the night is still running."""
+    lines = ["# NightShift in progress", "", f"Branch: `{branch}`",
+             f"Updated: {datetime.now(UTC).isoformat(timespec='minutes').replace('T', ' ')} UTC", "", "## Tasks", ""]
+    for task in tasks:
+        light = task_light(task, True)
+        lines.append(f"- **{LIGHTS[light]}** · {' '.join(task.description.split())}")
+        for step in step_lights(task, True):
+            commit = f" `{step['commit']}`" if step["commit"] else ""
+            lines.append(f"  - {LIGHTS[step['light']]} · {step['description']}{commit}")
+    lines.extend(["", "Opened as a draft by NightShift AI. Nothing is merged automatically."])
+    return redact("\n".join(lines)) + "\n"

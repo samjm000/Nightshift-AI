@@ -21,6 +21,8 @@ def architect_login(settings: ArchitectSettings, home: Path) -> list[str]:
             if profile.resolve() != profile:
                 raise NightShiftError("Use a local, non-symlinked Grok profile directory.", "permission")
             profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                return ["cmd.exe", "/c", f"set GROK_HOME={profile}&& {settings.executable} login"]
             return ["env", f"GROK_HOME={profile}", settings.executable, "login"]
         case _:
             raise NightShiftError("The mock architect is ready without authentication.", "configuration")
@@ -33,12 +35,16 @@ def open_login_terminal(command: str) -> bool:
             "-e", "activate", "-e", "do script item 1 of argv", "-e", "end tell", "-e", "end run",
             command,
         ]
+    elif sys.platform == "win32":
+        # A new console window that stays open after sign-in so any message can be read.
+        args = ["cmd.exe", "/c", "start", "NightShift sign-in", "cmd.exe", "/k", command]
     elif (distribution := os.environ.get("WSL_DISTRO_NAME")) and shutil.which("wt.exe"):
         args = ["wt.exe", "wsl.exe", "--distribution", distribution, "--exec", "sh", "-lc", command]
     elif terminal := shutil.which("x-terminal-emulator"):
         args = [terminal, "-e", "sh", "-lc", command]
     else:
         return False
+    from .process import own_group
     subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+                     stderr=subprocess.DEVNULL, **own_group())
     return True

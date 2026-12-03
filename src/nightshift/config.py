@@ -54,11 +54,20 @@ class ExecutorSettings:
     timeout_seconds: int = 900
     executable: str = "aider"
     args: list[str] = field(default_factory=list)
+    # lmstudio, ollama or openai; detected when the model is found. Ollama needs its own route.
+    server: str = ""
+    # Sampling temperature; negative leaves the model's default.
+    temperature: float = -1.0
+    # Context window in tokens asked of Ollama; 0 uses NightShift's default (16k), not Ollama's 4k.
+    context_window: int = 0
 
 
 @dataclass
 class Execution:
-    max_attempts: int = 3
+    # Attempts the local model gets per step, then how many the architect gets to write the
+    # change itself (0 turns the takeover off) before the step is given up.
+    max_attempts: int = 5
+    architect_takeover: int = 2
     max_tasks_per_run: int = 5
     max_runtime_minutes: int = 360
     auto_commit: bool = True
@@ -79,6 +88,16 @@ class Reporting:
 
 
 @dataclass
+class Benchmarking:
+    # Electricity price per kWh in your currency, and the machine's typical draw while working.
+    # Both 0 means no cost estimate; a measured NVIDIA GPU draw is used where available.
+    tariff_per_kwh: float = 0.0
+    currency: str = "£"
+    machine_watts: float = 0.0
+    badges: bool = True
+
+
+@dataclass
 class Config:
     project: Project = field(default_factory=Project)
     architect: ArchitectSettings = field(default_factory=ArchitectSettings)
@@ -86,6 +105,10 @@ class Config:
     execution: Execution = field(default_factory=Execution)
     validation: Validation = field(default_factory=Validation)
     reporting: Reporting = field(default_factory=Reporting)
+    benchmarking: Benchmarking = field(default_factory=Benchmarking)
+
+
+ZERO_ALLOWED = {"context_window", "architect_takeover"}
 
 
 def invalid(message: str) -> NightShiftError:
@@ -148,6 +171,10 @@ def local_host(host: str | None) -> bool:
 
 def validate_executor(settings: ExecutorSettings) -> None:
     validate_endpoint(settings.base_url)
+    if settings.server not in {"", "lmstudio", "ollama", "openai"}:
+        raise invalid("executor.server must be lmstudio, ollama or openai.")
+    if settings.temperature > 2:
+        raise invalid("executor.temperature must be at most 2.")
     if settings.provider == "aider" and not re.fullmatch(r"[A-Za-z0-9_.:/@+-]+", settings.model):
         raise invalid("Set executor.model to the server's exact model ID.")
 
@@ -166,10 +193,15 @@ def load(path: Path) -> Config:
         if not isinstance(values, dict):
             raise invalid(f"{section} must be a mapping.")
         for key, value in values.items():
+            if key in {item.name for item in fields(target)} and type(getattr(target, key)) is float \
+                    and type(value) is int:
+                value = float(value)
             if key not in {item.name for item in fields(target)} or type(value) is not type(getattr(target, key)):
                 raise invalid(f"Unknown or invalid setting {section}.{key}.")
-            if type(value) is int and value <= 0:
+            if type(value) is int and (value < 0 or (value == 0 and key not in ZERO_ALLOWED)):
                 raise invalid(f"{section}.{key} must be positive.")
+            if type(value) is float and key != "temperature" and value < 0:
+                raise invalid(f"{section}.{key} must not be negative.")
             if isinstance(value, str) and "\0" in value:
                 raise invalid(f"{section}.{key} contains a NUL character.")
             setattr(target, key, value)
@@ -191,6 +223,8 @@ def load(path: Path) -> Config:
             )
             if not valid:
                 raise invalid(f"Invalid setting architect.providers.{name}.{key}.")
+    if config.execution.max_attempts > 20 or config.execution.architect_takeover > 5:
+        raise invalid("Use at most 20 local attempts and 5 architect takeover attempts per step.")
     if config.execution.pull_request and not config.execution.auto_push:
         raise invalid("execution.pull_request needs execution.auto_push: the branch must be pushed first.")
     if config.execution.auto_push and not config.execution.auto_commit:

@@ -23,6 +23,11 @@
     <symbol id="i-retry" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/></symbol>
     <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="7" r="1"/><circle cx="15" cy="7" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="17" r="1"/><circle cx="15" cy="17" r="1"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.4M8.2 13.2l7.6 4.4"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6Z"/></symbol>
     <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9 3h6M10 3v6L4.5 18.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3"/><path d="M7 15h10"/></symbol>
   </defs>
 </svg>
@@ -48,6 +53,7 @@
   <nav class="rail">
     <button class="tab active" data-tab="tasks" title="Tonight"><svg><use href="#i-list"/></svg><span>Tonight</span></button>
     <button class="tab" data-tab="handover" title="Handover"><svg><use href="#i-sunrise"/></svg><span>Handover</span><i class="badge" id="handoverNew" hidden></i></button>
+    <button class="tab" data-tab="history" title="History and benchmarks"><svg><use href="#i-chart"/></svg><span>History</span></button>
     <button class="tab" data-tab="log" title="Log"><svg><use href="#i-terminal"/></svg><span>Log</span></button>
     <div class="rail-spacer"></div>
     <button class="tab" data-tab="setup" title="Setup"><svg><use href="#i-sliders"/></svg><span>Setup</span></button>
@@ -57,6 +63,7 @@
     <main>
       <!-- Tonight -->
       <section class="pane active" id="pane-tasks">
+        <div class="dash" id="dash" aria-label="Tonight at a glance"></div>
         <div class="columns">
           <div class="col list-col">
             <div class="col-head">
@@ -89,14 +96,47 @@
           <label class="branch" title="All of tonight's tasks commit to this one branch">
             <svg><use href="#i-branch"/></svg><span>nightshift/</span><input id="branchName" spellcheck="false">
           </label>
-          <div id="status" class="status">Ready</div>
+          <div id="status" class="status" role="status">Ready</div>
+          <button class="btn ghost" id="readyBtn" title="Check sign-ins, GitHub, the model and sleep settings now"><svg><use href="#i-check"/></svg>Ready check</button>
           <button class="btn" id="onceBtn"><svg><use href="#i-step"/></svg>Run next task</button>
           <button class="btn primary" id="startBtn"><svg><use href="#i-play"/></svg>Start NightShift</button>
+          <button class="btn danger" id="stopBtn" hidden><svg><use href="#i-stop"/></svg>Stop</button>
         </div>
       </section>
 
       <!-- Handover -->
       <section class="pane" id="pane-handover"><div class="page"><div class="doc" id="handover"></div></div></section>
+
+      <!-- History -->
+      <section class="pane" id="pane-history">
+        <div class="page wide">
+          <div class="row page-head">
+            <h1 class="page-title">History</h1>
+            <div class="grow"></div>
+            <button class="btn small" id="exportCsvBtn">Export CSV</button>
+            <button class="btn small" id="exportJsonBtn">Export JSON</button>
+          </div>
+          <p class="hint">Every shift is recorded on this computer only. Controlled benchmarks (<code>nightshift benchmark</code>) replay the same tasks from the same commit, so their results compare fairly.</p>
+          <div class="group">
+            <div class="group-head"><svg><use href="#i-chart"/></svg><div><h3>Compare</h3><p>Average results per group, from finished shifts.</p></div>
+              <div class="grow"></div>
+              <select class="field compact" id="compareBy">
+                <option value="model">Local model</option><option value="quantization">Quantisation</option>
+                <option value="context">Context window</option><option value="architect">Architect</option>
+                <option value="hardware">Hardware</option><option value="combination">Model + architect + hardware</option>
+              </select>
+              <select class="field compact" id="compareKind">
+                <option value="">All shifts</option><option value="benchmark">Controlled benchmarks only</option><option value="shift">Ordinary shifts only</option>
+              </select>
+            </div>
+            <div class="doc flat" id="compare"></div>
+          </div>
+          <div class="group">
+            <div class="group-head"><svg><use href="#i-list"/></svg><div><h3>Shifts</h3><p>Newest first. Share one as an anonymous card.</p></div></div>
+            <div class="doc flat" id="shifts"></div>
+          </div>
+        </div>
+      </section>
 
       <!-- Log -->
       <section class="pane" id="pane-log"><div class="page wide"><pre class="log" id="log"></pre></div></section>
@@ -121,8 +161,26 @@
               </select>
             </div>
             <div class="setting">
+              <div><div class="label">Local model attempts per step</div><div class="hint">How many tries the local model gets, with the architect's repair plan after each failure.</div></div>
+              <input type="number" class="field compact num" id="attempts" min="1" max="20" step="1">
+            </div>
+            <div class="setting">
+              <div><div class="label">Then the architect takes over</div><div class="hint">Attempts where Claude Code or Codex writes the change itself (file edits only, no commands). 0 turns this off. Uses more of your subscription.</div></div>
+              <input type="number" class="field compact num" id="takeover" min="0" max="5" step="1">
+            </div>
+            <div class="setting">
               <div><div class="label">Validation command</div><div class="hint">Runs after every change. Required for real overnight runs.</div></div>
               <code class="value" id="setupValidation">none</code>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="group-head"><svg><use href="#i-check"/></svg><div><h3>Ready for tonight</h3><p>Checks every sign-in, GitHub push access, the local model and sleep settings while you're awake, so nothing waits for you at 3am. A signed-out architect is skipped and the next one leads.</p></div></div>
+            <div id="readyList" class="checks"><div class="hint">Not checked yet.</div></div>
+            <div class="setting end">
+              <span class="hint grow" id="awakeHint"></span>
+              <button class="btn" id="readyQuickBtn">Check now</button>
+              <button class="btn" id="readyLiveBtn" title="Sends each architect one tiny test request. Also triggers any one-time macOS keychain prompt now, not overnight.">Full check</button>
             </div>
           </div>
 
@@ -133,12 +191,22 @@
           </div>
 
           <div class="group">
-            <div class="group-head"><svg><use href="#i-chip"/></svg><div><h3>Local model</h3><p>LM Studio writes the code. Start its server and load one chat model.</p></div></div>
+            <div class="group-head"><svg><use href="#i-chip"/></svg><div><h3>Local model</h3><p>LM Studio or Ollama writes the code. Start it and load one chat model.</p></div></div>
             <div class="setting">
               <div class="grow"><div class="label">Server address</div><input id="endpoint" class="field mono" placeholder="http://127.0.0.1:1234/v1" spellcheck="false"></div>
-              <button class="btn" id="detectBtn">Find &amp; test</button>
+              <button class="btn ghost" id="findBtn" title="Look for LM Studio and Ollama on this computer">Find automatically</button>
+              <button class="btn" id="detectBtn">Test address</button>
             </div>
             <div class="setting"><div class="label">Status</div><div id="modelStatus" class="hint">Mock demo · no model connected</div></div>
+          </div>
+
+          <div class="group">
+            <div class="group-head"><svg><use href="#i-shield"/></svg><div><h3>Privacy</h3><p>NightShift has no account, no server and no telemetry. Logs, ledgers, reports and benchmarks stay on this computer.</p></div></div>
+            <div class="setting"><div class="hint">The providers you choose (Claude, Codex, Antigravity, GitHub) receive what they need for their part of the work, under their own data policies. Your local model receives code from the files it edits. Shared cards leave out repository names, paths, tasks, prompts, usernames and commits.</div></div>
+            <div class="setting">
+              <div><div class="label">Delete local history</div><div class="hint">Finished tasks, shift records, ledgers and reports. Queued tasks are kept.</div></div>
+              <button class="btn danger-ghost" id="deleteHistoryBtn">Delete…</button>
+            </div>
           </div>
         </div>
       </section>
@@ -154,7 +222,8 @@
     <p class="lead">Pick the repository and the branch NightShift starts from. Your branch is never changed.</p>
     <label class="lbl">GitHub repository</label>
     <div class="row">
-      <input class="field" name="repo" placeholder="owner/repository or https://github.com/…" spellcheck="false">
+      <input class="field" name="repo" placeholder="owner/repository or https://github.com/…" spellcheck="false" list="repoSuggestions" autocomplete="off">
+      <datalist id="repoSuggestions"></datalist>
       <button class="btn" data-act="find">Find branches</button>
     </div>
     <div class="hint" style="margin-top:6px">Public repositories need no sign-in.</div>
@@ -181,6 +250,8 @@
     <select class="field" name="branch" disabled><option>Find branches first</option></select>
     <label class="lbl">Validation command <span class="muted">· optional for the demo</span></label>
     <input class="field mono" name="validation" placeholder="e.g. pytest -q" spellcheck="false">
+    <label class="approve" data-part="publish"><input type="checkbox" name="publish" checked>
+      Push each finished step to GitHub and keep one draft pull request for the night (never merged automatically)</label>
     <div class="notice" data-part="notice"></div>
     <div class="actions">
       <button class="btn ghost" data-act="close">Cancel</button>
@@ -218,6 +289,47 @@
       <button class="btn ghost" data-act="close">Close</button>
       <button class="btn primary" data-act="read">Read the handover</button>
     </div>
+  </div>
+</template>
+
+<template id="tpl-ready">
+  <div class="modal wide">
+    <h2 data-part="title">Ready for tonight?</h2>
+    <p class="lead" data-part="lead"></p>
+    <div class="checks" data-part="checks"></div>
+    <div class="actions">
+      <button class="btn ghost" data-act="close">Not now</button>
+      <button class="btn" data-act="recheck">Check again</button>
+      <button class="btn primary" data-act="start" hidden>Start NightShift</button>
+    </div>
+  </div>
+</template>
+
+<template id="tpl-share">
+  <div class="modal wide share">
+    <h2>Share my shift</h2>
+    <p class="lead">Choose what to include, check the preview, then copy it or open a site to post it yourself. Nothing is sent by NightShift.</p>
+    <div class="share-grid">
+      <div>
+        <div class="fields" data-part="fields"></div>
+        <label class="lbl">Caption</label>
+        <textarea class="field" name="caption" rows="3" spellcheck="true"></textarea>
+        <label class="approve"><input type="checkbox" name="approve"> I've checked the preview and want to share it</label>
+      </div>
+      <canvas data-part="card" width="1200" height="630" aria-label="Preview of the share card"></canvas>
+    </div>
+    <div class="notice" data-part="notice"></div>
+    <div class="actions share-actions">
+      <button class="btn ghost" data-act="close">Close</button>
+      <div class="grow"></div>
+      <button class="btn small" data-act="copy" disabled>Copy text</button>
+      <button class="btn small" data-act="png" disabled>Save PNG</button>
+      <button class="btn small" data-act="site" data-site="x" disabled>X</button>
+      <button class="btn small" data-act="site" data-site="bluesky" disabled>Bluesky</button>
+      <button class="btn small" data-act="site" data-site="reddit" disabled>Reddit</button>
+      <button class="btn small" data-act="site" data-site="linkedin" disabled>LinkedIn</button>
+    </div>
+    <p class="hint">Discord, or a site that needs the picture: save the PNG, then attach it to your post.</p>
   </div>
 </template>
 

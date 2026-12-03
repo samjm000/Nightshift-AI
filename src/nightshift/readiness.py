@@ -1,0 +1,225 @@
+"""Ready for tonight? Everything that could otherwise stop a night at 3am, checked while you're awake.
+
+Each check answers ok, warn (the night can run, with a caveat) or fail (fix it first), and
+names the fix the window offers. Nothing here asks for or reads a password or token: sign-in
+state comes from each provider's own status command, and GitHub write access from a dry-run
+push that changes nothing.
+"""
+import json
+import os
+import shutil
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+from uuid import uuid4
+
+from . import hardware, keepawake
+from .config import ARCHITECT_LABELS, Config
+from .errors import NightShiftError
+from .git_manager import Git
+from .github_auth import check_github_account
+from .inference.lmstudio import list_models, model_details, test_model
+from .managed_tools import find_github_cli
+from .process import Runner, redact
+from .providers.base import ArchitectRequest
+from .providers.registry import architect_for
+
+MIN_FREE_GB = 2
+
+
+@dataclass
+class Check:
+    key: str
+    label: str
+    state: str  # ok, warn or fail
+    detail: str
+    fix: str = ""  # an action the window offers, e.g. github_sign_in or architect_sign_in:claude
+
+
+def architect_signed_in(name: str, config: Config, runner: Runner, home: Path, cwd: Path) -> tuple[str, str]:
+    """(state, detail) from the provider's own status command, without a model request."""
+    settings = config.architect.for_provider(name)
+    if not shutil.which(settings.executable):
+        return "fail", f"{ARCHITECT_LABELS[name]} is not installed ({settings.executable} not found)."
+    adapter = architect_for(name, config.architect, runner, home)
+    adapter.check(cwd)
+    if name == "claude":
+        result = runner.run([settings.executable, "auth", "status"], cwd, 15)
+        try:
+            data = json.loads(result.stdout)
+        except ValueError:
+            data = {}
+        if not (result.ok and data.get("loggedIn") is True):
+            return "fail", "Claude Code is signed out."
+        method = data.get("authMethod") or data.get("subscriptionType") or ""
+        return "ok", "Signed in" + (f" ({method})" if isinstance(method, str) and method else "") + "."
+    if name == "codex":
+        result = runner.run([settings.executable, "login", "status"], cwd, 15, env=adapter.environment())
+        if not result.ok:
+            return "fail", "Codex is signed out."
+        mode = "ChatGPT plan" if "chatgpt" in (result.stdout + result.stderr).lower() else "signed in"
+        if "api key" in (result.stdout + result.stderr).lower():
+            return "warn", "Codex uses an API key, which is billed per use, not your plan."
+        return "ok", f"Signed in ({mode})."
+    if name == "agy":
+        adapter.check_permissions()
+    return "warn", "Installed. This tool has no sign-in status command; run the full check to be sure."
+
+
+def live_check(name: str, config: Config, home: Path) -> tuple[str, str]:
+    """One tiny synthetic planning request: proves sign-in, quota and any one-time OS permission prompt."""
+    runner = Runner(monotonic() + 120)
+    adapter = architect_for(name, config.architect, runner, home)
+    started = monotonic()
+    decision = adapter.decide(ArchitectRequest(
+        "Plan to write a one-line greeting in hello.txt for a disposable demo. Return implement.", 1, [], {},
+    ))
+    if decision.status != "implement" or decision.plan is None:
+        return "fail", f"Answered without a plan: {decision.summary[:200]}"
+    return "ok", f"Answered a test request in {monotonic() - started:.0f}s."
+
+
+def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
+    checks: list[Check] = []
+    runner = Runner()
+    project = config.project
+    real_architects = [name for name in config.architect.preferred() if name != "mock"]
+
+    def add(key, label, state, detail, fix=""):
+        checks.append(Check(key, label, state, redact(detail)[:600], fix))
+
+    # Project and Git
+    if not project.repository:
+        add("project", "Project", "fail", "No project connected.", "connect_project")
+    else:
+        try:
+            git = Git(runner, home)
+            repo = git.repository(Path(project.repository), project.protected_branch)
+            add("project", "Project", "ok", f"{repo.name}, starting from {project.source_ref or project.protected_branch}.")
+            if config.execution.auto_commit:
+                try:
+                    git.run(repo, "var", "GIT_AUTHOR_IDENT")
+                    add("git_identity", "Git name and email", "ok", "Set for commits.")
+                except NightShiftError:
+                    add("git_identity", "Git name and email", "fail",
+                        "Commits need a name and email: git config --global user.name / user.email.")
+        except NightShiftError as exc:
+            add("project", "Project", "fail", str(exc), "connect_project")
+    if (real_architects or config.executor.provider != "mock") and not config.validation.commands:
+        add("validation", "Validation command", "fail",
+            "Set the command that checks each change (for example pytest -q).", "connect_project")
+    elif config.validation.commands:
+        add("validation", "Validation command", "ok", " ".join(config.validation.commands[0]))
+
+    # GitHub: signed in, and allowed to push, so the first push at 1am can't be the first time we find out.
+    if config.execution.auto_push and project.repository:
+        try:
+            origin = Git(runner, home).run(Path(project.repository), "remote", "get-url", "origin").strip()
+        except NightShiftError:
+            origin = ""
+        if "github.com" in origin:
+            if find_github_cli(home) is None:
+                add("github", "GitHub sign-in", "fail", "GitHub CLI is not installed.", "github_sign_in")
+            else:
+                try:
+                    account = check_github_account(runner, home)
+                    if account:
+                        add("github", "GitHub sign-in", "ok", f"Signed in as @{account}.")
+                    else:
+                        add("github", "GitHub sign-in", "fail", "Signed out of GitHub.", "github_sign_in")
+                except NightShiftError as exc:
+                    add("github", "GitHub sign-in", "fail", str(exc), "github_sign_in")
+        if origin:
+            try:
+                git = Git(runner, home)
+                source = git.base(Path(project.repository), project.protected_branch)
+                git.run(Path(project.repository), "push", "--dry-run", "--no-verify", "origin",
+                        f"{source}:refs/heads/nightshift/ready-check-{uuid4().hex[:8]}")
+                add("push", "Push access", "ok", "This account can push NightShift branches.")
+            except NightShiftError as exc:
+                add("push", "Push access", "fail", f"A test push was refused: {exc}", "github_sign_in")
+        else:
+            add("push", "Push access", "fail", "The project has no GitHub remote to push to.", "connect_project")
+    elif project.repository:
+        add("push", "Publishing", "warn", "Work stays on this computer: lights stop at amber, not green.",
+            "publishing")
+
+    # Architects, in order. One signed-out architect is skipped for the night, not a reason to stop.
+    with TemporaryDirectory(prefix="nightshift-ready-") as directory:
+        results = []
+        for name in config.architect.preferred():
+            if name == "mock":
+                results.append((name, "ok", "Built-in, for the demo."))
+                continue
+            try:
+                state, detail = architect_signed_in(name, config, runner, home, Path(directory))
+                if live and state != "fail":
+                    state, detail = live_check(name, config, home)
+            except NightShiftError as exc:
+                state, detail = "fail", str(exc)
+            results.append((name, state, detail))
+        usable = [name for name, state, _ in results if state != "fail"]
+        for index, (name, state, detail) in enumerate(results):
+            if state == "fail" and usable:
+                state, detail = "warn", f"{detail} Skipped tonight; {ARCHITECT_LABELS[usable[0]]} leads instead."
+            add(f"architect:{name}", f"{index + 1}. {ARCHITECT_LABELS[name]}", state, detail,
+                "" if name == "mock" else f"architect_sign_in:{name}")
+        if real_architects and not usable:
+            add("architects", "Architects", "fail", "No architect is ready. Sign in to at least one.",
+                "architect_sign_in")
+
+    # Local model: reachable, offering the configured model, and answering a chat message.
+    executor = config.executor
+    if executor.provider == "aider":
+        api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
+        try:
+            if executor.model not in list_models(executor.base_url, api_key):
+                raise NightShiftError(f"{executor.model} is not loaded on {executor.base_url}.", "inference")
+            test_model(executor.base_url, executor.model, api_key)
+            details = model_details(executor.base_url, executor.model, api_key)
+            extra = ", ".join(str(value) for value in (details.get("quantization"),
+                              details.get("context_window") and f"{details['context_window']:,} context") if value)
+            add("model", "Local model", "ok", f"{executor.model} answered" + (f" ({extra})." if extra else "."))
+        except NightShiftError as exc:
+            add("model", "Local model", "fail", str(exc), "detect_model")
+        if not shutil.which(executor.executable):
+            add("aider", "Aider", "fail", "Aider is not installed: pipx install aider-chat.")
+    elif real_architects:
+        add("model", "Local model", "fail", "Choose a local model for a real night.", "detect_model")
+
+    # The computer itself
+    if keepawake.method():
+        add("awake", "Stay awake", "ok", keepawake.describe())
+    else:
+        add("awake", "Stay awake", "warn", "NightShift can't stop this computer sleeping. Turn off sleep "
+            "in your power settings for tonight.")
+    free = shutil.disk_usage(home).free / 1024 ** 3
+    add("disk", "Free space", "ok" if free >= MIN_FREE_GB else "fail", f"{free:.0f} GB free.")
+    memory = hardware.total_memory()
+    if memory:
+        add("memory", "Memory", "ok", f"{memory / 1024 ** 3:.0f} GB installed.")
+    hours = config.execution.max_runtime_minutes / 60
+    takeover = config.execution.architect_takeover
+    can_edit = [name for name in config.architect.preferred() if name in {"claude", "codex", "mock"}]
+    add("window", "Run window", "ok", f"Stops starting new work after {hours:g} hours. Each step gets "
+        f"{config.execution.max_attempts} local attempts"
+        + (f", then up to {takeover} by the architect." if takeover else "; architect takeover is off."))
+    if takeover and real_architects and not [name for name in can_edit if name != "mock"]:
+        add("takeover", "Architect takeover", "warn", "None of your architects can edit files, so a step the "
+            "local model can't finish will fail. Add Claude Code or Codex to take over.", "architect_sign_in")
+    return checks
+
+
+def blocking(checks: list[Check]) -> list[Check]:
+    return [item for item in checks if item.state == "fail"]
+
+
+def unready_architects(checks: list[Check]) -> set[str]:
+    return {item.key.split(":", 1)[1] for item in checks
+            if item.key.startswith("architect:") and item.state in {"fail", "warn"}
+            and "Skipped tonight" in item.detail}
+
+
+def as_json(checks: list[Check]) -> str:
+    return json.dumps([asdict(item) for item in checks])

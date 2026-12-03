@@ -19,13 +19,18 @@ executor:
   timeout_seconds: 900
   executable: aider
   args: [] # e.g. [--edit-format, diff]
+  server: "" # lmstudio, ollama or openai; set by local detect.
+  temperature: -1.0 # Negative keeps the model's default.
+  context_window: 0 # Ollama only: 0 means 16384 (Ollama's own default is far smaller).
 
 execution:
-  max_attempts: 3
+  max_attempts: 5 # Local model attempts per step, each after the architect's repair plan.
+  architect_takeover: 2 # Then Claude Code or Codex writes the change itself (file edits only). 0 = off.
   max_tasks_per_run: 5
   max_runtime_minutes: 360
   auto_commit: true
-  auto_push: false
+  auto_push: false # Push each reviewed step to origin as it is committed.
+  pull_request: false # Keep one draft pull request per night up to date (needs auto_push).
 
 validation:
   commands:
@@ -34,3 +39,9 @@ validation:
 
 reporting:
   output_directory: ./nightshift-reports # Relative to the NightShift data directory.
+
+benchmarking:
+  tariff_per_kwh: 0.0 # Your electricity price per kWh; 0 means no cost estimate.
+  currency: "£"
+  machine_watts: 0.0 # Typical draw while working, for an energy estimate without a measured GPU.
+  badges: true

@@ -1,10 +1,17 @@
 # NightShift AI
 
-NightShift AI queues software development tasks, asks an architect for a bounded plan,
-runs an executor in a Git worktree, validates the changes, and writes a morning
-report. v0.1 targets Apple Silicon Macs with 16 GB of unified memory and runs
-one task at a time. Each run's tasks commit in order to one local overnight
-branch, `nightshift/<date>`, ready to review as a single pull request.
+**Your computer works while you sleep.** A Doctors that Code project, free and open source.
+
+NightShift AI queues software development tasks, asks a premium architect (Claude Code,
+OpenAI Codex or Google Antigravity, through your own subscription) for a bounded plan,
+has a local model in LM Studio or Ollama write the code in a Git worktree, validates
+every change, and writes a morning report with benchmark results. It runs on Apple
+Silicon Macs and Windows 11, one task at a time. Each reviewed step is committed to one
+overnight branch, `nightshift/<date>`, pushed to GitHub straight away, and collected in
+one draft pull request. Nothing is ever merged automatically.
+
+It answers three questions: what did my computer accomplish while I slept, how reliably
+did it accomplish it, and which model and hardware combination works best for my work?
 
 ## Install
 
@@ -53,8 +60,8 @@ disposable project with two checklist items queued for the mock adapters.
    command for real runs in the same dialog. [Pinned GitHub CLI release](https://github.com/cli/cli/releases/tag/v2.106.0)
 2. Under **Architects**, select **Add architect**, sign in and test the provider
    in the dialog, then add it to your list. Drag entries to change their order.
-3. Start the local server in LM Studio 0.4 or newer and load one chat model.
-   Under **Local model**, use **Find & test LM Studio** with the default endpoint
+3. Start the local server in LM Studio 0.4 or newer, or Ollama, and load one chat model.
+   Under **Local model**, use **Find automatically**, or **Test address** with the default endpoint
    `http://127.0.0.1:1234/v1`, or LM Studio's private network address (for example
    `http://192.168.1.20:1234/v1`) when it runs on another machine or on Windows
    while NightShift runs in WSL. Public internet addresses are refused. NightShift
@@ -178,6 +185,47 @@ and talks to the configured loopback endpoint. [Claude CLI documentation](https:
 [Aider options](https://aider.chat/docs/config/options.html),
 [LM Studio endpoint documentation](https://lmstudio.ai/docs/developer/openai-compat).
 
+## Ready for tonight
+
+Nothing NightShift runs may stop and wait for a person in the middle of the night. Before
+a night starts, **Start NightShift** (or `nightshift ready`) checks, while you are awake:
+
+- the project, its Git name and email, and the validation command;
+- GitHub sign-in, and push access, proved with a dry-run push that changes nothing;
+- each architect's sign-in, from the provider's own status command (`nightshift ready
+  --live` or **Full check** also sends each one a tiny test request, which surfaces any
+  one-time macOS keychain prompt now rather than at 3am);
+- that the local model answers a chat message;
+- that the computer can be kept awake, free disk space and memory.
+
+A signed-out architect is skipped for the night and the next one in your order leads;
+only when none is ready does the night refuse to start. Git, ssh and GitHub CLI run
+with every interactive prompt disabled, so a missing credential fails at once and is
+reported instead of hanging. While a night runs NightShift holds off idle sleep
+(`caffeinate` on macOS, the Windows power API, `systemd-inhibit` on Linux) and lets the
+computer sleep again afterwards. NightShift never asks for, reads or stores a password
+or token: every sign-in happens in the provider's own tool.
+
+Connecting a GitHub repository suggests your repositories once you're signed in, starts
+GitHub sign-in by itself when a private repository can't be read, and, if the clone has
+no Git name and email, uses your GitHub name with GitHub's private noreply address.
+
+## The dashboard
+
+| Light | Meaning |
+|---|---|
+| Grey | Queued |
+| Red | Being worked on |
+| Amber | Done and committed, not yet on GitHub (or publishing is off) |
+| Green | Verified, committed and confirmed pushed to GitHub |
+| Flashing red | Failed or blocked (a steady ring when the system asks for reduced motion) |
+
+Every light has a text label. Green comes only from a successful push, never from a model
+saying it is finished. Above the task list: the current architect, local model, active
+task, shift time, done and outstanding work, retries, the latest commit (linked to the
+draft pull request) and architect handovers. **Stop** ends the night safely: the current
+step is saved as interrupted and **Retry** carries on from it.
+
 ## Run and recover
 
 Use a checklist to work through several related changes on one branch.
@@ -191,8 +239,9 @@ nightshift task ledger TASK_ID
 ```
 
 Replace `TASK_ID` with the ID printed by `task add`. Each step gets its
-own validation, review, and attempt budget. NightShift writes a single commit
-after every step succeeds. It updates `~/.nightshift/ledgers/TASK_ID.md`
+own validation, review, and attempt budget. NightShift commits each step as soon as it
+passes validation and review and, with publishing on, pushes it and updates the night's
+draft pull request, so finished steps are safe on GitHub even if a later one fails. It updates `~/.nightshift/ledgers/TASK_ID.md`
 throughout the run and sends the same ledger text to the active architect.
 SQLite holds the execution state, and `nightshift report` can regenerate
 the local Markdown files.
@@ -206,8 +255,17 @@ mock executor.
   task count and runtime remain upper bounds. Validation runs in order and
   stops on the first failure. The retry budget counts the initial executor
   attempt and all repairs.
-- Authentication, usage limits, and transient service failures block the
-  affected task and stop the batch. After resolving a blocker, run
+- **Steps don't give up easily.** The local model gets 5 attempts per step (each after the
+  architect's repair plan). If it still can't pass validation, the architect takes over
+  for up to 2 attempts and writes the change itself: Claude Code with only its Read, Edit
+  and Write tools, or Codex in its workspace-write sandbox with the shell disabled, in the
+  task's worktree. NightShift's scope and validation checks apply to its work exactly as
+  to the local model's. Set both numbers under Setup → Project, or with
+  `nightshift retries --attempts 5 --takeover 2` (0 turns takeover off). Takeovers use more
+  of your subscription and are counted in the morning report.
+- Authentication, usage limits, timeouts and transient service failures hand the
+  task, with its ledger, to the next architect in your order. When none is left the
+  task is blocked and the batch stops. After resolving a blocker, run
   `nightshift task retry TASK_ID` to requeue the task with its remaining
   attempt budget. Use the same command for interrupted work.
 - The next run marks unfinished execution as interrupted and reconciles any
@@ -217,31 +275,109 @@ mock executor.
   plan, command outputs, errors, validation status, and bounded diff.
   `nightshift report` regenerates them from SQLite.
 
-See [architecture and operational limits](docs/architecture.md) and
+See [architecture and operational limits](docs/architecture.md),
+[privacy](docs/privacy.md), the [roadmap](docs/roadmap.md) and
 [release notes](docs/release-notes.md).
 
-## Build a Mac app
+## Benchmarks and history
 
-On an Apple Silicon Mac with Python 3.12 or later:
+Every run is recorded as a shift on this computer: the architects, local model,
+quantisation and context window (as LM Studio or Ollama report them), settings, starting
+commit, hardware, and the results. The morning report opens with a summary such as:
+
+```
+NIGHT SHIFT COMPLETE
+- Duration: 7 hours 42 minutes
+- Architect: Claude Code
+- Local model: gemma-4-12b · Q4_K_M
+- Tasks completed: 8/10
+- First-pass success: 75%
+- Successful GitHub commits: 8 of 8 pushed
+```
+
+followed by reliability, timing and architect-dependency measures, achievement badges,
+the architects' decisions, and recommendations for the next shift. Anything that wasn't
+measured says "unavailable"; nothing is estimated by a model. Badges follow only from
+the recorded numbers. Energy uses the measured NVIDIA GPU draw where `nvidia-smi` is
+available, or `benchmarking.machine_watts` if you set it; set
+`benchmarking.tariff_per_kwh` for a cost estimate.
+
+```sh
+nightshift history                     # past shifts
+nightshift history --compare model     # or quantization, context, architect, hardware, combination
+nightshift history --csv > shifts.csv  # also --json
+nightshift history --delete --yes      # forget finished work, shifts, reports and ledgers
+```
+
+A **controlled benchmark** runs identical tasks from the same commit on a fresh branch each
+time, so results compare fairly across models, quantisations, architects and machines:
+
+```sh
+nightshift task add "Add input validation" --step "Validate the form" --step "Add tests"
+nightshift benchmark save forms        # the queued tasks become the suite, pinned to today's commit
+nightshift benchmark run forms         # repeat after switching model or architect
+nightshift history --kind benchmark --compare model
+```
+
+The History tab shows the same comparisons. **Share** turns any shift into an anonymous
+card (model, hardware, duration, completion, retries, badges; never repository names,
+paths, tasks, prompts, usernames or commits). You choose the fields, check the preview,
+and then copy the text, save a PNG, or open X, Bluesky, Reddit or LinkedIn with the text
+filled in to post it yourself.
+
+## Local models
+
+Click **Find automatically** to look for LM Studio (port 1234) and Ollama (port 11434),
+or enter a server's `/v1` address. Load one chat model first. Ollama runs through Aider's
+native Ollama route with a 16k context window by default (`executor.context_window`),
+because its OpenAI-compatible route silently truncates to Ollama's small default.
+`executor.temperature` sets the sampling temperature.
+
+## Build the apps
+
+Model weights, Git, GitHub CLI, Aider, LM Studio or Ollama and the provider CLIs are never
+bundled; NightShift uses them where they're installed.
+
+**macOS (Apple Silicon)**
 
 ```sh
 python3 -m pip install -e '.[bundle]'
 sh packaging/build-macos.sh
 ```
 
-The build produces `dist/macos/NightShift.app` and a ZIP with Python and
-pywebview included; the window uses the Mac's own WebKit. System Git still runs repo operations. Aider, LM Studio, provider CLIs,
-and model downloads are separate and used only when you configure those features.
-For a distributable release, set `NIGHTSHIFT_CODESIGN_IDENTITY` to your
-Developer ID Application identity and `NIGHTSHIFT_NOTARY_PROFILE` to an
-existing `notarytool` Keychain profile before building. Verify the packaged app
-on a clean Mac before sharing. [PyInstaller macOS signing](https://pyinstaller.org/en/stable/feature-notes.html#macos-binary-code-signing)
+This makes `dist/macos/Night Shift AI.app`, a drag-to-Applications DMG and a ZIP. Set
+`NIGHTSHIFT_CODESIGN_IDENTITY` to a Developer ID Application identity and
+`NIGHTSHIFT_NOTARY_PROFILE` to a `notarytool` Keychain profile to sign and notarise.
+Verify the DMG on a clean Mac before sharing.
+
+**Windows 11**
+
+```powershell
+py -3.12 -m pip install -e .[bundle]
+winget install JRSoftware.InnoSetup
+./packaging/build-windows.ps1
+```
+
+This makes `dist/windows/Night Shift AI/`, a portable ZIP and a setup installer with Start
+menu shortcuts and an uninstaller. It installs per user, with no administrator prompt.
+Set `NIGHTSHIFT_SIGN_CERT` and `NIGHTSHIFT_SIGN_PASSWORD` to sign with a code-signing
+certificate. The window uses Microsoft Edge WebView2, which is part of Windows 11.
+
+**Releases**: pushing a tag such as `v0.2.0` runs `.github/workflows/release.yml`, which
+builds both and attaches them to a draft GitHub Release for you to check and publish.
+Signing runs when the repository has the signing secrets listed in that file.
+
+## Privacy
+
+No account, no server, no telemetry, no automatic uploads. Everything NightShift records
+stays on your computer. The providers you choose receive what they need for their part of
+the work, under their own policies. See [docs/privacy.md](docs/privacy.md).
 
 ## Tests
 
 ```sh
 python -m pip install -e '.[test]'
-python -m pytest -q
+python -m pytest -q   # or: PYTHONPATH=src python -m unittest discover -s tests
 NIGHTSHIFT_LIVE=1 python -m pytest -q -m live -k claude
 NIGHTSHIFT_LIVE=1 NIGHTSHIFT_TEST_MODEL=YOUR_MODEL_ID python -m pytest -q -m live -k aider
 ```

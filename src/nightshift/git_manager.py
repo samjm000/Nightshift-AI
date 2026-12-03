@@ -9,6 +9,13 @@ from .managed_tools import find_github_cli
 from .process import Runner, redact
 from .tasks import Task
 
+# Nothing NightShift runs may stop and wait for a person: no password, passphrase or
+# credential-manager prompt. A missing credential fails at once and is reported instead.
+NO_PROMPTS = {
+    "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_ASKPASS": "", "SSH_ASKPASS": "",
+    "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=20", "GH_PROMPT_DISABLED": "1",
+}
+
 
 def github_repository(value: str) -> tuple[str, str]:
     value = value.strip()
@@ -57,7 +64,7 @@ class Git:
             command.extend(["-c", f"credential.https://github.com.helper=!{shlex.quote(gh)} auth git-credential"])
         result = self.runner.run(
             [*command, *args], cwd, 60,
-            env=credential_environment() | {"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
+            env=credential_environment() | NO_PROMPTS | {"LC_ALL": "C"},
             output_limit=output_limit,
         )
         if not result.ok:
@@ -212,16 +219,22 @@ class Git:
         return set(output.split("\0")[:-1])
 
     @staticmethod
-    def message(task: Task) -> str:
-        title = " ".join(task.description.split())
+    def message(task: Task, step: int | None = None) -> str:
+        steps = task.report.get("steps", [])
+        if step is not None and steps:
+            title = " ".join(steps[step - 1]["description"].split())
+            trailer = f"NightShift task {task.id} · step {step} of {len(steps)}"
+        else:
+            title = " ".join(task.description.split())
+            trailer = f"NightShift task {task.id}"
         title = title if len(title) <= 72 else title[:71].rstrip() + "…"
-        return f"{title}\n\nNightShift task {task.id}"
+        return f"{title}\n\n{trailer}"
 
-    def commit(self, task: Task, path: Path, tree: str) -> str | None:
+    def commit(self, task: Task, path: Path, tree: str, step: int | None = None) -> str | None:
         self.guard(task, path, check_head=False)
         repo, base, branch = Path(task.repository), task.base_commit, self.branch(task)
         head, tip = self.head(path), self.tip(Path(task.repository), branch)
-        message = self.message(task)
+        message = self.message(task, step)
 
         def ours(commit: str) -> bool:
             return (self.run(path, "rev-list", "--parents", "-n", "1", commit).split() == [commit, base]

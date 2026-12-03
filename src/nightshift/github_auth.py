@@ -1,7 +1,6 @@
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import webbrowser
@@ -10,7 +9,7 @@ from time import monotonic
 
 from .errors import NightShiftError
 from .managed_tools import find_github_cli
-from .process import SAFE_ENV, Runner, adapter_failure, redact
+from .process import SAFE_ENV, Runner, adapter_failure, kill_tree, own_group, redact
 
 HOST = "github.com"
 DEVICE_URL = "https://github.com/login/device"
@@ -65,7 +64,7 @@ class GitHubDeviceLogin:
         try:
             self.process = subprocess.Popen(
                 [gh, *LOGIN_ARGS], cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, bufsize=0,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **own_group(),
             )
         except OSError as exc:
             self.git_config.close()
@@ -100,10 +99,7 @@ class GitHubDeviceLogin:
 
     def cancel(self) -> None:
         if self.process.poll() is None:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill_tree(self.process)
             self.process.wait()
         self.stream.close()
         self.git_config.close()
@@ -121,7 +117,52 @@ def open_github_page(url: str) -> bool:
         subprocess.Popen(
             [windows_shell, "-NoProfile", "-NonInteractive", "-Command", f"Start-Process '{url}'"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            **own_group(),
         )
         return True
     return webbrowser.open(url)
+
+
+def github_cli_json(runner: Runner, cwd: Path, *args: str):
+    gh = require_github_cli(cwd)
+    environment = credential_environment() | {"GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"}
+    result = runner.run([gh, *args], cwd, 30, env=environment)
+    if not result.ok:
+        raise adapter_failure(result, "GitHub CLI")
+    import json
+    return json.loads(result.stdout or "null")
+
+
+def list_repositories(runner: Runner, cwd: Path) -> list[dict]:
+    """Repositories the signed-in account can push to, most recently pushed first."""
+    import json
+    gh = require_github_cli(cwd)
+    environment = credential_environment() | {"GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"}
+    result = runner.run([gh, "api", "--hostname", HOST, "--paginate",
+                         "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member",
+                         "--jq", "[.[] | select(.permissions.push) | {name: .full_name, private: .private}]"],
+                        cwd, 30, env=environment)
+    if not result.ok:
+        raise adapter_failure(result, "GitHub CLI")
+    # --paginate with --jq prints one JSON array per page, one after another.
+    decoder, text, position, found = json.JSONDecoder(), result.stdout, 0, []
+    while position < len(text):
+        if text[position].isspace():
+            position += 1
+            continue
+        page, position = decoder.raw_decode(text, position)
+        found.extend(page if isinstance(page, list) else [])
+    return [item for item in found if isinstance(item, dict)
+            and re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", str(item.get("name", "")))][:300]
+
+
+def commit_identity(runner: Runner, cwd: Path) -> tuple[str, str] | None:
+    """A commit name and GitHub's private noreply email for the signed-in account."""
+    data = github_cli_json(runner, cwd, "api", "--hostname", HOST, "user")
+    if not isinstance(data, dict) or not isinstance(data.get("id"), int):
+        return None
+    login = str(data.get("login", ""))
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login):
+        return None
+    name = str(data.get("name") or login).strip()[:100] or login
+    return name, f"{data['id']}+{login}@users.noreply.github.com"

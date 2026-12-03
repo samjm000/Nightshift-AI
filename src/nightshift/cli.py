@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 from collections import Counter
@@ -18,7 +19,7 @@ from .errors import NightShiftError
 from .executors.aider import AiderExecutor
 from .git_manager import Git
 from .github_auth import check_github_account
-from .inference.lmstudio import detect_loaded_model, list_models, test_model
+from .inference.lmstudio import detect_loaded_model, list_models, server_kind, test_model
 from .managed_tools import install_github_cli
 from .process import Runner, redact
 from .publishing import CHOICES as PUBLISH_CHOICES, publish
@@ -28,6 +29,8 @@ from .providers.registry import architect_for
 from .database import timestamp
 from .reporting import (record_overnight, render_handover, render_ledger, render_overnight, write_handover,
                         write_ledger, write_reports)
+from . import benchmarks, hardware, morning, readiness
+from .keepawake import keep_awake
 from .scheduler import run_lock
 from .supervisor import Supervisor
 from .tasks import State
@@ -66,6 +69,7 @@ def parser() -> argparse.ArgumentParser:
         "mode", choices=PUBLISH_CHOICES,
         help="off: keep it local · push: push the branch · pull-request: push and open a draft pull request")
     project.add_parser("github-install", help="Install GitHub CLI privately for NightShift")
+    project.add_parser("github-repos", help="Repositories the signed-in GitHub account can push to, as JSON")
     branches = project.add_parser("branches", help="List branches in the registered clone as JSON")
     branches.add_argument("--fetch", action="store_true", help="Refresh origin's remote-tracking branches first")
     architect = sub.add_parser("architect").add_subparsers(dest="action", required=True)
@@ -95,6 +99,7 @@ def parser() -> argparse.ArgumentParser:
     task.add_parser("show").add_argument("id")
     task.add_parser("ledger", help="Read the live task ledger").add_argument("id")
     task.add_parser("retry", help="Requeue blocked or interrupted work").add_argument("id")
+    task.add_parser("remove", help="Remove a task that isn't running").add_argument("id")
     run = sub.add_parser("run", help="Process pending tasks")
     bounds = run.add_mutually_exclusive_group()
     bounds.add_argument("--once", action="store_true")
@@ -102,6 +107,29 @@ def parser() -> argparse.ArgumentParser:
     bounds.add_argument("--overnight", action="store_true", help="Preflight and run a bounded unattended batch")
     run.add_argument("--branch-name", default="",
                      help="Name of the branch all of this run's tasks commit to (default: nightshift/<date>)")
+    retries = sub.add_parser("retries", help="Show or set attempts per step: local model first, then the architect")
+    retries.add_argument("--attempts", type=int, help="Local model attempts per step (1-20)")
+    retries.add_argument("--takeover", type=int, help="Architect attempts after that (0-5; 0 turns takeover off)")
+    ready = sub.add_parser("ready", help="Check everything a night needs, now, while you're awake")
+    ready.add_argument("--live", action="store_true", help="Also send each architect one tiny test request")
+    ready.add_argument("--json", action="store_true")
+    history = sub.add_parser("history", help="Past shifts and benchmark comparisons, all stored locally")
+    history_mode = history.add_mutually_exclusive_group()
+    history_mode.add_argument("--json", action="store_true", help="Every shift record as JSON")
+    history_mode.add_argument("--csv", action="store_true", help="Benchmark data as CSV")
+    history_mode.add_argument("--compare", choices=sorted(morning.GROUPS), help="Average results per group")
+    history_mode.add_argument("--delete", action="store_true",
+                              help="Delete local history: finished tasks, shift records, reports and ledgers")
+    history.add_argument("--kind", choices=("shift", "benchmark"))
+    bench = sub.add_parser("benchmark", help="Controlled benchmarks: identical tasks from one recorded commit")
+    bench_actions = bench.add_subparsers(dest="action", required=True)
+    bench_actions.add_parser("save", help="Save the queued tasks as a suite, pinned to today's start commit"
+                             ).add_argument("name")
+    bench_run = bench_actions.add_parser("run", help="Run the suite on its own fresh branch")
+    bench_run.add_argument("name")
+    bench_run.add_argument("--overnight", action="store_true", help="With the full readiness check")
+    bench_actions.add_parser("list", help="Saved suites")
+    history.add_argument("--yes", action="store_true", help="Confirm --delete")
     sub.add_parser("status")
     sub.add_parser("report")
     sub.add_parser("log", help="Read recent task timing and execution activity")
@@ -191,6 +219,52 @@ def doctor(config_path: Path) -> int:
     return int(bool(issues))
 
 
+REPORT_FILES = ("handover.md", "morning-report.md", "overnight.log", "benchmarks.csv")
+TASK_FILE = re.compile(r"[0-9a-f]{12}\.(json|md)")
+
+
+def delete_reports(home: Path, reports: Path, kept: set[str]) -> None:
+    """Remove only files NightShift wrote, never whole folders: the report directory is
+    configurable and may be a folder that holds other things too."""
+    def remove(path: Path) -> None:
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+
+    for folder, names in ((reports, REPORT_FILES), (home, ("overnight-runs.log",))):
+        for name in names:
+            remove(folder / name)
+    for folder in (reports, home / "ledgers"):
+        if folder.is_dir() and not folder.is_symlink():
+            for path in folder.iterdir():
+                if TASK_FILE.fullmatch(path.name) and path.stem not in kept:
+                    remove(path)
+    for folder in (reports / "handovers", reports / "shifts"):
+        if folder.is_dir() and not folder.is_symlink():
+            for path in folder.iterdir():
+                if path.suffix in {".md", ".json"}:
+                    remove(path)
+            if not any(folder.iterdir()):
+                folder.rmdir()
+
+
+def ensure_identity(git: Git, repo: Path, home: Path) -> None:
+    """Commits need a name and email. For NightShift's own GitHub clone, borrow the signed-in
+    account's, with GitHub's noreply address, rather than stopping the first night over it."""
+    try:
+        git.run(repo, "var", "GIT_AUTHOR_IDENT")
+        return
+    except NightShiftError:
+        pass
+    try:
+        from .github_auth import commit_identity
+        identity = commit_identity(Runner(), home)
+    except (NightShiftError, ValueError):
+        return
+    if identity:
+        git.run(repo, "config", "--local", "user.name", identity[0])
+        git.run(repo, "config", "--local", "user.email", identity[1])
+
+
 def report_directory(home: Path, config: Config) -> Path:
     path = (home / Path(config.reporting.output_directory).expanduser()).resolve()
     if config.project.repository and path.is_relative_to(Path(config.project.repository)):
@@ -243,6 +317,45 @@ def execute(args: argparse.Namespace) -> int:
     if args.command == "log":
         print(render_overnight(home, db.recent()), end="")
         return 0
+    if args.command == "ready":
+        checks = readiness.check(load(config_path), home, live=args.live)
+        if args.json:
+            print(readiness.as_json(checks))
+        else:
+            for item in checks:
+                mark = {"ok": "✓", "warn": "!", "fail": "✗"}[item.state]
+                print(f"{mark} {item.label}: {item.detail}")
+            print("Ready for tonight." if not readiness.blocking(checks) else "Fix the ✗ items before tonight.")
+        return int(bool(readiness.blocking(checks)))
+    if args.command == "benchmark" and args.action == "list":
+        print(json.dumps(benchmarks.suites(home), indent=2))
+        return 0
+    if args.command == "benchmark" and args.action == "run":
+        with run_lock(home):
+            config = load(config_path)
+            label = benchmarks.enqueue(home, db, config, args.name)
+        print(f"Benchmark {args.name} queued on nightshift/{label}.")
+        return execute(argparse.Namespace(
+            home=args.home, command="run", once=False, max_tasks=None, overnight=args.overnight,
+            branch_name=label, benchmark=args.name))
+    if args.command == "history" and not args.delete:
+        shifts = db.shifts()
+        if args.kind:
+            shifts = [shift for shift in shifts if shift["kind"] == args.kind]
+        if args.csv:
+            print(morning.history_csv(shifts), end="")
+        elif args.json:
+            print(json.dumps(shifts, indent=2))
+        elif args.compare:
+            print(json.dumps(morning.compare(shifts, args.compare, args.kind), indent=2))
+        else:
+            for shift in shifts:
+                metrics = shift["metrics"]
+                print(f"{shift['started_at'][:16].replace('T', ' ')}  {shift['kind']:9}  {shift['status']:8}  "
+                      f"{shift['settings'].get('model', '')[:30]:30}  "
+                      f"{metrics.get('subtasks', {}).get('completed', 0)}/{metrics.get('subtasks', {}).get('assigned', 0)}"
+                      f"  {morning.duration(metrics.get('duration_seconds'))}")
+        return 0
     if args.command == "local" and args.action == "models":
         url = args.url or load(config_path).executor.base_url
         validate_endpoint(url)
@@ -276,8 +389,42 @@ def execute(args: argparse.Namespace) -> int:
     if args.command == "project" and args.action == "github-auth":
         print(json.dumps({"account": check_github_account(Runner(), home)}))
         return 0
+    if args.command == "project" and args.action == "github-repos":
+        from .github_auth import list_repositories
+        print(json.dumps(list_repositories(Runner(), home)))
+        return 0
     with run_lock(home):
         config = load(config_path)
+        if args.command == "retries":
+            execution = config.execution
+            if args.attempts is not None:
+                if not 1 <= args.attempts <= 20:
+                    raise NightShiftError("Use 1 to 20 local attempts.", "configuration")
+                execution.max_attempts = args.attempts
+            if args.takeover is not None:
+                if not 0 <= args.takeover <= 5:
+                    raise NightShiftError("Use 0 to 5 architect takeover attempts.", "configuration")
+                execution.architect_takeover = args.takeover
+            if args.attempts is not None or args.takeover is not None:
+                save(config_path, config)
+            print(f"{execution.max_attempts} local attempts per step, then "
+                  + (f"{execution.architect_takeover} by the architect." if execution.architect_takeover
+                     else "no architect takeover."))
+            return 0
+        if args.command == "benchmark":
+            suite = benchmarks.save_suite(home, db, config, args.name)
+            print(f"Saved suite {args.name}: {len(suite['tasks'])} tasks from {suite['start_commit'][:10]}, "
+                  f"taken off the queue. Run it with: nightshift benchmark run {args.name}")
+            return 0
+        if args.command == "history":
+            if not args.yes:
+                raise NightShiftError("Add --yes to delete local history.", "configuration")
+            kept = {task.id for task in db.list()} - {task.id for task in db.list()
+                                                       if task.status in {State.COMPLETED, State.FAILED, State.BLOCKED}}
+            removed = db.delete_history()
+            delete_reports(home, report_directory(home, config), kept)
+            print(f"Deleted local history ({removed} shift records). Queued tasks were kept.")
+            return 0
         if args.command == "project":
             if args.action == "publishing":
                 config.execution.auto_push = args.mode != "off"
@@ -301,6 +448,7 @@ def execute(args: argparse.Namespace) -> int:
             git = Git(Runner(), home)
             if args.action in {"connect", "inspect"} and not getattr(args, "local", False):
                 repo, branch = git.connect_github(home, args.repository, refresh=args.action == "inspect")
+                ensure_identity(git, repo, home)
             else:
                 branch = getattr(args, "protected_branch", None) or config.project.protected_branch
                 if branch.startswith(("-", "nightshift/")) or not branch:
@@ -338,6 +486,7 @@ def execute(args: argparse.Namespace) -> int:
                 validate_endpoint(config.executor.base_url)
                 api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
                 config.executor.provider = "aider"
+                config.executor.server = server_kind(config.executor.base_url, api_key)
                 config.executor.model = detect_loaded_model(config.executor.base_url, api_key)
                 validate_executor(config.executor)
                 validate_architect_order(config.architect.preferred(), config.executor.provider)
@@ -347,6 +496,9 @@ def execute(args: argparse.Namespace) -> int:
                 return 0
             config.executor.provider = args.provider
             config.executor.model = args.model.strip()
+            if args.provider == "aider":
+                config.executor.server = server_kind(config.executor.base_url,
+                                                     os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY"))
             validate_executor(config.executor)
             validate_architect_order(config.architect.preferred(), config.executor.provider)
             if args.test is not None:
@@ -367,6 +519,10 @@ def execute(args: argparse.Namespace) -> int:
                               steps, base_ref=source, brief=note)
                 write_ledger(home, task)
                 print(task.id)
+            elif args.action == "remove":
+                db.remove(args.id)
+                (home / "ledgers" / f"{args.id}.md").unlink(missing_ok=True)
+                print(f"Removed {args.id}")
             elif args.action == "retry":
                 supervisor = Supervisor(db, config, home)
                 supervisor.recover()
@@ -376,7 +532,8 @@ def execute(args: argparse.Namespace) -> int:
                     raise NightShiftError(f"Task {task.id} cannot be requeued in state {task.status}.")
                 attempts = task.step_attempts
                 can_resume_review = attempts and attempts[-1].get("validated_tree")
-                if len(attempts) >= config.execution.max_attempts and not can_resume_review:
+                if (len(attempts) >= config.execution.max_attempts + config.execution.architect_takeover
+                        and not can_resume_review):
                     raise NightShiftError("Attempt limit exhausted. Inspect the worktree and task report.")
                 report = task.report
                 if error := report.pop("error", None):
@@ -399,13 +556,32 @@ def execute(args: argparse.Namespace) -> int:
                 return 0
             limit = 1 if args.once else min(args.max_tasks or config.execution.max_tasks_per_run,
                                            config.execution.max_tasks_per_run)
-            started, results, stopped = timestamp(), [], ""
+            if getattr(args, "benchmark", None):
+                limit = len(db.list(State.PENDING))
+            started, results, stopped, shift = timestamp(), [], "", None
+            resources = None
             try:
                 if args.overnight:
                     record_overnight(home, f"Starting preflight · up to {limit} tasks · "
                                      f"{config.execution.max_runtime_minutes} minutes")
+                    checks = readiness.check(config, home)
+                    if problems := readiness.blocking(checks):
+                        raise NightShiftError("Not ready for tonight: " + "; ".join(
+                            f"{item.label}: {item.detail}" for item in problems), "configuration")
+                    if skipped := readiness.unready_architects(checks):
+                        supervisor.skip_architects(skipped)
+                        record_overnight(home, "Skipping signed-out architects tonight: " + ", ".join(sorted(skipped)))
                     supervisor.preflight_overnight()
-                results = supervisor.run(limit)
+                benchmark = getattr(args, "benchmark", None)
+                shift = start_shift(db, config, supervisor, home, kind="benchmark" if benchmark else "shift",
+                                    benchmark=benchmark)
+                with keep_awake() as awake, hardware.Sampler() as sampler:
+                    if args.overnight:
+                        record_overnight(home, f"Keeping the computer awake: {awake or 'not supported here'}")
+                    try:
+                        results = supervisor.run(limit)
+                    finally:
+                        resources = sampler.results()
                 for task in results:
                     error = task.report.get("error", {}).get("message")
                     print(redact(f"{task.id}  {task.status}" + (f"  {error}" if error else "")))
@@ -416,20 +592,43 @@ def execute(args: argparse.Namespace) -> int:
                     record_overnight(home, f"Batch ended · {total}/{len(results)} tasks completed")
             except (NightShiftError, OSError, sqlite3.Error, KeyboardInterrupt) as exc:
                 stopped = str(exc) or type(exc).__name__
+                if isinstance(exc, KeyboardInterrupt):
+                    stopped = "Stopped by you."
                 if args.overnight:
                     record_overnight(home, f"Batch stopped · {stopped}")
                 raise
             finally:
                 write_reports(output, db.list())
-                handover = end_of_night(home, db, config, supervisor, output, started, results, stopped)
+                handover = end_of_night(home, db, config, supervisor, output, started, results, stopped,
+                                        shift=shift, resources=resources)
                 print(f"NightShift over. Handover: {handover}")
             return int(any(task.status != State.COMPLETED for task in results)
                        or any(task.checkpoint for task in db.list(State.INTERRUPTED)))
     return 0
 
 
+def start_shift(db: Database, config, supervisor: Supervisor, home: Path, *, kind: str = "shift",
+                benchmark: str | None = None) -> dict:
+    db.close_abandoned_shifts()
+    pending = db.list(State.PENDING)
+    start_commit = None
+    try:
+        git = Git(Runner(), home)
+        repo = Path(config.project.repository)
+        start_commit = git.tip(repo, supervisor.night_branch) or (
+            git.resolve_base(repo, config.project.source_ref) if config.project.source_ref
+            else git.base(repo, config.project.protected_branch))
+    except (NightShiftError, OSError):
+        pass
+    settings = morning.settings_snapshot(config, list(supervisor.architects), pending, start_commit)
+    info = hardware.collect()
+    shift_id = db.start_shift(supervisor.night_branch, settings, info, kind=kind, benchmark=benchmark)
+    return {"id": shift_id, "settings": settings, "hardware": info, "kind": kind}
+
+
 def end_of_night(home: Path, db: Database, config, supervisor: Supervisor, output: Path,
-                 started: str, results: list, stopped: str) -> Path:
+                 started: str, results: list, stopped: str, *, shift: dict | None = None,
+                 resources: dict | None = None) -> Path:
     ran = [db.get(task.id) for task in results]
     branch = supervisor.night_branch
     ahead = None
@@ -450,11 +649,54 @@ def end_of_night(home: Path, db: Database, config, supervisor: Supervisor, outpu
         draft = render_handover(ran, waiting, branch, started, finished, ahead, stopped)
         published = publish(home, Path(config.project.repository), branch, config.project.protected_branch,
                             title, draft, pull_request=config.execution.pull_request)
-    return write_handover(output, render_handover(ran, waiting, branch, started, finished, ahead, stopped,
-                                                  published), finished)
+        # The final push may have landed commits that per-step pushes missed: mark them pushed.
+        if published.pushed:
+            for task in ran:
+                if (commits := task.report.get("commits")) and task.report.get("pushed_commit") != commits[-1]:
+                    report = task.report
+                    report["pushed_commit"] = commits[-1]
+                    for step in report.get("steps", []):
+                        if step.get("commit"):
+                            step["pushed"] = True
+                    if published.pull_request:
+                        report.setdefault("github", {})["pull_request"] = published.pull_request
+                    try:
+                        db.update(task, report=report)
+                    except NightShiftError:
+                        pass
+            ran = [db.get(task.id) for task in ran]
+    content = render_handover(ran, waiting, branch, started, finished, ahead, stopped, published)
+    if shift is not None:
+        from .metrics import shift_metrics
+        metrics = shift_metrics(ran, started, finished, stopped=stopped,
+                                pushing=config.execution.auto_push, resources=resources,
+                                benchmarking=config.benchmarking)
+        pull_request = (published.pull_request if published else "") or next(
+            (task.report.get("github", {}).get("pull_request") for task in ran
+             if task.report.get("github", {}).get("pull_request")), "")
+        links = {"branch": branch, "pull_request": pull_request}
+        status = "stopped" if stopped else "finished"
+        db.finish_shift(shift["id"], status, metrics, [task.id for task in ran], links, finished)
+        summary = morning.render_summary(metrics, shift["settings"], shift["hardware"], shift["kind"])
+        head, marker, rest = content.partition("\n## Tasks")
+        content = f"{head}\n{summary}{marker}{rest}"
+        if decisions := morning.render_decisions(ran):
+            content += "\n" + decisions
+        record = {**next(item for item in db.shifts() if item["id"] == shift["id"])}
+        from .reporting import atomic_write
+        atomic_write(output / "shifts" / f"{shift['id']}.json", json.dumps(redact(record), indent=2) + "\n")
+        atomic_write(output / "benchmarks.csv", morning.history_csv(db.shifts()))
+    return write_handover(output, content, finished)
 
 
 def main(argv: list[str] | None = None) -> int:
+    if sys.platform == "win32":
+        # The window's Stop button sends Ctrl+Break; treat it like Ctrl+C so progress is saved.
+        import signal
+
+        def interrupt(*_):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGBREAK, interrupt)
     args = parser().parse_args(argv)
     try:
         return execute(args)

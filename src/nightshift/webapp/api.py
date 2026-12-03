@@ -4,12 +4,18 @@ Every method is called from the page's JavaScript and returns plain JSON-able da
 Changes go through the same CLI commands as the terminal, in a child process, so a
 run keeps going if the window closes. pywebview calls each method on its own thread.
 """
+import base64
 import json
+import os
 import shlex
+import signal
 import subprocess
+import sys
 import threading
-from datetime import date
+import webbrowser
+from datetime import UTC, date, datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from ..briefs import MAX_BRIEF_BYTES, branch_label, night_branch, validate_brief
 from ..cli import report_directory
@@ -19,11 +25,21 @@ from ..errors import NightShiftError
 from ..github_auth import DEVICE_URL, GitHubDeviceLogin, open_device_page, open_github_page, require_github_cli
 from ..launching import worker_command
 from ..login import architect_login, open_login_terminal
-from ..process import redact
-from ..reporting import render_ledger, render_overnight
+from ..process import own_group, redact
+from .. import keepawake, morning
+from ..metrics import BADGES
+from ..reporting import LIGHTS, render_ledger, render_overnight, step_lights, task_light
 from ..tasks import ACTIVE, State
 
 NOTE_SUFFIXES = {".txt", ".md", ".markdown"}
+CAPTION = "My computer worked while I slept. Powered by Night Shift AI — a Doctors that Code project."
+# Sharing opens the site's own compose page with the text filled in; the user posts it themselves.
+SHARE_URLS = {
+    "x": "https://x.com/intent/post?text={text}",
+    "bluesky": "https://bsky.app/intent/compose?text={text}",
+    "reddit": "https://www.reddit.com/submit?type=TEXT&title={title}&text={text}",
+    "linkedin": "https://www.linkedin.com/feed/?shareActive=true&text={text}",
+}
 
 
 def source_label(ref: str) -> str:
@@ -51,6 +67,8 @@ class Api:
         self.run_started = None
         self.last_run = None
         self.login = None
+        self.process = None
+        self.stopping = False
 
     # ---- workspace and state -------------------------------------------------------
 
@@ -82,11 +100,15 @@ class Api:
                     if path.is_relative_to(projects) and len(path.relative_to(projects).parts) == 2 else "")
             name = "Demo project" if demo else slug or path.name
         tasks = self.db.list() if self.db.path.is_file() else []
+        pushing = config.execution.auto_push
         rows = [{
             "id": task.id, "title": redact(task.description.splitlines()[0]), "status": task.status.value,
             "branch": task.branch, "commit": (task.commit_sha or "")[:7],
             "steps": len(task.report.get("steps", [])),
             "done": sum(bool(step.get("completed_at")) for step in task.report.get("steps", [])),
+            "light": (light := task_light(task, pushing)), "light_label": LIGHTS[light],
+            "step_lights": [{**step, "description": redact(step["description"]), "label": LIGHTS[step["light"]]}
+                            for step in step_lights(task, pushing)],
         } for task in tasks]
         chosen = next((task for task in tasks if task.id == selected), None)
         if chosen is None and tasks:
@@ -109,6 +131,7 @@ class Api:
                       "model": config.executor.model if config.executor.provider == "aider" else "",
                       "provider": config.executor.provider},
             "default_branch": date.today().isoformat(),
+            "retries": {"attempts": config.execution.max_attempts, "takeover": config.execution.architect_takeover},
             "publishing": ("pull-request" if config.execution.pull_request
                            else "push" if config.execution.auto_push else "off"),
             "tasks": rows,
@@ -120,7 +143,47 @@ class Api:
             "handover": handover_info,
             "busy": self.busy,
             "running": bool(self.run_started),
+            "stopping": self.stopping,
             "last_run": self.last_run,
+            "dashboard": self.dashboard(tasks, config),
+            "lights": LIGHTS,
+            "keep_awake": keepawake.describe(),
+        }
+
+    def dashboard(self, tasks: list, config) -> dict:
+        """The live figures for tonight: who is working, on what, and how it's going."""
+        night = [task for task in tasks if task.report.get("branch")]
+        branch = next((task.report["branch"] for task in reversed(night)
+                       if task.status in ACTIVE), night[-1].report["branch"] if night else "")
+        tonight = [task for task in night if task.report.get("branch") == branch]
+        active = next((task for task in tonight if task.status in ACTIVE), None)
+        attempts = [attempt for task in tonight for attempt in task.report.get("attempts", [])]
+        attempted = {(task.id, attempt.get("step")) for task in tonight for attempt in task.report.get("attempts", [])}
+        commits = [commit for task in tonight for commit in task.report.get("commits", [])]
+        started = min((task.report["timeline"][0]["time"] for task in tonight if task.report.get("timeline")),
+                      default=None)
+        elapsed = None
+        if started and self.run_started:
+            elapsed = (datetime.now(UTC) - datetime.fromisoformat(started)).total_seconds()
+        pull_request = next((task.report.get("github", {}).get("pull_request") for task in reversed(tonight)
+                             if task.report.get("github", {}).get("pull_request")), "")
+        architect = (active or (tonight[-1] if tonight else None))
+        return {
+            "branch": branch,
+            "architect": ARCHITECT_LABELS.get(architect.architect, architect.architect) if architect and architect.architect
+            else ARCHITECT_LABELS.get(config.architect.preferred()[0], ""),
+            "model": config.executor.model if config.executor.provider == "aider" else "Mock",
+            "active": redact(active.description.splitlines()[0]) if active else "",
+            "elapsed_seconds": elapsed,
+            "completed": sum(task.status == State.COMPLETED for task in tonight),
+            "outstanding": sum(task.status != State.COMPLETED for task in tasks
+                               if task.status in {State.PENDING, *ACTIVE} or task in tonight),
+            "retries": max(0, len(attempts) - len(attempted)),
+            "latest_commit": commits[-1][:7] if commits else "",
+            "handovers": sum(len(task.report.get("handovers", [])) for task in tonight),
+            "pull_request": pull_request,
+            "github_problem": next((task.report["github"]["problem"] for task in reversed(tonight)
+                                    if task.report.get("github", {}).get("problem")), ""),
         }
 
     # ---- running CLI commands ---------------------------------------------------------
@@ -132,17 +195,38 @@ class Api:
         self.busy = label
         try:
             command, environment = worker_command(self.home, args)
-            result = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
-                                    start_new_session=True)
-            output = (result.stdout + result.stderr).decode(errors="replace").strip()[-300_000:]
-            if result.returncode:
-                return {"ok": False, "message": redact(output[-1400:]) or f"Command exited with {result.returncode}."}
-            return {"ok": True, "message": redact(output)}
+            process = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, **own_group())
+            if args and args[0] == "run":
+                self.process = process
+            stdout, stderr = process.communicate()
+            output = (stdout + stderr).decode(errors="replace").strip()[-300_000:]
+            if process.returncode:
+                return {"ok": False, "message": redact(output[-1400:]) or f"Command exited with {process.returncode}.",
+                        "output": redact(stdout.decode(errors="replace"))}
+            return {"ok": True, "message": redact(output), "output": redact(stdout.decode(errors="replace"))}
         except OSError as exc:
             return {"ok": False, "message": redact(str(exc))}
         finally:
+            self.process = None
             self.busy = ""
             self.lock.release()
+
+    def stop_night(self) -> dict:
+        """Stop safely: the current step is marked interrupted, reports are written, and Retry resumes it."""
+        process = self.process
+        if process is None or process.poll() is not None:
+            return {"ok": False, "message": "Nothing is running."}
+        self.stopping = True
+        try:
+            if sys.platform == "win32":
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                os.killpg(process.pid, signal.SIGINT)
+        except (OSError, ProcessLookupError) as exc:
+            self.stopping = False
+            return {"ok": False, "message": str(exc)}
+        return {"ok": True, "message": "Stopping after saving progress…"}
 
     def start_night(self, branch_name: str = "", only_next: bool = False) -> dict:
         try:
@@ -160,8 +244,11 @@ class Api:
             self.run_started = date.today().isoformat()
             try:
                 self.last_run = self.command(args, "Running the next task" if only_next else "NightShift running")
+                if self.stopping:
+                    self.last_run = {"ok": True, "message": "Stopped. Progress is saved; Retry carries on."}
             finally:
                 self.run_started = None
+                self.stopping = False
 
         threading.Thread(target=work, daemon=True).start()
         return {"ok": True, "message": f"Working on {branch}."}
@@ -238,6 +325,25 @@ class Api:
         if self.login is not None:
             login, self.login = self.login, None
             login.cancel()
+
+    def github_repositories(self) -> dict:
+        """For the connect dialog's suggestions; empty when signed out, never an error."""
+        try:
+            require_github_cli(self.home)
+        except NightShiftError:
+            return {"ok": True, "repositories": []}
+        result = self.command(["project", "github-repos"], "Loading your repositories")
+        try:
+            return {"ok": True, "repositories": json.loads(result["message"]) if result["ok"] else []}
+        except ValueError:
+            return {"ok": True, "repositories": []}
+
+    def set_retries(self, attempts: int, takeover: int) -> dict:
+        try:
+            attempts, takeover = int(attempts), int(takeover)
+        except (TypeError, ValueError):
+            return {"ok": False, "message": "Enter whole numbers."}
+        return self.command(["retries", f"--attempts={attempts}", f"--takeover={takeover}"], "Saving")
 
     def set_publishing(self, mode: str) -> dict:
         return self.command(["project", "publishing", mode], "Saving")
@@ -323,6 +429,108 @@ class Api:
             result["model"] = json.loads(result["message"])["model"]
             result["message"] = f"Connected to {result['model']}."
         return result
+
+    def find_model(self) -> dict:
+        """Look for LM Studio and Ollama on their usual ports, then test the loaded model."""
+        from ..inference.lmstudio import discover
+        found = discover(os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY"))
+        if not found:
+            return {"ok": False, "message": "No LM Studio (port 1234) or Ollama (port 11434) server answered. "
+                                            "Start one and load a model, or enter its address."}
+        last = {}
+        for url in found:
+            last = self.detect_model(url)
+            if last["ok"]:
+                last["endpoint"] = url
+                return last
+        return last
+
+    # ---- readiness ---------------------------------------------------------------------
+
+    def ready(self, live: bool = False) -> dict:
+        """Everything tonight needs, checked now. live sends each architect one tiny request."""
+        result = self.command(["ready", "--json", *(["--live"] if live else [])],
+                              "Checking everything" if live else "Checking tonight's setup")
+        # The check exits non-zero when something needs fixing; its JSON is on stdout either way.
+        lines = result.get("output", "").strip().splitlines()
+        try:
+            checks = json.loads(lines[-1]) if lines else None
+        except ValueError:
+            checks = None
+        if not isinstance(checks, list):
+            return {"ok": False, "message": result["message"]}
+        return {"ok": True, "ready": not any(item["state"] == "fail" for item in checks), "checks": checks}
+
+    def remove_task(self, task_id: str) -> dict:
+        return self.command(["task", "remove", task_id], "Removing task")
+
+    # ---- history and sharing -------------------------------------------------------------
+
+    def history(self, group: str = "model", kind: str = "") -> dict:
+        shifts = self.db.shifts() if self.db.path.is_file() else []
+        rows = []
+        for shift in shifts:
+            metrics = shift["metrics"]
+            rows.append({
+                "id": shift["id"], "kind": shift["kind"], "benchmark": shift.get("benchmark") or "",
+                "status": shift["status"], "started": shift["started_at"],
+                "summary": morning.share_summary(shift) if metrics else None,
+                "branch": shift["branch"], "pull_request": shift["links"].get("pull_request", ""),
+            })
+        return {"shifts": rows, "groups": sorted(morning.GROUPS),
+                "compare": morning.compare(shifts, group if group in morning.GROUPS else "model",
+                                           kind if kind in {"shift", "benchmark"} else None)}
+
+    def share_card(self, shift_id: str) -> dict:
+        shift = next((item for item in self.db.shifts() if item["id"] == shift_id), None)
+        if shift is None or not shift["metrics"]:
+            return {"ok": False, "message": "That shift has no results yet."}
+        return {"ok": True, "summary": morning.share_summary(shift), "caption": CAPTION,
+                "badges": {BADGES[key][0]: BADGES[key][1] for key in shift["metrics"].get("badges", [])}}
+
+    def share_to(self, site: str, text: str) -> bool:
+        """Open the site's compose page with the approved text. Nothing is posted automatically."""
+        if site not in SHARE_URLS or len(text) > 2000:
+            return False
+        url = SHARE_URLS[site].format(text=quote(text), title=quote("My Night Shift AI results"))
+        try:
+            return webbrowser.open(url)
+        except OSError:
+            return False
+
+    def save_share_image(self, data_url: str) -> dict:
+        prefix = "data:image/png;base64,"
+        if not data_url.startswith(prefix) or len(data_url) > 8_000_000:
+            return {"ok": False, "message": "Invalid image."}
+        path = self.save_dialog("nightshift-shift.png")
+        if not path:
+            return {"ok": False, "cancelled": True, "message": ""}
+        Path(path).write_bytes(base64.b64decode(data_url[len(prefix):]))
+        return {"ok": True, "message": f"Saved {Path(path).name}."}
+
+    def export_history(self, kind: str = "csv") -> dict:
+        shifts = self.db.shifts()
+        if not shifts:
+            return {"ok": False, "message": "No shifts recorded yet."}
+        path = self.save_dialog(f"nightshift-history.{'csv' if kind == 'csv' else 'json'}")
+        if not path:
+            return {"ok": False, "cancelled": True, "message": ""}
+        content = morning.history_csv(shifts) if kind == "csv" else json.dumps(redact(shifts), indent=2)
+        Path(path).write_text(content, encoding="utf-8")
+        return {"ok": True, "message": f"Exported {len(shifts)} shifts to {Path(path).name}."}
+
+    def delete_history(self) -> dict:
+        return self.command(["history", "--delete", "--yes"], "Deleting local history")
+
+    def save_dialog(self, filename: str) -> str:
+        if self.window is None:
+            return ""
+        import webview
+        picked = self.window.create_file_dialog(webview.FileDialog.SAVE, directory=str(Path.home()),
+                                                save_filename=filename)
+        if isinstance(picked, (list, tuple)):
+            picked = picked[0] if picked else ""
+        return picked or ""
 
     # ---- demo ------------------------------------------------------------------------
 

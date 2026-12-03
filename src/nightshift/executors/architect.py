@@ -1,0 +1,121 @@
+"""The architect takes over: after the local model has used its attempts, the premium architect
+writes the change itself, so a step doesn't fail for want of a stronger model.
+
+The architect gets file tools only: it can read and edit files in the task's worktree, and
+cannot run commands, use the network or MCP servers. NightShift's own checks still apply
+afterwards: only the plan's files may change, and the user's validation commands decide
+whether the change is accepted.
+"""
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ..config import ArchitectSettings
+from ..git_manager import safe_path
+from ..process import Result, Runner, adapter_failure, require_flags
+from ..providers.base import Plan
+from ..providers.codex import DISABLED as CODEX_DISABLED
+from .base import Executor
+
+TAKEOVER_PROVIDERS = {"claude", "codex", "mock"}
+CLAUDE_FLAGS = ["--print", "--output-format", "--tools", "--strict-mcp-config", "--mcp-config",
+                "--setting-sources", "--permission-mode", "--no-session-persistence", "--disable-slash-commands"]
+
+
+def takeover_prompt(plan: Plan, feedback: dict) -> str:
+    lines = [
+        "You are taking over a coding step that a smaller local model could not get right.",
+        "Make the change yourself by editing files. Edit only the files listed below; do not create, "
+        "rename or delete any other file. Do not try to run commands: the user's validation runs "
+        "afterwards and decides whether the change is accepted.",
+        "", "Files you may edit:", *(f"- {name}" for name in plan.files),
+        "", "What to do:", plan.instructions.strip(),
+    ]
+    tests = [test for test in feedback.get("tests", []) if test.get("returncode") or test.get("timed_out")]
+    if tests:
+        lines += ["", "The last attempt failed validation:"]
+        for test in tests[:3]:
+            output = (test.get("stderr") or test.get("stdout") or "").strip()[-1500:]
+            lines.append(f"$ {' '.join(test.get('argv', []))} (exit {test.get('returncode')})\n{output}")
+    elif (executor := feedback.get("executor")) and executor.get("returncode"):
+        lines += ["", "The last attempt's editor failed:", (executor.get("stderr") or executor.get("stdout") or "")[-1500:]]
+    lines += ["", "When the files are edited, reply with one short sentence describing the change."]
+    return "\n".join(lines)
+
+
+class ClaudeEditor(Executor):
+    def __init__(self, settings: ArchitectSettings, runner: Runner):
+        self.settings = settings
+        self.runner = runner
+        self.feedback: dict = {}
+
+    def implement(self, plan: Plan, worktree: Path) -> Result:
+        for name in plan.files:
+            safe_path(worktree, name)
+        require_flags(self.runner, self.settings.executable, worktree, CLAUDE_FLAGS)
+        result = self.runner.run([
+            self.settings.executable, "--print", "--output-format", "json",
+            # File tools only: no shell, no web, no MCP, no project or user settings, no saved session.
+            "--tools", "Read,Edit,Write", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--setting-sources", "", "--permission-mode", "acceptEdits", "--no-session-persistence",
+            "--disable-slash-commands", *self.settings.args,
+        ], worktree, self.settings.timeout_seconds, input_text=takeover_prompt(plan, self.feedback))
+        if not result.ok:
+            error = adapter_failure(result, "Claude")
+            if error.blocks:
+                raise error
+            return result
+        try:
+            response = json.loads(result.stdout)
+            failed = not isinstance(response, dict) or response.get("is_error")
+        except ValueError:
+            failed = True
+        if failed:
+            return Result(result.argv, 1, result.stdout, result.stderr or "Claude reported an error.",
+                          False, result.duration_seconds)
+        return result
+
+
+class CodexEditor(Executor):
+    """Codex in a workspace-write sandbox with its shell tool disabled, editing through apply_patch."""
+
+    def __init__(self, settings: ArchitectSettings, runner: Runner):
+        self.settings = settings
+        self.runner = runner
+        self.feedback: dict = {}
+
+    def implement(self, plan: Plan, worktree: Path) -> Result:
+        for name in plan.files:
+            safe_path(worktree, name)
+        with TemporaryDirectory(prefix="nightshift-codex-edit-") as directory:
+            runtime = Path(directory)
+            result = self.runner.run([
+                self.settings.executable, "exec", "--sandbox", "workspace-write", "--ephemeral",
+                "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--color", "never",
+                "--config", 'web_search="disabled"', "--config", 'approval_policy="never"',
+                "--config", f"sqlite_home={json.dumps(str(runtime))}",
+                "--config", f"log_dir={json.dumps(str(runtime))}",
+                *(value for feature in CODEX_DISABLED for value in ("--disable", feature)),
+                *self.settings.args, "-",
+            ], worktree, self.settings.timeout_seconds, input_text=takeover_prompt(plan, self.feedback),
+                env={name: os.environ[name] for name in ("CODEX_HOME",) if name in os.environ})
+        if not result.ok:
+            error = adapter_failure(result, "Codex")
+            if error.blocks:
+                raise error
+        return result
+
+
+def editor_for(name: str, settings: ArchitectSettings, runner: Runner) -> Executor | None:
+    """The architect's own editor, or None if this architect can't safely take over."""
+    from .mock import MockExecutor
+    match name:
+        case "claude":
+            return ClaudeEditor(settings.for_provider("claude"), runner)
+        case "codex":
+            return CodexEditor(settings.for_provider("codex"), runner)
+        case "mock":
+            return MockExecutor()
+    return None
+

@@ -3,6 +3,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,29 @@ SECRET_TEXT = re.compile(
 TOKEN = re.compile(r"\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{8,}|github_pat_[\w_]{8,}|AKIA[A-Z0-9]{16})\b")
 PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.S)
 URL_AUTH = re.compile(r"(https?://)[^/\s@]+@", re.I)
+
+
+WINDOWS = sys.platform == "win32"
+SAFE_ENV.update({"USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PATHEXT",
+                 "COMSPEC", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH", "WINDIR"} if WINDOWS else set())
+
+
+def own_group() -> dict:
+    """Popen options that put a child in its own process group, so its whole tree can be stopped."""
+    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+
+
+def kill_tree(process: subprocess.Popen) -> None:
+    """Kill a child and everything it started (the process group on macOS/Linux, the tree on Windows)."""
+    if WINDOWS:
+        if process.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def redact(value):
@@ -80,7 +104,7 @@ class Runner:
             try:
                 process = subprocess.Popen(
                     [str(Path(executable).absolute()), *argv[1:]], cwd=cwd, env=environment,
-                    stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True,
+                    stdin=stdin, stdout=stdout, stderr=stderr, **own_group(),
                 )
             except OSError as exc:
                 raise NightShiftError(f"Cannot start {argv[0]}: {exc}", "permission") from exc
@@ -90,10 +114,7 @@ class Runner:
             except subprocess.TimeoutExpired:
                 timed_out = True
             finally:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                kill_tree(process)
                 process.wait()
             return Result(argv, process.returncode, read_output(stdout, output_limit),
                           read_output(stderr, output_limit), timed_out, monotonic() - started)

@@ -4,9 +4,22 @@ from pathlib import Path
 
 
 def configure_bundle_path() -> None:
-    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+    if not getattr(sys, "frozen", False):
         return
     home = Path.home()
+    if sys.platform == "win32":
+        # Apps started from the Start menu may miss per-user tool folders added after login.
+        local = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+        roaming = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
+        additions = [home / ".local" / "bin", roaming / "npm", local / "Programs" / "Python" / "Scripts",
+                     home / "scoop" / "shims", local / "Microsoft" / "WinGet" / "Links",
+                     Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "GitHub CLI",
+                     Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "Git" / "cmd"]
+        current = [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
+        os.environ["PATH"] = os.pathsep.join(dict.fromkeys([*current, *(str(p) for p in additions if p.is_dir())]))
+        return
+    if sys.platform != "darwin":
+        return
     additions = [home / ".local" / "bin", home / ".grok" / "bin", Path("/opt/homebrew/bin"),
                  Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin")]
     current = [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]

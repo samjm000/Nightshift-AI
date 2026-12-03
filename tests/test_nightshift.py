@@ -56,6 +56,10 @@ class Workspace(unittest.TestCase):
         self.config.project.repository = str(self.repo)
         self.config.validation.commands = [[sys.executable, "-c",
             "from pathlib import Path; assert Path('nightshift-demo.txt').read_text() == 'Demo task\\n'"]]
+        # No real inference server in tests: don't spend seconds probing for one.
+        probe = patch("nightshift.cli.server_kind", return_value="lmstudio")
+        probe.start()
+        self.addCleanup(probe.stop)
 
     def add(self):
         return self.db.add("Demo task", str(self.repo), "main")
@@ -233,7 +237,12 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.COMPLETED)
         self.assertEqual(task.attempts, 2)
         self.assertEqual([step["architect"] for step in task.report["steps"]], ["first", "successor"])
-        self.assertEqual(git(self.repo, "rev-list", "--count", f"main..{self.db.get(item.id).branch}"), "1")
+        # One commit per reviewed step, so finished steps are saved even if a later one fails.
+        branch = self.db.get(item.id).branch
+        self.assertEqual(git(self.repo, "log", "--format=%s", f"main..{branch}").splitlines(),
+                         ["Add example", "Prepare notes"])
+        self.assertIn("step 2 of 2", git(self.repo, "log", "-1", "--format=%b", branch))
+        self.assertEqual(task.report["steps"][0]["commit"], git(self.repo, "rev-parse", f"{branch}~1"))
         self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
         self.assertEqual(Path(task.worktree, "nightshift-demo-2.txt").read_text(), "Add example\n")
         ledger = (self.home / "ledgers" / f"{item.id}.md").read_text()
@@ -276,7 +285,8 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.BLOCKED)
         self.assertEqual(task.next_step, 2)
         self.assertIn("outside the current checklist", task.report["error"]["message"])
-        self.assertEqual(git(self.repo, "branch", "--list", task.branch), "")
+        # The first step was reviewed and committed before the second went wrong; it stays.
+        self.assertEqual(git(self.repo, "log", "--format=%s", f"main..{task.branch}"), "First")
 
     def test_night_tasks_share_one_branch_in_order(self):
         self.config.validation.commands = []
@@ -302,6 +312,7 @@ class Workspace(unittest.TestCase):
                 return super().implement(plan, worktree)
 
         self.config.validation.commands = []
+        self.config.execution.architect_takeover = 0
         self.db.add("Good fix", str(self.repo), "main")
         self.db.add("Broken fix", str(self.repo), "main")
         later = self.db.add("Later fix", str(self.repo), "main")
@@ -372,12 +383,12 @@ class Workspace(unittest.TestCase):
         self.config.validation.commands = []
         real_commit = Git.commit
 
-        def someone_pushes_first(git_manager, task, path, tree):
+        def someone_pushes_first(git_manager, task, path, tree, step=None):
             git(self.repo, "branch", "-f", task.branch, self.base)
             git(self.repo, "commit", "-q", "--allow-empty", "-m", "Elsewhere")
             git(self.repo, "branch", "-f", task.branch, "HEAD")
             git(self.repo, "reset", "-q", "--hard", self.base)
-            return real_commit(git_manager, task, path, tree)
+            return real_commit(git_manager, task, path, tree, step)
 
         self.add()
         with patch.object(Git, "commit", someone_pushes_first):
@@ -433,10 +444,11 @@ class Workspace(unittest.TestCase):
         class Broken(MockExecutor):
             def implement(self, plan, worktree):
                 return Result(["mock"], 9, "", "broken", False, 0)
+        self.config.execution.architect_takeover = 0
         self.add()
         task = self.run_one(executor=Broken())
         self.assertEqual(task.status, State.FAILED)
-        self.assertEqual(task.attempts, 3)
+        self.assertEqual(task.attempts, 5)
         self.assertEqual(task.report["attempts"][-1]["executor"]["returncode"], 9)
         self.assertIsNone(task.commit_sha)
 
@@ -445,9 +457,81 @@ class Workspace(unittest.TestCase):
         self.add()
         task = self.run_one()
         self.assertEqual(task.status, State.FAILED)
-        self.assertEqual(task.attempts, self.config.execution.max_attempts)
+        # Five local attempts, then two by the architect: still bounded when nothing can pass.
+        self.assertEqual(task.attempts, 7)
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]],
+                         ["local"] * 5 + ["architect:mock"] * 2)
         self.assertTrue(all(attempt["tests"][0]["returncode"] == 7 for attempt in task.report["attempts"]))
         self.assertEqual(git(self.repo, "branch", "--list", task.branch), "")
+
+    def test_architect_takes_over_after_the_local_model_runs_out_of_attempts(self):
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["aider"], 1, "", "could not apply edit", False, 0)
+
+        class ArchitectEditor(MockExecutor):
+            seen = {}
+
+            def implement(self, plan, worktree):
+                ArchitectEditor.seen = self.feedback
+                return super().implement(plan, worktree)
+
+        editor = ArchitectEditor()
+        self.config.execution.max_attempts = 2
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(executor=Broken(), editors={"mock": editor})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]],
+                         ["local", "local", "architect:mock"])
+        self.assertEqual(ArchitectEditor.seen["executor"]["stderr"], "could not apply edit")
+        self.assertIsNotNone(task.commit_sha)
+        self.assertIn("written by the architect", (self.home / "ledgers" / f"{task.id}.md").read_text())
+        from nightshift.metrics import shift_metrics
+        metrics = shift_metrics([task], task.created_at, task.updated_at)
+        self.assertEqual(metrics["architect_takeovers"], 1)
+        self.assertNotIn("autonomous", metrics["badges"])
+        self.assertIn("comeback", metrics["badges"])
+
+    def test_takeover_needs_an_architect_that_can_edit_files(self):
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["aider"], 1, "", "nope", False, 0)
+
+        class PlanOnly(MockArchitect):
+            pass
+
+        self.config.execution.max_attempts = 1
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(executor=Broken(), architects=[ArchitectConnection("agy", PlanOnly())],
+                            editors={"agy": None})
+        self.assertEqual(task.status, State.FAILED)
+        self.assertIn("can't take over", task.report["error"]["message"])
+
+    def test_claude_takeover_gets_file_tools_only_in_the_worktree(self):
+        from nightshift.executors.architect import ClaudeEditor
+        settings = Config().architect.for_provider("claude")
+        runner = Runner()
+        editor = ClaudeEditor(settings, runner)
+        editor.feedback = {"tests": [{"argv": ["pytest"], "returncode": 1, "stdout": "1 failed", "stderr": "",
+                                      "timed_out": False}]}
+        response = Result(["claude"], 0, json.dumps({"is_error": False, "result": "Done."}), "", False, 3)
+        with (tempfile.TemporaryDirectory() as directory, patch("nightshift.executors.architect.require_flags"),
+              patch.object(runner, "run", return_value=response) as run):
+            outcome = editor.implement(Plan("Fix", "Fix the parser", ["src/parse.py"]), Path(directory))
+        self.assertTrue(outcome.ok)
+        argv, cwd, _ = run.call_args.args
+        self.assertEqual(cwd, Path(directory))
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Edit,Write")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
+        prompt = run.call_args.kwargs["input_text"]
+        self.assertIn("- src/parse.py", prompt)
+        self.assertIn("1 failed", prompt)
+        error = Result(["claude"], 0, json.dumps({"is_error": True}), "", False, 1)
+        with (tempfile.TemporaryDirectory() as directory, patch("nightshift.executors.architect.require_flags"),
+              patch.object(runner, "run", return_value=error)):
+            self.assertFalse(editor.implement(Plan("Fix", "Fix", ["a.py"]), Path(directory)).ok)
 
     def test_repair_receives_failure_and_can_complete(self):
         class RepairingArchitect(MockArchitect):
@@ -491,6 +575,28 @@ class Workspace(unittest.TestCase):
         self.assertEqual(recovered.status, State.COMPLETED)
         self.assertEqual(recovered.commit_sha, commit)
         self.assertEqual(git(self.repo, "rev-list", "--count", f"main..{branch}"), "1")
+
+    def test_crash_after_a_step_commit_resumes_the_next_step(self):
+        self.config.validation.commands = []
+        self.db.add("Batch", str(self.repo), "main", ["First", "Second"])
+        real_commit = Git.commit
+
+        def crash_after_first_step(git_manager, task, path, tree, step=None):
+            commit = real_commit(git_manager, task, path, tree, step)
+            if step == 1:
+                raise KeyboardInterrupt
+            return commit
+
+        with patch.object(Git, "commit", crash_after_first_step), self.assertRaises(KeyboardInterrupt):
+            self.run_one()
+        task = self.db.list()[0]
+        self.assertEqual(task.status, State.INTERRUPTED)
+        # The restart recognises the step's commit, then carries on with step two.
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(git(self.repo, "log", "--format=%s", f"main..{task.branch}").splitlines(),
+                         ["Second", "First"])
+        self.assertEqual(task.report["commits"], [task.report["steps"][0]["commit"], task.commit_sha])
 
     def test_git_ref_and_out_of_scope_guards(self):
         repo = self.repo
@@ -682,7 +788,122 @@ class Workspace(unittest.TestCase):
         self.assertEqual(config.validation.commands, [])
         self.assertEqual(main([*args, "run", "--overnight"]), 1)
         self.assertEqual(self.db.get(item.id).status, State.PENDING)
-        self.assertIn("Set a validation command", (self.home / "overnight-runs.log").read_text())
+        log = (self.home / "overnight-runs.log").read_text()
+        self.assertIn("Not ready for tonight", log)
+        self.assertIn("Set the command that checks each change", log)
+
+    def test_readiness_skips_a_signed_out_architect_when_another_is_ready(self):
+        from nightshift import readiness
+        self.config.architect.order = ["claude", "mock"]
+        self.config.validation.commands = [["true"]]
+
+        def signed_out(name, *args):
+            return "fail", "Claude Code is signed out."
+
+        with patch("nightshift.readiness.architect_signed_in", side_effect=signed_out):
+            checks = readiness.check(self.config, self.home)
+        claude = next(item for item in checks if item.key == "architect:claude")
+        self.assertEqual(claude.state, "warn")
+        self.assertIn("Skipped tonight", claude.detail)
+        self.assertEqual(claude.fix, "architect_sign_in:claude")
+        self.assertEqual(readiness.unready_architects(checks), {"claude"})
+        self.assertNotIn("architects", [item.key for item in readiness.blocking(checks)])
+        with patch("nightshift.readiness.architect_signed_in", side_effect=signed_out):
+            self.config.architect.order = ["claude"]
+            checks = readiness.check(self.config, self.home)
+        self.assertIn("architects", [item.key for item in readiness.blocking(checks)])
+
+    def test_readiness_proves_push_access_without_changing_github(self):
+        from nightshift import readiness
+        origin = self.root / "origin.git"
+        git(self.root, "init", "-q", "--bare", "-b", "main", str(origin))
+        git(self.repo, "remote", "add", "origin", str(origin))
+        self.config.execution.auto_push = True
+        checks = {item.key: item for item in readiness.check(self.config, self.home)}
+        self.assertEqual(checks["push"].state, "ok", checks["push"].detail)
+        self.assertEqual(git(origin, "for-each-ref"), "")
+        self.config.project.repository = str(self.repo)
+        git(self.repo, "remote", "set-url", "origin", str(self.root / "missing.git"))
+        checks = {item.key: item for item in readiness.check(self.config, self.home)}
+        self.assertEqual(checks["push"].state, "fail")
+        self.assertEqual(checks["push"].fix, "github_sign_in")
+
+    def test_shift_record_metrics_and_badges(self):
+        self.config.validation.commands = [[sys.executable, "-c", "pass"]]
+        save(self.home / "config.yaml", self.config)
+        self.db.add("Batch", str(self.repo), "main", ["One", "Two"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "run", "--once", "--branch-name", "thu"]), 0)
+        shift = self.db.shifts()[0]
+        self.assertEqual(shift["status"], "finished")
+        self.assertEqual(shift["branch"], "nightshift/thu")
+        metrics = shift["metrics"]
+        self.assertEqual(metrics["subtasks"], {"assigned": 2, "completed": 2, "failed": 0, "not_started": 0})
+        self.assertEqual(metrics["completion_percent"], 100.0)
+        self.assertEqual(metrics["first_pass_percent"], 100.0)
+        self.assertEqual(metrics["commits"], 2)
+        self.assertIsNone(metrics["pushed_commits"])
+        self.assertEqual(metrics["architect_calls"], 4)  # a plan and a review per step
+        self.assertEqual(metrics["corrective_interventions"], 0)
+        self.assertIsNone(metrics["premium_tokens"])
+        self.assertEqual(set(metrics["badges"]), {"flawless", "autonomous", "clean_sweep"})
+        self.assertIn("cpu", shift["hardware"])
+        self.assertEqual(shift["settings"]["start_commit"], self.base)
+        handover = (self.home / "nightshift-reports" / "handover.md").read_text()
+        self.assertIn("## NIGHT SHIFT COMPLETE", handover)
+        self.assertIn("- Tasks completed: 1/1 (2/2 steps)", handover)
+        self.assertIn("Estimated electricity cost: unavailable", handover)
+        self.assertIn("**Flawless Shift**", handover)
+        self.assertIn("## Architect decisions", handover)
+        csv_text = (self.home / "nightshift-reports" / "benchmarks.csv").read_text()
+        self.assertTrue(csv_text.startswith("shift,kind,benchmark"))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            main(["--home", str(self.home), "history", "--compare", "model"])
+        self.assertEqual(json.loads(output.getvalue())[0]["group"], "mock")
+        # The report folder is configurable, so deletion must leave anything else in it alone.
+        reports = self.home / "nightshift-reports"
+        (reports / "my-notes.txt").write_text("keep me\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "history", "--delete", "--yes"]), 0)
+        self.assertEqual(self.db.shifts(), [])
+        self.assertEqual(self.db.list(), [])
+        self.assertEqual(sorted(path.name for path in reports.iterdir()), ["my-notes.txt"])
+        self.assertEqual(list((self.home / "ledgers").iterdir()), [])
+
+    def test_controlled_benchmark_replays_the_suite_from_its_start_commit(self):
+        self.config.validation.commands = [[sys.executable, "-c", "pass"]]
+        save(self.home / "config.yaml", self.config)
+        cli = lambda *a: main(["--home", str(self.home), *a])
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli("task", "add", "Bench task", "--step", "One", "--step", "Two")
+            self.assertEqual(cli("benchmark", "save", "small"), 0)
+            self.assertEqual(self.db.list(), [])
+            # main moves on after the suite was saved; benchmark runs still start from the saved commit.
+            (self.repo / "later.txt").write_text("later\n")
+            git(self.repo, "add", "later.txt")
+            git(self.repo, "commit", "-qm", "Later")
+            self.assertEqual(cli("benchmark", "run", "small"), 0)
+            self.assertEqual(cli("benchmark", "run", "small"), 0)
+        shifts = self.db.shifts()
+        self.assertEqual([shift["kind"] for shift in shifts], ["benchmark", "benchmark"])
+        self.assertEqual({shift["benchmark"] for shift in shifts}, {"small"})
+        branches = {shift["branch"] for shift in shifts}
+        self.assertEqual(len(branches), 2)
+        for branch in branches:
+            self.assertRegex(branch, r"^nightshift/bench-small-mock-")
+            self.assertEqual(git(self.repo, "rev-parse", f"{branch}~2"), self.base)
+        self.assertEqual(shifts[0]["metrics"]["subtasks"]["completed"], 2)
+
+    def test_badges_follow_only_from_recorded_numbers(self):
+        from nightshift.metrics import badges
+        base = {"subtasks": {"assigned": 3, "completed": 3}, "retries": 1, "corrective_interventions": 1,
+                "duration_seconds": 8 * 3600 + 1, "stopped": "", "commits": 3, "pushed_commits": 3,
+                "recovered_units": 1, "handovers": 1, "resumed_after_handover": True}
+        self.assertEqual(badges(base, pushing=True),
+                         ["night_owl", "clean_sweep", "green_machine", "comeback", "baton_pass"])
+        self.assertEqual(badges({**base, "stopped": "Stopped by you.", "pushed_commits": 2}, pushing=True),
+                         ["clean_sweep", "comeback", "baton_pass"])
 
     def test_base_ref_migration_preserves_existing_queue(self):
         old_task = self.add()
@@ -710,6 +931,12 @@ class Components(unittest.TestCase):
         with patch("nightshift.inference.lmstudio.request_json", return_value=models) as request:
             self.assertEqual(detect_loaded_model(base), "local/coder")
         self.assertEqual(request.call_args.args[0], "http://127.0.0.1:1234/api/v1/models")
+        def ollama(url, key, timeout, payload=None):
+            return {"/api/version": {"version": "0.9"},
+                    "/api/ps": {"models": [{"name": "qwen2.5-coder:14b"}]}}.get(url.removeprefix(
+                        "http://127.0.0.1:11434"), {})
+        with patch("nightshift.inference.lmstudio.request_json", side_effect=ollama):
+            self.assertEqual(detect_loaded_model("http://127.0.0.1:11434/v1"), "qwen2.5-coder:14b")
         models["models"][0]["loaded_instances"] = [{"id": "another"}]
         with patch("nightshift.inference.lmstudio.request_json", return_value=models):
             with self.assertRaisesRegex(NightShiftError, "Load one chat model"):
@@ -772,6 +999,28 @@ class Components(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(argv[argv.index("--tools") + 1], "")
         self.assertIn("Add docs", run.call_args.kwargs["input_text"])
+
+    def test_ollama_runs_through_its_native_route_with_a_real_context_window(self):
+        settings = Config().executor
+        settings.model, settings.server = "qwen2.5-coder:14b", "ollama"
+        settings.base_url, settings.temperature = "http://127.0.0.1:11434/v1", 0.2
+        runner = Runner()
+        executor = AiderExecutor(settings, runner)
+        seen = {}
+
+        def capture(argv, cwd, timeout, env=None, **kwargs):
+            seen["argv"], seen["env"] = argv, env
+            seen["settings"] = json.loads(Path(argv[argv.index("--model-settings-file") + 1]).read_text())
+            return Result(["aider"], 0, "ok", "", False, 0)
+
+        with (tempfile.TemporaryDirectory() as directory, patch.object(executor, "check"),
+              patch("nightshift.executors.aider.list_models", return_value=[settings.model]),
+              patch.object(runner, "run", side_effect=capture)):
+            executor.implement(Plan("Docs", "Edit README.md", ["README.md"]), Path(directory))
+        self.assertEqual(seen["argv"][seen["argv"].index("--model") + 1], "ollama_chat/qwen2.5-coder:14b")
+        self.assertEqual(seen["env"]["OLLAMA_API_BASE"], "http://127.0.0.1:11434")
+        self.assertEqual(seen["settings"], [{"name": "ollama_chat/qwen2.5-coder:14b",
+                                             "extra_params": {"temperature": 0.2, "num_ctx": 16384}}])
 
     def test_aider_contract_passes_only_scoped_files_and_local_model(self):
         settings = Config().executor

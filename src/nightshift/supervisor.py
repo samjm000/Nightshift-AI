@@ -1,3 +1,4 @@
+import re
 from dataclasses import asdict, replace
 from pathlib import Path
 from shutil import which
@@ -9,6 +10,7 @@ from .config import Config
 from .database import Database, timestamp
 from .errors import NightShiftError
 from .executors.aider import AiderExecutor
+from .executors.architect import editor_for
 from .executors.base import Executor
 from .executors.mock import MockExecutor
 from .git_manager import Git, safe_path
@@ -24,7 +26,8 @@ from .test_runner import validate
 class Supervisor:
     def __init__(self, db: Database, config: Config, home: Path, *,
                  architect: Architect | None = None, executor: Executor | None = None,
-                 architects: list[ArchitectConnection] | None = None, branch_name: str = ""):
+                 architects: list[ArchitectConnection] | None = None, branch_name: str = "",
+                 editors: dict[str, Executor] | None = None):
         self.db = db
         # Every task this run starts commits, in order, to one overnight branch.
         self.named_branch = bool(branch_name.strip())
@@ -47,6 +50,14 @@ class Supervisor:
             raise ValueError("Provide at least one architect with a unique name.")
         self.executor = executor or (MockExecutor() if config.executor.provider == "mock"
                                      else AiderExecutor(config.executor, self.runner))
+        # Takeover editors by architect name; tests may supply their own.
+        self.editors: dict[str, Executor | None] = dict(editors or {})
+
+    def skip_architects(self, names: set[str]) -> None:
+        """Leave signed-out architects out of tonight's queue, as long as one remains."""
+        kept = {name: connection for name, connection in self.architects.items() if name not in names}
+        if kept:
+            self.architects = kept
 
     def allow(self, task: Task) -> None:
         project = self.config.project
@@ -57,6 +68,14 @@ class Supervisor:
         repo = Path(task.repository)
         if not repo.is_absolute() or repo.resolve() != repo or self.home.is_relative_to(repo):
             raise NightShiftError("Repository path changed or contains the NightShift data directory.", "permission")
+
+    def pinned_base(self, repo: Path, task: Task) -> str | None:
+        """A controlled benchmark starts every run from the same recorded commit."""
+        if not (pinned := task.report.get("pinned_base")):
+            return None
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", pinned):
+            raise NightShiftError("Invalid benchmark starting commit.", "configuration")
+        return self.git.run(repo, "rev-parse", "--verify", f"{pinned}^{{commit}}").strip()
 
     def worktree_path(self, task: Task) -> Path:
         path = self.home / "worktrees" / task.id
@@ -175,7 +194,7 @@ class Supervisor:
             branch = task.report.get("branch") or self.night_branch
             self.git.run(repo, "check-ref-format", f"refs/heads/{branch}")
             # Build on the night's earlier work; the first task starts from the selected source.
-            base = self.git.tip(repo, branch) or (
+            base = self.git.tip(repo, branch) or self.pinned_base(repo, task) or (
                 self.git.resolve_base(repo, task.base_ref) if task.base_ref
                 else self.git.base(repo, task.protected_branch))
             report = task.report
@@ -202,21 +221,37 @@ class Supervisor:
         feedback = self.feedback(previous[-1]) if previous else {}
         if note := task.report.get("requeued"):
             feedback["requeued"] = note
-        for attempt_number in range(len(previous) + 1, self.config.execution.max_attempts + 1):
+        local_limit = self.config.execution.max_attempts
+        limit = local_limit + self.config.execution.architect_takeover
+        for attempt_number in range(len(previous) + 1, limit + 1):
+            # The local model gets the first attempts; after that the architect writes the change itself.
+            takeover = attempt_number > local_limit
+            if takeover and self.editor(task.architect) is None:
+                raise NightShiftError(
+                    f"The local model used all {local_limit} attempts, and {task.architect} can't take over "
+                    f"(only Claude Code and Codex can edit files). Add one of them to the architect list.",
+                    "attempt_limit")
             number = task.attempts + 1
-            request = self.request(task, root, number, previous_plan, feedback)
+            request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
+                                   if takeover else feedback)
             task, decision = self.ask_architect(task, request)
             plan = self.plan(decision, root, previous_plan)
             report = task.report
             attempts = report.setdefault("attempts", [])
-            attempt = {"number": number, "step": task.next_step, "started_at": timestamp(), "plan": asdict(plan)}
+            attempt = {"number": number, "step": task.next_step, "started_at": timestamp(), "plan": asdict(plan),
+                       "by": f"architect:{task.architect}" if takeover else "local"}
             attempts.append(attempt)
             report.pop("requeued", None)
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
-            result = self.executor.implement(plan, root)
+            if takeover:
+                editor = self.editor(task.architect)
+                editor.feedback = feedback
+                result = editor.implement(plan, root)
+            else:
+                result = self.executor.implement(plan, root)
             attempt["executor"] = asdict(result)
             # Count before redaction, which masks the "Tokens: …" lines.
-            if any(executor_tokens(result.stdout)):
+            if not takeover and any(executor_tokens(result.stdout)):
                 sent, received = executor_tokens(result.stdout)
                 attempt["tokens"] = {"sent": sent, "received": received}
             task = self.update(task, State.VALIDATING, report=redact(report))
@@ -239,9 +274,23 @@ class Supervisor:
             if passed:
                 return self.review(task, root, accepted_tree, accepted_paths)
             previous_plan, feedback = plan, self.feedback(attempt)
-            if attempt_number < self.config.execution.max_attempts:
+            if attempt_number < limit:
                 task = self.update(task, State.PLANNING)
         raise NightShiftError("Attempt limit exhausted; inspect the attempt results.", "attempt_limit")
+
+    def editor(self, name: str | None) -> Executor | None:
+        """The architect's own file editor for a takeover, if it has one."""
+        if name in self.editors:
+            return self.editors[name]
+        connection = self.architects.get(name or "")
+        if connection is None:
+            return None
+        if isinstance(connection.adapter, MockArchitect):
+            editor = MockExecutor()
+        else:
+            editor = editor_for(name, self.config.architect, self.runner)
+        self.editors[name] = editor
+        return editor
 
     def stage_step(self, root: Path, paths: set[str], accepted_tree: str,
                    accepted_paths: set[str]) -> str:
@@ -270,27 +319,78 @@ class Supervisor:
         if review.status != "completed":
             raise self.decision_error(review, "Architect declined validation results.")
         report["review"] = review.summary
-        if (step := task.next_step) is not None:
+        auto_commit = self.config.execution.auto_commit
+        step = task.next_step
+        if step is not None:
             steps = report["steps"]
             steps[step - 1].update(
                 completed_at=timestamp(), architect=task.architect, files=sorted(set(plan.files)),
                 tree=tree, review=review.summary, validation_commands=len(attempt.get("tests", [])),
             )
-            if step < len(steps):
+            if step < len(steps) and not auto_commit:
                 return self.update(task, State.PLANNING, report=redact(report))
-        checkpoint = {"tree": tree, "auto_commit": self.config.execution.auto_commit}
+        # The checkpoint lets a restart finish the commit (and push) without redoing the work.
+        checkpoint = {"tree": tree, "auto_commit": auto_commit, "step": step}
         task = self.update(task, checkpoint=checkpoint, report=redact(report))
         return self.finish(task, root)
 
     def finish(self, task: Task, root: Path) -> Task:
+        """Commit the reviewed step (or whole task), push it, and move on to the next step or finish."""
         checkpoint = task.checkpoint
+        step = checkpoint.get("step")
         self.git.guard(task, root, check_head=not checkpoint["auto_commit"])
         if not checkpoint["auto_commit"] and self.git.run(root, "write-tree").strip() != checkpoint["tree"]:
             raise NightShiftError("Validated index changed before completion.", "permission")
-        commit = self.git.commit(task, root, checkpoint["tree"]) if checkpoint["auto_commit"] else None
+        commit = self.git.commit(task, root, checkpoint["tree"], step) if checkpoint["auto_commit"] else None
         report = task.report
         report.pop("error", None)
-        return self.update(task, State.COMPLETED, commit_sha=commit, checkpoint=None, report=report)
+        steps = report.get("steps", [])
+        if step is not None and steps:
+            steps[step - 1]["commit"] = commit
+        commits = report.setdefault("commits", [])
+        if commit and commit not in commits:
+            commits.append(commit)
+        if step is not None and step < len(steps):
+            # The next step builds on this commit; the worktree's HEAD already points at it.
+            state = State.PLANNING if task.status in ACTIVE else State.PENDING
+            task = self.update(task, state, base_commit=commit or task.base_commit, checkpoint=None,
+                               report=report)
+            return self.publish_progress(task)
+        task = self.update(task, State.COMPLETED, commit_sha=commits[-1] if commits else None,
+                           checkpoint=None, report=report)
+        return self.publish_progress(task)
+
+    def publish_progress(self, task: Task) -> Task:
+        """Push the night's branch after every commit, so green on the dashboard means GitHub has it."""
+        execution = self.config.execution
+        commits = task.report.get("commits", [])
+        if not (execution.auto_commit and execution.auto_push and commits):
+            return task
+        latest = commits[-1]
+        if task.report.get("pushed_commit") == latest:
+            return task
+        from .publishing import publish
+        from .reporting import render_progress
+        branch = task.branch
+        night = [item for item in self.db.list() if item.branch == branch]
+        done = sum(item.status == State.COMPLETED for item in night)
+        title = f"NightShift {branch.removeprefix('nightshift/')}: {done} of {len(night)} tasks done"
+        result = publish(self.home, Path(task.repository), branch, task.protected_branch, title,
+                         render_progress(night, branch), pull_request=execution.pull_request)
+        report = task.report
+        github = report.setdefault("github", {})
+        github["checked_at"] = timestamp()
+        if result.pushed:
+            report["pushed_commit"] = latest
+            github.pop("problem", None)
+            for step in report.get("steps", []):
+                if step.get("commit") and step["commit"] in commits[:commits.index(latest) + 1]:
+                    step["pushed"] = True
+        if result.pull_request:
+            github["pull_request"] = result.pull_request
+        if result.problem:
+            github["problem"] = result.problem
+        return self.update(task, report=redact(report))
 
     @staticmethod
     def decision_error(decision: Decision, fallback: str) -> NightShiftError:
@@ -312,10 +412,22 @@ class Supervisor:
                 reason = "low_quota"
                 failure = NightShiftError(f"{connection.name} has less than 5% remaining.", "rate_limit")
             else:
+                started = monotonic()
                 try:
                     decision = connection.adapter.decide(replace(
                         request, handovers=task.report.get("handovers", []), ledger=render_ledger(task),
                     ))
+                    # Benchmarks count architect calls: a repair plan after a failed attempt is a
+                    # corrective intervention; first plans and reviews are routine.
+                    report = task.report
+                    report.setdefault("architect_calls", []).append({
+                        "architect": connection.name, "phase": task.status.value, "step": request.step,
+                        "attempt": request.attempt, "seconds": round(monotonic() - started, 2),
+                        "corrective": request.feedback.get("outcome") == "failed"
+                        and task.status == State.PLANNING,
+                        "time": timestamp(),
+                    })
+                    task = self.update(task, report=report)
                     return task, decision
                 except NightShiftError as exc:
                     if exc.kind not in {"rate_limit", "authentication", "dependency", "transient", "timeout"}:

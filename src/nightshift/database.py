@@ -43,6 +43,15 @@ class Database:
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, base_ref TEXT
                 );
                 CREATE INDEX IF NOT EXISTS task_queue ON tasks (status, created_at);
+                CREATE TABLE IF NOT EXISTS shifts (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'shift', benchmark TEXT,
+                    status TEXT NOT NULL, branch TEXT NOT NULL,
+                    started_at TEXT NOT NULL, finished_at TEXT,
+                    settings TEXT NOT NULL DEFAULT '{}', hardware TEXT NOT NULL DEFAULT '{}',
+                    metrics TEXT NOT NULL DEFAULT '{}', task_ids TEXT NOT NULL DEFAULT '[]',
+                    links TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS shift_time ON shifts (started_at);
             """)
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(tasks)")}
             if "base_ref" not in columns:
@@ -58,7 +67,7 @@ class Database:
         return Task(**values)
 
     def add(self, description: str, repository: str, branch: str, steps: list[str] | None = None,
-            *, base_ref: str | None = None, brief: str = "") -> Task:
+            *, base_ref: str | None = None, brief: str = "", extra: dict | None = None) -> Task:
         if not description.strip():
             raise NightShiftError("Task description is empty.", "configuration")
         steps = steps or []
@@ -67,6 +76,7 @@ class Database:
         report = {"steps": [{"description": step.strip()} for step in steps]} if steps else {}
         if brief := validate_brief(brief):
             report["brief"] = brief
+        report.update(extra or {})
         task_id, now = uuid4().hex[:12], timestamp()
         with self.connection() as connection:
             connection.execute(
@@ -145,6 +155,64 @@ class Database:
             if result.rowcount != 1:
                 raise NightShiftError(f"Task {task.id} changed concurrently.")
         return self.get(task.id)
+
+    # ---- shifts: one row per night, kept for history and benchmarks ----------------------
+
+    def start_shift(self, branch: str, settings: dict, hardware: dict, *, kind: str = "shift",
+                    benchmark: str | None = None) -> str:
+        self.init()
+        shift_id = uuid4().hex[:12]
+        with self.connection() as connection:
+            connection.execute(
+                """INSERT INTO shifts (id, kind, benchmark, status, branch, started_at, settings, hardware)
+                   VALUES (?, ?, ?, 'running', ?, ?, ?, ?)""",
+                (shift_id, kind, benchmark, branch, timestamp(), json.dumps(settings), json.dumps(hardware)),
+            )
+        return shift_id
+
+    def finish_shift(self, shift_id: str, status: str, metrics: dict, task_ids: list[str],
+                     links: dict | None = None, finished_at: str | None = None) -> None:
+        with self.connection() as connection:
+            connection.execute(
+                "UPDATE shifts SET status = ?, finished_at = ?, metrics = ?, task_ids = ?, links = ? WHERE id = ?",
+                (status, finished_at or timestamp(), json.dumps(metrics), json.dumps(task_ids),
+                 json.dumps(links or {}), shift_id),
+            )
+
+    def shifts(self, limit: int = 500) -> list[dict]:
+        if not self.path.is_file():
+            return []
+        self.init()
+        with self.connection() as connection:
+            rows = connection.execute("SELECT * FROM shifts ORDER BY started_at DESC LIMIT ?", (limit,)).fetchall()
+        shifts = []
+        for row in rows:
+            shift = dict(row)
+            for key in ("settings", "hardware", "metrics", "task_ids", "links"):
+                shift[key] = json.loads(shift[key])
+            shifts.append(shift)
+        return shifts
+
+    def close_abandoned_shifts(self) -> None:
+        """A shift still marked running when a new one starts ended in a crash or power cut."""
+        self.init()
+        with self.connection() as connection:
+            connection.execute("UPDATE shifts SET status = 'crashed' WHERE status = 'running'")
+
+    def delete_history(self) -> int:
+        """Forget finished work and every shift record. Queued and running tasks are kept."""
+        self.init()
+        with self.connection() as connection:
+            shifts = connection.execute("DELETE FROM shifts WHERE status != 'running'").rowcount
+            connection.execute("DELETE FROM tasks WHERE status IN ('completed', 'failed', 'blocked')")
+        return shifts
+
+    def remove(self, task_id: str) -> None:
+        task = self.get(task_id)
+        if task.status in ACTIVE or task.checkpoint:
+            raise NightShiftError("A running task can't be removed; stop the night first.", "configuration")
+        with self.connection() as connection:
+            connection.execute("DELETE FROM tasks WHERE id = ? AND updated_at = ?", (task.id, task.updated_at))
 
     def recover(self) -> list[Task]:
         recovered = []
