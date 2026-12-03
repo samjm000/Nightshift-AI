@@ -298,26 +298,73 @@ function renderHandover() {
 }
 
 function showOver(content) {
+  // Older engines only wrote the handover; the finish screen needs the shift record.
+  if (state?.finale) { showFinale(state.finale); return; }
   overDismissed = false;
   $("#handoverNew").hidden = false;
   const result = /Result: (\d+) of (\d+)/.exec(content);
-  const commits = /(\d+) commits? to review/.exec(content);
-  const branch = /Branch: `([^`]+)`/.exec(content);
-  const stopped = /stopped at "([^"]+)"/.exec(content);
   const modal = openModal("tpl-over");
-  $('[data-part="lead"]', modal).textContent = stopped
-    ? `Stopped at “${stopped[1]}” so later tasks don't build on a broken change.`
-    : result && result[1] === result[2] && result[2] !== "0" ? "Everything on the list is done." : "Here's how the night went.";
-  $('[data-part="stats"]', modal).innerHTML = [
-    result && [`${result[1]}/${result[2]}`, "tasks done"],
-    [commits ? commits[1] : "0", "commits"],
-    branch && [escapeHtml(branch[1].replace("nightshift/", "")), "branch"],
-  ].filter(Boolean).map(([value, label]) => `<div><b>${value}</b><span>${label}</span></div>`).join("");
+  $('[data-part="lead"]', modal).textContent = result ? `${result[1]} of ${result[2]} tasks done.` : "Here's how the night went.";
   modal.addEventListener("click", event => {
-    const action = event.target.dataset.act;
+    if (event.target.dataset.act === "read") { showTab("handover"); closeModal(); }
+    if (event.target.dataset.act === "close") closeModal();
+  });
+}
+
+/* The finish screen: what got done, where it is, and a little celebration when it all got done. */
+function showFinale(f) {
+  localStorage.setItem("nightshift.finale", f.id);
+  overDismissed = false;
+  $("#handoverNew").hidden = false;
+  closeModal();
+  const modal = openModal("tpl-over");
+  const all = f.total > 0 && f.done === f.total && !f.stopped;
+  modal.classList.toggle("tada", all);
+  $('[data-part="title"]', modal).textContent = all ? "Tada!" : f.stopped ? "Stopped" : "NightShift over";
+  const stuck = f.tasks.find(task => !task.done && task.status !== "pending");
+  $('[data-part="lead"]', modal).textContent = all
+    ? `Everything on the list is done${f.pushed != null ? " and on GitHub" : ""}.`
+    : f.stopped ? "You stopped the night. Progress is saved; Retry carries on."
+    : stuck ? `Stopped at “${stuck.title}” so later tasks don't build on a broken change.`
+    : "Here's how the night went.";
+  $('[data-part="stats"]', modal).innerHTML = [
+    [`${f.done}/${f.total}`, "tasks done"],
+    [f.pushed != null ? `${f.pushed}/${f.commits}` : `${f.commits}`, f.pushed != null ? "commits pushed" : "commits"],
+    [escapeHtml(shortDuration(f.seconds) || "—"), "worked"],
+  ].map(([value, label]) => `<div><b>${value}</b><span>${label}</span></div>`).join("");
+  $('[data-part="tasks"]', modal).innerHTML = f.tasks.slice(0, 12).map(task =>
+    `<li class="${task.done ? "ok" : task.status === "pending" ? "wait" : "bad"}"><span class="mark">${
+      task.done ? "✓" : task.status === "pending" ? "·" : "!"}</span>${escapeHtml(task.title)}</li>`).join("")
+    + (f.tasks.length > 12 ? `<li class="wait"><span class="mark">…</span>and ${f.tasks.length - 12} more</li>` : "");
+  $('[data-part="badges"]', modal).innerHTML = f.badges.map(name => `<span class="award">★ ${escapeHtml(name)}</span>`).join("");
+  $('[data-act="pr"]', modal).hidden = !f.pull_request;
+  $('[data-act="share"]', modal).hidden = !f.done;
+  if (all && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const colours = ["#8b7cf6", "#4ade80", "#fbbf24", "#60a5fa", "#f472b6"];
+    $(".confetti", modal).innerHTML = Array.from({length: 46}, (_, i) =>
+      `<i style="left:${(i * 37) % 100}%;background:${colours[i % colours.length]};animation-delay:${(i % 9) * 0.09}s;animation-duration:${1.6 + (i % 5) * 0.25}s;transform:rotate(${i * 29}deg)"></i>`).join("");
+  }
+  modal.addEventListener("click", event => {
+    const action = event.target.closest("[data-act]")?.dataset.act;
     if (action === "read") { showTab("handover"); closeModal(); }
+    if (action === "pr") api("open_link", f.pull_request);
+    if (action === "share") { closeModal(); shareDialog(f.id); }
     if (action === "close") closeModal();
   });
+}
+
+function shortDuration(seconds) {
+  if (seconds == null) return "";
+  const minutes = Math.round(seconds / 60);
+  return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+function maybeShowFinale() {
+  const f = state?.finale;
+  if (!f || state.running || $(".scrim")) return;
+  if (localStorage.getItem("nightshift.finale") === f.id) return;
+  if (Date.now() - Date.parse(f.finished) > 18 * 3600 * 1000) return;
+  showFinale(f);
 }
 
 /* ---------- polling ---------- */
@@ -327,6 +374,7 @@ async function refresh() {
     state = await api("state", selectedId);
     if (state.running || state.tasks.some(t => ["planning", "implementing", "validating"].includes(t.status))) sawRun = true;
     render();
+    maybeShowFinale();
   } catch (error) {
     say(`Could not read NightShift state: ${error}`, true);
   }
@@ -771,6 +819,13 @@ function wire() {
     if (!input.value.trim()) { input.focus(); return; }
     act(api("add_task", input.value), {onOk: result => { input.value = ""; selectedId = result.task_id || selectedId; }});
   };
+  // Pasting several lines queues one task per line, in order: a list of features and fixes.
+  $("#newTask").addEventListener("paste", event => {
+    const text = event.clipboardData?.getData("text") || "";
+    if (text.split(/\r?\n/).filter(line => line.trim()).length < 2) return;
+    event.preventDefault();
+    act(api("add_tasks", text), {onOk: result => { selectedId = result.task_id || selectedId; }});
+  });
   $("#addTaskBtn").addEventListener("click", addTask);
   $("#newTask").addEventListener("keydown", event => { if (event.key === "Enter") addTask(); });
   $("#noteBtn").addEventListener("click", () => $("#noteInput").click());

@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-14  # Apple Silicon
+    runs-on: macos-latest  # Apple Silicon
     env:
       HAS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE != '' }}
       HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}

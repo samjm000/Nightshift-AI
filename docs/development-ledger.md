@@ -3,6 +3,20 @@
 The record of what was built, decided and verified, newest first. Add an entry for each
 working session.
 
+## 2026-12-03 · Lists, finish screen, packaged builds
+
+**Built**: paste a list to queue one task per line in order; a finish screen ("Tada!" when
+everything is done) with tasks, commits pushed, time worked, badges, pull request and
+share; it also appears on the next morning's launch. Antigravity takeover with an editing
+rule set. Release workflow builds and smoke-tests both apps on every push to main or a
+`nightshift-*` branch (`packaging/smoke_test.py` runs a mock night through the packaged
+app's own engine, the way the window does).
+
+**Verified**: the Windows app built with PyInstaller and Inno Setup on GitHub's Windows
+runner and passed the smoke test. 93 tests pass on Linux. **Not verified**: the macOS
+build (runner label fixed; rerunning), the Windows unit-test job (still uses POSIX
+stand-ins), a real GUI session on either machine.
+
 ## 2026-12-03 · Architect takeover
 
 **Built**: 5 local attempts per step by default, then up to 2 architect takeover attempts

@@ -73,7 +73,7 @@
             </div>
             <div class="composer">
               <svg class="lead-icon"><use href="#i-plus"/></svg>
-              <input id="newTask" placeholder="Add a task…" spellcheck="true">
+              <input id="newTask" placeholder="Add a feature or fix… (or paste a list)" spellcheck="true">
               <kbd>↵</kbd>
               <button id="addTaskBtn" hidden></button>
             </div>
@@ -281,13 +281,18 @@
 
 <template id="tpl-over">
   <div class="modal over-card">
+    <div class="confetti" aria-hidden="true"></div>
     <div class="sun"><svg><use href="#i-sunrise"/></svg></div>
-    <h2>NightShift over</h2>
+    <h2 data-part="title">NightShift over</h2>
     <p class="lead" data-part="lead"></p>
     <div class="stats" data-part="stats"></div>
+    <ul class="done-list" data-part="tasks"></ul>
+    <div class="badge-row" data-part="badges"></div>
     <div class="actions">
       <button class="btn ghost" data-act="close">Close</button>
-      <button class="btn primary" data-act="read">Read the handover</button>
+      <button class="btn" data-act="share" hidden>Share my shift</button>
+      <button class="btn" data-act="read">Morning report</button>
+      <button class="btn primary" data-act="pr" hidden>Open pull request</button>
     </div>
   </div>
 </template>

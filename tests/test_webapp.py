@@ -176,6 +176,21 @@ class WindowBridge(unittest.TestCase):
         self.assertIn("Stopped by you", state["handover"]["content"])
         self.assertEqual(self.api.db.shifts()[0]["status"], "stopped")
 
+    def test_pasted_list_queues_tasks_in_order_and_ends_with_tada(self):
+        self.assertIsNone(self.api.state()["finale"])
+        self.connect()
+        result = self.api.add_tasks("Tonight:\n1. Add a greeting\n- [ ] Fix the typo\n\n* Update docs\n")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([task["title"] for task in self.api.state()["tasks"] if task["status"] == "pending"],
+                         ["Add a greeting", "Fix the typo", "Update docs"])
+        self.assertFalse(self.api.add_tasks("\n  \n")["ok"])
+        self.api.start_night("mon")
+        self.wait_for_run()
+        finale = self.api.state()["finale"]
+        self.assertEqual((finale["done"], finale["total"]), (finale["total"], finale["total"]))
+        self.assertIn("Fix the typo", [task["title"] for task in finale["tasks"]])
+        self.assertFalse(finale["stopped"])
+
     def test_retry_settings_from_the_window(self):
         self.assertEqual(self.api.state()["retries"], {"attempts": 5, "takeover": 2})
         self.assertTrue(self.api.set_retries(8, 0)["ok"])

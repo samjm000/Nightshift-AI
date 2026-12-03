@@ -202,6 +202,16 @@ and talks to the configured loopback endpoint. [Claude CLI documentation](https:
 [Aider options](https://aider.chat/docs/config/options.html),
 [LM Studio endpoint documentation](https://lmstudio.ai/docs/developer/openai-compat).
 
+## Tonight's list
+
+Type a feature or bug fix and press Enter, or paste a whole list (numbered, bulleted,
+checkboxes or one per line) and each line becomes its own task, in order. Headings such
+as "Bugs:" are skipped. Before each step the architect sees the repository's file list
+and the most relevant files (the README first), plans the change, and the local model
+makes it. Tasks run one after another on the night's branch, each building on the last.
+When the night ends the window shows what got done, with the pull request and any badges;
+when everything on the list is done, it says so with a little celebration.
+
 ## Ready for tonight
 
 Nothing NightShift runs may stop and wait for a person in the middle of the night. Before

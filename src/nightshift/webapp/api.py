@@ -7,6 +7,7 @@ run keeps going if the window closes. pywebview calls each method on its own thr
 import base64
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -56,6 +57,16 @@ def note_title(name: str, content: str) -> str:
             break
     return Path(name).stem.replace("-", " ").replace("_", " ")
 
+
+
+LIST_MARKER = re.compile(r"^\s*(?:[-*+•]|\d+[.)]|\[[ xX]?\])\s*(?:\[[ xX]?\]\s*)?")
+
+
+def task_lines(text: str) -> list[str]:
+    """Each non-empty line of a pasted list, without its bullet, number or checkbox."""
+    lines = (LIST_MARKER.sub("", line).strip() for line in text.splitlines())
+    # Headings ("# Tonight", "Bugs:") label the list; they aren't tasks.
+    return [line[:500] for line in lines if line and not line.startswith("#") and not line.endswith(":")]
 
 class Api:
     def __init__(self, home: Path):
@@ -132,6 +143,7 @@ class Api:
                       "provider": config.executor.provider},
             "default_branch": date.today().isoformat(),
             "retries": {"attempts": config.execution.max_attempts, "takeover": config.execution.architect_takeover},
+            "finale": None if self.process else self.finale(),
             "publishing": ("pull-request" if config.execution.pull_request
                            else "push" if config.execution.auto_push else "off"),
             "tasks": rows,
@@ -480,6 +492,46 @@ class Api:
         return {"shifts": rows, "groups": sorted(morning.GROUPS),
                 "compare": morning.compare(shifts, group if group in morning.GROUPS else "model",
                                            kind if kind in {"shift", "benchmark"} else None)}
+
+    def finale(self) -> dict | None:
+        """The night that just ended, for the finish screen: what got done, and where it is."""
+        shifts = self.db.shifts(limit=1) if self.db.path.is_file() else []
+        if not shifts or shifts[0]["status"] == "running" or not shifts[0]["metrics"]:
+            return None
+        shift, metrics = shifts[0], shifts[0]["metrics"]
+        tasks = []
+        for task_id in shift["task_ids"]:
+            try:
+                task = self.db.get(task_id)
+            except NightShiftError:
+                continue
+            tasks.append({"title": task.description, "done": task.status == State.COMPLETED,
+                          "status": task.status.value})
+        return {
+            "id": shift["id"], "stopped": shift["status"] == "stopped", "finished": shift["finished_at"],
+            "tasks": tasks, "done": sum(task["done"] for task in tasks), "total": len(tasks),
+            "steps": metrics.get("subtasks", {}), "duration": morning.duration(metrics.get("duration_seconds")),
+            "seconds": metrics.get("duration_seconds"),
+            "commits": metrics.get("commits", 0), "pushed": metrics.get("pushed_commits"),
+            "pull_request": shift["links"].get("pull_request", ""), "branch": shift["links"].get("branch", ""),
+            "badges": [BADGES[key][0] for key in metrics.get("badges", []) if key in BADGES],
+        }
+
+    def add_tasks(self, text: str) -> dict:
+        """A pasted list of features or fixes: one task per line, kept in order."""
+        items = task_lines(text)
+        if not items:
+            return {"ok": False, "message": "Paste one feature or fix per line."}
+        if len(items) > 50:
+            return {"ok": False, "message": "Add at most 50 tasks at once."}
+        first = None
+        for number, item in enumerate(items, 1):
+            result = self.with_source(["task", "add", "--", item], f"Adding task {number} of {len(items)}")
+            if not result["ok"]:
+                result["message"] = f"Added {number - 1} of {len(items)}. {result['message']}"
+                return result
+            first = first or result.get("task_id")
+        return {"ok": True, "message": f"Queued {len(items)} tasks, in order.", "task_id": first}
 
     def share_card(self, shift_id: str) -> dict:
         shift = next((item for item in self.db.shifts() if item["id"] == shift_id), None)
