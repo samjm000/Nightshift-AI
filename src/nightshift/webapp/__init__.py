@@ -1,4 +1,5 @@
 """The NightShift desktop window: an HTML page in the system web view, via pywebview."""
+import sys
 from pathlib import Path
 
 from ..errors import NightShiftError
@@ -19,7 +20,8 @@ def launch(home: Path) -> int:
     )
     api.window = window
     try:
-        webview.start(private_mode=True)
+        # Linux has no system web view; the linux-desktop extra supplies Qt's.
+        webview.start(private_mode=True, gui="qt" if sys.platform.startswith("linux") else None)
     except webview.errors.WebViewException as exc:
         raise NightShiftError(f"Could not open the desktop window: {exc}", "dependency") from exc
     finally:
