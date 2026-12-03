@@ -1,9 +1,11 @@
 name: Release
 
-# Push a tag such as v0.2.0 to build the Mac and Windows installers and attach them to a
-# draft GitHub Release for review. Signing runs only when the optional secrets are set.
+# Builds and smoke-tests the Mac and Windows apps on every push to main or a nightshift-*
+# branch (download them from the run's Artifacts). A tag such as v0.2.0 also attaches them to
+# a draft GitHub Release for review. Signing runs only when the optional secrets are set.
 on:
   push:
+    branches: [main, "nightshift-*"]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -48,6 +50,11 @@ jobs:
           NIGHTSHIFT_CODESIGN_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
           NIGHTSHIFT_NOTARY_PROFILE: ${{ secrets.APPLE_ID != '' && 'nightshift' || '' }}
         run: sh packaging/build-macos.sh
+      - name: Smoke test the packaged app
+        run: |
+          git config --global user.name "NightShift CI"
+          git config --global user.email "ci@example.invalid"
+          python packaging/smoke_test.py "dist/macos/Night Shift AI.app/Contents/MacOS/Night Shift AI"
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -79,6 +86,11 @@ jobs:
           NIGHTSHIFT_SIGN_CERT: ${{ secrets.WINDOWS_CERTIFICATE != '' && format('{0}\cert.pfx', runner.temp) || '' }}
           NIGHTSHIFT_SIGN_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: ./packaging/build-windows.ps1
+      - name: Smoke test the packaged app
+        run: |
+          git config --global user.name "NightShift CI"
+          git config --global user.email "ci@example.invalid"
+          python packaging/smoke_test.py "dist/windows/Night Shift AI/Night Shift AI.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: windows
