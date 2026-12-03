@@ -122,3 +122,65 @@ class NewArchitectAdapters(unittest.TestCase):
             with patch.object(runner, "run", return_value=result), self.assertRaises(NightShiftError) as error:
                 adapter.decide(REQUEST)
             self.assertEqual(error.exception.kind, "rate_limit")
+
+
+class AntigravityEditing(unittest.TestCase):
+    def settings(self, home, deny, **extra):
+        path = Path(home) / ".gemini" / "antigravity-cli" / "settings.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"permissions": {"deny": sorted(deny)}, **extra}))
+
+    def test_rule_profiles(self):
+        from nightshift.providers.antigravity import EDIT_DENY, settings_profile
+        cases = [(DENY, {}, "planning"), (EDIT_DENY, {}, "editing"),
+                 (EDIT_DENY - {"command(*)"}, {}, ""),
+                 (EDIT_DENY, {"allowNonWorkspaceAccess": True}, ""),
+                 (EDIT_DENY, {"toolPermission": "always-proceed"}, ""),
+                 (EDIT_DENY, {"permissions_allow": ["write_file(*)"]}, "")]
+        for deny, extra, expected in cases:
+            with tempfile.TemporaryDirectory() as home:
+                if "permissions_allow" in extra:
+                    path = Path(home) / ".gemini" / "antigravity-cli" / "settings.json"
+                    path.parent.mkdir(parents=True)
+                    path.write_text(json.dumps({"permissions": {"deny": sorted(deny),
+                                                                "allow": extra["permissions_allow"]}}))
+                else:
+                    self.settings(home, deny, **extra)
+                self.assertEqual(settings_profile(Path(home)), expected, (deny, extra))
+
+    def test_takeover_runs_accept_edits_in_the_worktree(self):
+        from nightshift.executors.architect import AntigravityEditor
+        from nightshift.providers.antigravity import EDIT_DENY
+        from nightshift.providers.base import Plan
+        runner = Runner()
+        editor = AntigravityEditor(ArchitectSettings("agy", executable="agy"), runner)
+        done = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Edited."}})
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as worktree:
+            self.settings(home, EDIT_DENY)
+            with (patch("pathlib.Path.home", return_value=Path(home)),
+                  patch.object(runner, "run", side_effect=[
+                      Result(["agy"], 0, "agy 1.6.0", "", False, 0), Result(["agy"], 0, done, "", False, 4)]) as run):
+                self.assertTrue(editor.ready())
+                self.assertTrue(editor.implement(Plan("Fix", "Fix it", ["a.py"]), Path(worktree)).ok)
+            argv, cwd, _ = run.call_args.args
+            self.assertEqual(cwd, Path(worktree))
+            self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
+            self.assertIn("--sandbox", argv)
+            (Path(worktree) / ".agents").mkdir()
+            (Path(worktree) / ".agents" / "hooks.json").write_text("{}")
+            with patch("pathlib.Path.home", return_value=Path(home)):
+                refused = editor.implement(Plan("Fix", "Fix it", ["a.py"]), Path(worktree))
+            self.assertFalse(refused.ok)
+            self.assertIn("extensions", refused.stderr)
+
+    def test_old_antigravity_or_planning_rules_cannot_take_over(self):
+        from nightshift.executors.architect import editor_for
+        from nightshift.providers.antigravity import EDIT_DENY
+        config = Config().architect
+        for deny, version in ((EDIT_DENY, "agy 1.5.2"), (DENY, "agy 1.6.0")):
+            runner = Runner()
+            with tempfile.TemporaryDirectory() as home:
+                self.settings(home, deny)
+                with (patch("pathlib.Path.home", return_value=Path(home)),
+                      patch.object(runner, "run", return_value=Result(["agy"], 0, version, "", False, 0))):
+                    self.assertIsNone(editor_for("agy", config, runner))

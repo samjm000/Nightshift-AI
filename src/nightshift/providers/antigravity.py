@@ -12,6 +12,43 @@ from .contract import SCHEMA, build_prompt, parse_decision, result_event
 FLAGS = ["--mode", "--sandbox", "--input-format", "--output-format", "--json-schema"]
 DENY = frozenset({"command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)",
                   "mcp(*)", "read_url(*)", "execute_url(*)"})
+# The rule set that also lets Antigravity take over a step: commands, web, MCP and unsandboxed
+# actions stay denied; file access is left to Antigravity's own default, where the workspace is
+# allowed and anything outside it asks (from 1.5.14), which headless mode refuses.
+EDIT_DENY = DENY - {"read_file(*)", "write_file(*)"}
+EDIT_MIN_VERSION = (1, 5, 14)
+WORKSPACE_EXTENSIONS = (".agents/hooks.json", ".agents/mcp_config.json", ".agents/plugins")
+
+
+def settings_profile(home: Path | None = None) -> str:
+    """'planning' (no file access at all), 'editing' (workspace files only) or '' (not safe)."""
+    google_home = (home or Path.home()) / ".gemini"
+    try:
+        settings = json.loads((google_home / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
+        permissions = settings["permissions"]
+        deny = permissions["deny"]
+        allow = permissions.get("allow", [])
+        if not all(isinstance(rules, list) and all(isinstance(rule, str) for rule in rules)
+                   for rules in (deny, allow)):
+            return ""
+        hooks = google_home / "config" / "hooks.json"
+        if (hooks.exists() or hooks.is_symlink()) and json.loads(hooks.read_text(encoding="utf-8")) != {}:
+            return ""
+    except (OSError, AttributeError, TypeError, KeyError, ValueError):
+        return ""
+    if DENY.issubset(deny):
+        return "planning"
+    opened = (settings.get("allowNonWorkspaceAccess") is True
+              or settings.get("toolPermission") in {"always-proceed", "proceed-in-sandbox"}
+              or any(rule.split("(")[0] in {"command", "unsandboxed", "mcp", "read_url", "execute_url"}
+                     or rule in {"read_file(*)", "write_file(*)"} for rule in allow))
+    return "editing" if EDIT_DENY.issubset(deny) and not opened else ""
+
+
+def version_at_least(text: str, minimum: tuple[int, ...]) -> bool:
+    import re
+    found = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    return bool(found) and tuple(int(part) for part in found.groups()) >= minimum
 
 
 class AntigravityArchitect(Architect):
@@ -29,28 +66,22 @@ class AntigravityArchitect(Architect):
         self.checked = True
 
     def check_permissions(self) -> None:
-        # Use the vendor's deny rules without changing the user's CLI preferences.
-        google_home = Path.home() / ".gemini"
-        config = google_home / "antigravity-cli" / "settings.json"
-        try:
-            permissions = json.loads(config.read_text(encoding="utf-8"))["permissions"]["deny"]
-            if not isinstance(permissions, list) or not all(isinstance(rule, str) for rule in permissions):
-                raise ValueError
-            if not DENY.issubset(permissions):
-                raise ValueError
-        except (OSError, AttributeError, TypeError, KeyError, ValueError) as exc:
+        # Use the vendor's own rules without changing the user's CLI preferences.
+        profile = settings_profile()
+        if profile == "editing" and not self.edit_version_ok():
+            profile = ""
+        if not profile:
             raise NightShiftError(
-                "Antigravity needs planning-only deny rules in ~/.gemini/antigravity-cli/settings.json. "
-                "See the NightShift setup guide.", "permission",
-            ) from exc
-        hooks = google_home / "config" / "hooks.json"
-        if hooks.exists() or hooks.is_symlink():
-            try:
-                if json.loads(hooks.read_text(encoding="utf-8")) != {}:
-                    raise ValueError
-            except (OSError, ValueError) as exc:
-                raise NightShiftError("Antigravity global lifecycle hooks must be cleared for NightShift.",
-                                      "permission") from exc
+                "Antigravity needs NightShift's deny rules in ~/.gemini/antigravity-cli/settings.json and no "
+                "global lifecycle hooks. See the NightShift setup guide.", "permission",
+            )
+
+    def edit_version_ok(self) -> bool:
+        if not hasattr(self, "_edit_version_ok"):
+            with TemporaryDirectory(prefix="nightshift-agy-") as directory:
+                result = self.runner.run([self.settings.executable, "--version"], Path(directory), 15)
+            self._edit_version_ok = result.ok and version_at_least(result.stdout + result.stderr, EDIT_MIN_VERSION)
+        return self._edit_version_ok
 
     def decide(self, request: ArchitectRequest) -> Decision:
         with TemporaryDirectory(prefix="nightshift-agy-") as directory:

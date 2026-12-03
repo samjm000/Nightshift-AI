@@ -15,10 +15,12 @@ from ..config import ArchitectSettings
 from ..git_manager import safe_path
 from ..process import Result, Runner, adapter_failure, require_flags
 from ..providers.base import Plan
+from ..providers.antigravity import WORKSPACE_EXTENSIONS, AntigravityArchitect, settings_profile
 from ..providers.codex import DISABLED as CODEX_DISABLED
+from ..providers.contract import result_event
 from .base import Executor
 
-TAKEOVER_PROVIDERS = {"claude", "codex", "mock"}
+TAKEOVER_PROVIDERS = {"claude", "codex", "agy", "mock"}
 CLAUDE_FLAGS = ["--print", "--output-format", "--tools", "--strict-mcp-config", "--mcp-config",
                 "--setting-sources", "--permission-mode", "--no-session-persistence", "--disable-slash-commands"]
 
@@ -107,6 +109,50 @@ class CodexEditor(Executor):
         return result
 
 
+class AntigravityEditor(Executor):
+    """Antigravity in accept-edits mode in the worktree. Its global rules (checked at every run) deny
+    commands, web, MCP and unsandboxed actions; files outside the worktree ask, which headless refuses."""
+
+    def __init__(self, settings: ArchitectSettings, runner: Runner):
+        self.settings = settings
+        self.runner = runner
+        self.feedback: dict = {}
+        self.planner = AntigravityArchitect(settings, runner)
+
+    def ready(self) -> bool:
+        return settings_profile() == "editing" and self.planner.edit_version_ok()
+
+    def implement(self, plan: Plan, worktree: Path) -> Result:
+        for name in plan.files:
+            safe_path(worktree, name)
+        if not self.ready():
+            raise NightShiftError("Antigravity's settings no longer allow a safe takeover.", "permission")
+        # Hooks, MCP servers and plugins in the repository would run outside the deny rules.
+        if found := [name for name in WORKSPACE_EXTENSIONS if (worktree / name).exists()]:
+            return Result(["agy"], 1, "", f"The repository has Antigravity extensions ({', '.join(found)}), "
+                          "so Antigravity can't take over here.", False, 0)
+        message = {"event": "user", "message": {"content": takeover_prompt(plan, self.feedback)}}
+        keyring_env = {key: os.environ[key] for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+                       if key in os.environ}
+        result = self.runner.run([
+            self.settings.executable, "--mode", "accept-edits", "--sandbox",
+            "--input-format", "stream-json", "--output-format", "stream-json", *self.settings.args,
+        ], worktree, self.settings.timeout_seconds, input_text=json.dumps(message) + "\n", env=keyring_env)
+        if not result.ok:
+            error = adapter_failure(result, "Antigravity")
+            if error.blocks:
+                raise error
+            return result
+        try:
+            status = result_event(result.stdout, "event")["result"]["status"]
+        except (KeyError, TypeError, ValueError):
+            status = ""
+        if status != "SUCCESS":
+            return Result(result.argv, 1, result.stdout, result.stderr or f"Antigravity finished with {status or 'no result'}.",
+                          False, result.duration_seconds)
+        return result
+
+
 def editor_for(name: str, settings: ArchitectSettings, runner: Runner) -> Executor | None:
     """The architect's own editor, or None if this architect can't safely take over."""
     from .mock import MockExecutor
@@ -115,6 +161,9 @@ def editor_for(name: str, settings: ArchitectSettings, runner: Runner) -> Execut
             return ClaudeEditor(settings.for_provider("claude"), runner)
         case "codex":
             return CodexEditor(settings.for_provider("codex"), runner)
+        case "agy":
+            editor = AntigravityEditor(settings.for_provider("agy"), runner)
+            return editor if editor.ready() else None
         case "mock":
             return MockExecutor()
     return None

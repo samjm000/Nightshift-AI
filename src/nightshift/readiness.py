@@ -64,6 +64,10 @@ def architect_signed_in(name: str, config: Config, runner: Runner, home: Path, c
         return "ok", f"Signed in ({mode})."
     if name == "agy":
         adapter.check_permissions()
+        from .providers.antigravity import settings_profile
+        if settings_profile() == "planning":
+            return "warn", ("Installed, planning only: it can't take over a step. Switch to the editing rules "
+                            "in the setup guide to let it. Run the full check to confirm sign-in.")
     return "warn", "Installed. This tool has no sign-in status command; run the full check to be sure."
 
 
@@ -201,7 +205,9 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
         add("memory", "Memory", "ok", f"{memory / 1024 ** 3:.0f} GB installed.")
     hours = config.execution.max_runtime_minutes / 60
     takeover = config.execution.architect_takeover
-    can_edit = [name for name in config.architect.preferred() if name in {"claude", "codex", "mock"}]
+    from .providers.antigravity import settings_profile
+    can_edit = [name for name in config.architect.preferred() if name in {"claude", "codex", "mock"}
+                or (name == "agy" and settings_profile() == "editing")]
     add("window", "Run window", "ok", f"Stops starting new work after {hours:g} hours. Each step gets "
         f"{config.execution.max_attempts} local attempts"
         + (f", then up to {takeover} by the architect." if takeover else "; architect takeover is off."))

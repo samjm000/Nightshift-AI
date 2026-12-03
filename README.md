@@ -156,7 +156,24 @@ Use the official CLI sign-in for each additional architect you want in your queu
 | Antigravity | Start `agy` to complete browser sign-in. Configure the planning-only rules below before running `nightshift architect check agy`. [Antigravity headless mode](https://antigravity.google/docs/cli/headless/) |
 | Grok Build | Run `GROK_HOME="$HOME/.nightshift/provider-homes/grok" grok login`. Use the matching path if you set `NIGHTSHIFT_HOME` or `--home`. This keeps the NightShift login profile separate from everyday Grok plugins and settings. Then run `nightshift architect check grok`. [Grok CLI settings](https://docs.grok.com/build/settings) |
 
-Merge these Antigravity planning-only denials into `permissions.deny` in
+To let Antigravity also **take over** a step the local model couldn't finish (like Claude
+Code and Codex), use this rule set instead. Commands, the web, MCP and unsandboxed actions
+stay denied. Files are left to Antigravity's own default: the project folder is allowed,
+and anything outside it asks, which an unattended run refuses. NightShift always pins the
+mode (plan for planning in an empty folder, accept-edits for a takeover in the task's
+worktree). It also requires Antigravity 1.5.14 or later and refuses a takeover in a
+repository that carries its own `.agents` hooks, MCP servers or plugins. Leave
+`allowNonWorkspaceAccess` off and don't add file, command or web allow rules.
+
+```json
+{
+  "permissions": {
+    "deny": ["command(*)", "unsandboxed(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
+  }
+}
+```
+
+For planning only, merge these Antigravity denials into `permissions.deny` in
 `~/.gemini/antigravity-cli/settings.json` for the account running NightShift.
 They also affect interactive Antigravity sessions under that account. NightShift
 checks these rules at dispatch and rejects a configured global lifecycle hook
@@ -259,8 +276,9 @@ mock executor.
   architect's repair plan). If it still can't pass validation, the architect takes over
   for up to 2 attempts and writes the change itself: Claude Code with only its Read, Edit
   and Write tools, or Codex in its workspace-write sandbox with the shell disabled, in the
-  task's worktree. Antigravity and Grok only plan, so when one of them leads, the next
-  architect in your list that can edit files writes the takeover. NightShift's scope and
+  task's worktree. Antigravity takes over too with its editing rules (below). Grok only
+  plans, so when it leads, the next architect in your list that can edit files writes the
+  takeover. NightShift's scope and
   validation checks apply to its work exactly as
   to the local model's. Set both numbers under Setup → Project, or with
   `nightshift retries --attempts 5 --takeover 2` (0 turns takeover off). Takeovers use more

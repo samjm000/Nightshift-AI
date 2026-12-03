@@ -46,11 +46,11 @@ implemented and covered by automated tests; **Partial** says what is left;
   steps survive a later failure. The draft PR collects them for review.
 - **The architect takes over before a step fails.** 5 local attempts (configurable), then
   up to 2 where Claude Code or Codex edits the files itself, under the same scope and
-  validation checks. Antigravity and Grok only plan: when one of them leads, the next
-  architect in your list that can edit files (Claude Code or Codex) writes the takeover.
-  Antigravity can't edit itself without lifting its global no-file-access rules, which
-  would also loosen its planning lock-down. The Codex takeover is not yet verified against
-  a live Codex.
+  validation checks. Antigravity takes over in accept-edits mode when its global rules use
+  NightShift's editing set (commands, web and MCP denied; outside-workspace files left to
+  ask, which headless refuses; 1.5.14+). Grok only plans; when it leads, the next
+  architect that can edit writes the takeover. The Codex and Antigravity takeovers are not
+  yet verified against the live tools.
 - **A failed task still stops the night.** Later tasks build on earlier ones on the
   same branch, so carrying on after a failure would stack work on a broken base.
 - **Acceptance tests are your validation commands.** Architects describe acceptance
