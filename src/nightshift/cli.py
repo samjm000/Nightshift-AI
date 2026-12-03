@@ -21,6 +21,7 @@ from .github_auth import check_github_account
 from .inference.lmstudio import detect_loaded_model, list_models, test_model
 from .managed_tools import install_github_cli
 from .process import Runner, redact
+from .publishing import CHOICES as PUBLISH_CHOICES, publish
 from .providers.claude import ClaudeArchitect
 from .providers.base import ArchitectRequest
 from .providers.registry import architect_for
@@ -61,6 +62,9 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("repository")
     inspect.add_argument("--local", action="store_true")
     project.add_parser("github-auth", help="Verify GitHub CLI sign-in")
+    project.add_parser("publishing", help="What happens to the night's branch when a run ends").add_argument(
+        "mode", choices=PUBLISH_CHOICES,
+        help="off: keep it local · push: push the branch · pull-request: push and open a draft pull request")
     project.add_parser("github-install", help="Install GitHub CLI privately for NightShift")
     branches = project.add_parser("branches", help="List branches in the registered clone as JSON")
     branches.add_argument("--fetch", action="store_true", help="Refresh origin's remote-tracking branches first")
@@ -275,6 +279,14 @@ def execute(args: argparse.Namespace) -> int:
     with run_lock(home):
         config = load(config_path)
         if args.command == "project":
+            if args.action == "publishing":
+                config.execution.auto_push = args.mode != "off"
+                config.execution.pull_request = args.mode == "pull-request"
+                save(config_path, config)
+                print({"off": "The night's branch stays on this computer.",
+                       "push": "The night's branch will be pushed to GitHub.",
+                       "pull-request": "The night's branch will be pushed and opened as a draft pull request."}[args.mode])
+                return 0
             if args.action == "github-install":
                 print(install_github_cli(home))
                 return 0
@@ -424,8 +436,16 @@ def end_of_night(home: Path, db: Database, config, supervisor: Supervisor, outpu
     except (NightShiftError, OSError, ValueError):
         pass
     finished = timestamp()
-    return write_handover(output, render_handover(ran, db.list(State.PENDING), branch, started, finished,
-                                                  ahead, stopped), finished)
+    waiting = db.list(State.PENDING)
+    published = None
+    if config.execution.auto_push and ahead:
+        done = sum(task.status == State.COMPLETED for task in ran)
+        title = f"NightShift {branch.removeprefix('nightshift/')}: {done} of {len(ran)} tasks done"
+        draft = render_handover(ran, waiting, branch, started, finished, ahead, stopped)
+        published = publish(home, Path(config.project.repository), branch, config.project.protected_branch,
+                            title, draft, pull_request=config.execution.pull_request)
+    return write_handover(output, render_handover(ran, waiting, branch, started, finished, ahead, stopped,
+                                                  published), finished)
 
 
 def main(argv: list[str] | None = None) -> int:

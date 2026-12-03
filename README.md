@@ -80,7 +80,16 @@ completed task adds one commit titled with the task, which the ledger links to
 its attempts and validation results. A failed task adds nothing, and the next
 task continues from the last good commit. A second run on the same day
 continues the same branch. In the pull request, review the night as a whole or
-revert individual task commits. The protected branch remains the safety
+revert individual task commits.
+
+By default the branch stays on your computer. To have it waiting on GitHub
+in the morning, choose **Setup → After the night**, or run
+`nightshift project publishing push` (push the branch) or
+`nightshift project publishing pull-request` (push it and open a draft pull
+request whose description is the handover). A later run on the same branch
+updates that pull request. The push never forces: if the branch on GitHub has
+commits NightShift does not, it reports the problem in the handover and leaves
+both copies alone. Opening pull requests uses GitHub CLI and your sign-in. The protected branch remains the safety
 boundary. GitHub clones managed by the app live under `~/.nightshift/projects`.
 Desktop and terminal commands use the same queue, preferences, and reports.
 The run continues if you close the desktop window. `nightshift log` shows

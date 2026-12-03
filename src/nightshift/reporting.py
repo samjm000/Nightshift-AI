@@ -244,7 +244,7 @@ def task_timing(task: Task) -> dict[str, float]:
 
 
 def render_handover(run: list[Task], waiting: list[Task], branch: str, started: str, finished: str,
-                    ahead: int | None = None, stopped: str = "") -> str:
+                    ahead: int | None = None, stopped: str = "", published=None) -> str:
     """The end-of-night handover: what was done, what went wrong, and where the time went."""
     done = [task for task in run if task.status == "completed"]
     blocker = next((task for task in run if task.status != "completed"), None)
@@ -257,6 +257,8 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
              + (f", stopped at \"{' '.join(blocker.description.split())}\"" if blocker else "")]
     if waiting:
         lines.append(f"Still queued: {len(waiting)} task{'s' * (len(waiting) != 1)}")
+    if published is not None and published.summary():
+        lines.append(f"GitHub: {published.summary()}")
     lines.extend(["", "## Tasks", ""])
     if not run:
         lines.append("No tasks ran." + (f" {stopped}" if stopped else ""))
@@ -293,6 +295,8 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
                             f"(under {SLOW_TOKENS_PER_SECOND:g}). Try a smaller model or more GPU offload.")
     if stopped and run:
         problems.append(f"- Run stopped: {stopped}")
+    if published is not None and published.problem:
+        problems.append(f"- **GitHub**: {published.problem} The branch is still on this computer.")
     if waiting and blocker:
         problems.append(f"- Not started, waiting on the task above: "
                         + "; ".join(" ".join(task.description.split()) for task in waiting[:10]))

@@ -110,11 +110,18 @@ class GitHubDeviceLogin:
 
 
 def open_device_page() -> bool:
+    return open_github_page(DEVICE_URL)
+
+
+def open_github_page(url: str) -> bool:
+    """Open a github.com page in the user's browser (the Windows browser under WSL)."""
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9._/-]*", url):
+        raise ValueError("Only github.com pages can be opened.")
     if os.environ.get("WSL_DISTRO_NAME") and (windows_shell := shutil.which("powershell.exe")):
         subprocess.Popen(
-            [windows_shell, "-NoProfile", "-NonInteractive", "-Command", f"Start-Process '{DEVICE_URL}'"],
+            [windows_shell, "-NoProfile", "-NonInteractive", "-Command", f"Start-Process '{url}'"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
         return True
-    return webbrowser.open(DEVICE_URL)
+    return webbrowser.open(url)

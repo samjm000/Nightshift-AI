@@ -113,6 +113,14 @@
               <div class="row"><button class="btn ghost" id="demoBtn">Try the demo</button><button class="btn" id="connectBtn">Connect GitHub</button></div>
             </div>
             <div class="setting">
+              <div><div class="label">After the night</div><div class="hint">Where the night's branch goes when NightShift is over.</div></div>
+              <select class="field compact" id="publishing">
+                <option value="off">Keep it on this computer</option>
+                <option value="push">Push the branch to GitHub</option>
+                <option value="pull-request">Push and open a draft pull request</option>
+              </select>
+            </div>
+            <div class="setting">
               <div><div class="label">Validation command</div><div class="hint">Runs after every change. Required for real overnight runs.</div></div>
               <code class="value" id="setupValidation">none</code>
             </div>

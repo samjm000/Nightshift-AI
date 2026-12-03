@@ -21,6 +21,7 @@ function inline(text) {
   return escapeHtml(text)
     .replace(/(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?\+00:00/g, "$1 $2 UTC")
     .replace(/\b([0-9a-f]{10})[0-9a-f]{30}\b/g, "$1")
+    .replace(/(https:\/\/github\.com\/[\w.\/-]+)/g, '<a data-url="$1">$1</a>')
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|\s)✓(\s)/g, '$1<span class="ok">✓</span>$2')
@@ -133,6 +134,7 @@ function render() {
   $("#setupProject").textContent = s.project.connected ? s.project.name : "No project connected";
   $("#setupSource").textContent = s.project.connected ? `starts from ${s.project.source}` : "";
   $("#setupValidation").textContent = s.project.validation || "none";
+  if (document.activeElement !== $("#publishing")) $("#publishing").value = s.publishing;
   $("#connectBtn").textContent = s.project.connected && !s.demo ? "Change project" : "Connect GitHub";
   $("#modelName").textContent = s.local.model || (s.local.provider === "mock" ? "Mock executor" : "No model");
   $("#modelLed").classList.toggle("on", Boolean(s.local.model));
@@ -238,7 +240,7 @@ function renderLedger() {
 function renderHandover() {
   const handover = state.handover;
   const html = handover
-    ? markdown(handover.content, {metaPrefixes: ["Branch:", "Started:", "Finished:", "Result:", "Still queued:"]})
+    ? markdown(handover.content, {metaPrefixes: ["Branch:", "Started:", "Finished:", "Result:", "Still queued:", "GitHub:"]})
     : `<div class="empty"><svg><use href="#i-sunrise"/></svg><strong>No handover yet</strong>
        When a NightShift ends, a summary lands here: what got done, any problems, and where the time went.</div>`;
   setHtml($("#handover"), "handover", html);
@@ -463,6 +465,11 @@ function wire() {
   $("#demoBtn").addEventListener("click", () => act(api(state?.demo ? "leave_demo" : "start_demo"),
     {onOk: result => { selectedId = result.task_id || ""; rendered = {}; lastHandover = null; }}));
   $("#detectBtn").addEventListener("click", () => act(api("detect_model", $("#endpoint").value)));
+  $("#publishing").addEventListener("change", event => act(api("set_publishing", event.target.value)));
+  document.addEventListener("click", event => {
+    const link = event.target.closest("a[data-url]");
+    if (link) { event.preventDefault(); api("open_link", link.dataset.url); }
+  });
   $("#endpoint").addEventListener("input", () => state && render());
 
   const addTask = () => {

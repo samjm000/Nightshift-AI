@@ -61,7 +61,9 @@ class Execution:
     max_tasks_per_run: int = 5
     max_runtime_minutes: int = 360
     auto_commit: bool = True
+    # After the night: push the overnight branch to origin, and optionally open a draft pull request.
     auto_push: bool = False
+    pull_request: bool = False
 
 
 @dataclass
@@ -176,8 +178,10 @@ def load(path: Path) -> Config:
             )
             if not valid:
                 raise invalid(f"Invalid setting architect.providers.{name}.{key}.")
-    if config.execution.auto_push:
-        raise invalid("v0.1 supports local commits only. Set execution.auto_push to false.")
+    if config.execution.pull_request and not config.execution.auto_push:
+        raise invalid("execution.pull_request needs execution.auto_push: the branch must be pushed first.")
+    if config.execution.auto_push and not config.execution.auto_commit:
+        raise invalid("execution.auto_push needs execution.auto_commit.")
     if not config.project.protected_branch or config.project.protected_branch.startswith(("-", "nightshift/")):
         raise invalid("Invalid protected branch.")
     if not config.reporting.output_directory.strip():

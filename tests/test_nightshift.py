@@ -700,7 +700,8 @@ class Components(unittest.TestCase):
     def test_invalid_yaml_values(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"
-            for content in ("execution: {max_attempts: 0}", "execution: {auto_push: true}",
+            for content in ("execution: {max_attempts: 0}", "execution: {pull_request: true}",
+                            "execution: {auto_push: true, auto_commit: false}",
                             "executor: {provider: aider}", "validation: {commands: ['a && b']}",
                             "executor: {base_url: 'https://example.com/v1'}", "wrong: {}", "[broken"):
                 with self.subTest(content=content):

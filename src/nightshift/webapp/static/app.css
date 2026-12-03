@@ -270,3 +270,6 @@ code.value { font: 12px var(--mono); color: var(--muted); background: var(--bg);
 
 .install { margin-top: 12px; padding: 12px 14px; border-radius: 10px; background: var(--accent-soft); border: 1px solid rgba(139,124,246,.35); color: var(--muted); font-size: 12.5px; display: flex; gap: 12px; align-items: center; }
 .install b { color: var(--text); font-weight: 600; display: block; }
+select.field.compact { width: auto; min-width: 270px; }
+.doc a { color: var(--accent); text-decoration: none; cursor: pointer; }
+.doc a:hover { text-decoration: underline; }

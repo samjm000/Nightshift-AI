@@ -16,7 +16,7 @@ from ..cli import report_directory
 from ..config import ARCHITECT_LABELS, load
 from ..database import Database
 from ..errors import NightShiftError
-from ..github_auth import DEVICE_URL, GitHubDeviceLogin, open_device_page, require_github_cli
+from ..github_auth import DEVICE_URL, GitHubDeviceLogin, open_device_page, open_github_page, require_github_cli
 from ..launching import worker_command
 from ..login import architect_login, open_login_terminal
 from ..process import redact
@@ -109,6 +109,8 @@ class Api:
                       "model": config.executor.model if config.executor.provider == "aider" else "",
                       "provider": config.executor.provider},
             "default_branch": date.today().isoformat(),
+            "publishing": ("pull-request" if config.execution.pull_request
+                           else "push" if config.execution.auto_push else "off"),
             "tasks": rows,
             "selected": None if chosen is None else {
                 "id": chosen.id, "status": chosen.status.value, "ledger": render_ledger(chosen),
@@ -236,6 +238,15 @@ class Api:
         if self.login is not None:
             login, self.login = self.login, None
             login.cancel()
+
+    def set_publishing(self, mode: str) -> dict:
+        return self.command(["project", "publishing", mode], "Saving")
+
+    def open_link(self, url: str) -> bool:
+        try:
+            return open_github_page(url)
+        except (ValueError, OSError):
+            return False
 
     def install_github_cli(self) -> dict:
         return self.command(["project", "github-install"], "Downloading and verifying GitHub CLI")

@@ -53,7 +53,7 @@ class Git:
 
     def run(self, cwd: Path, *args: str, output_limit: int = 256_000) -> str:
         command = ["git", "-c", "core.hooksPath=/dev/null"]
-        if args[0] in {"clone", "fetch"} and (gh := find_github_cli(self.home)):
+        if args[0] in {"clone", "fetch", "push", "remote"} and (gh := find_github_cli(self.home)):
             command.extend(["-c", f"credential.https://github.com.helper=!{shlex.quote(gh)} auth git-credential"])
         result = self.runner.run(
             [*command, *args], cwd, 60,
@@ -62,7 +62,7 @@ class Git:
         )
         if not result.ok:
             detail = "timed out" if result.timed_out else redact(result.stderr.strip() or result.stdout.strip())
-            if args[0] in {"clone", "fetch"} and re.search(
+            if args[0] in {"clone", "fetch", "push"} and re.search(
                 r"authentication failed|terminal prompts disabled|could not read username|repository not found|403",
                 detail, re.IGNORECASE,
             ):
@@ -111,7 +111,15 @@ class Git:
         else:
             checkout.parent.mkdir(parents=True, exist_ok=True)
             self.run(checkout.parent, "clone", "--no-recurse-submodules", "--", url, str(checkout))
-        protected = self.run(checkout, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").strip()
+        if not self.run(checkout, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/origin/").strip():
+            raise NightShiftError(f"{owner}/{repo} is empty, so there is no branch to start from. Add a first "
+                                  "commit on GitHub (for example, create a README), then try again.", "configuration")
+        try:
+            protected = self.run(checkout, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").strip()
+        except NightShiftError:
+            # Cloned while the repository was empty: Git never recorded GitHub's default branch. Ask again.
+            self.run(checkout, "remote", "set-head", "origin", "--auto")
+            protected = self.run(checkout, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").strip()
         if not protected.startswith("origin/"):
             raise NightShiftError("GitHub origin has no usable default branch.", "configuration")
         branch = protected.removeprefix("origin/")
