@@ -1,0 +1,381 @@
+from dataclasses import asdict, replace
+from pathlib import Path
+from shutil import which
+from tempfile import TemporaryDirectory
+from time import monotonic
+
+from .config import Config
+from .database import Database, timestamp
+from .errors import NightShiftError
+from .executors.aider import AiderExecutor
+from .executors.base import Executor
+from .executors.mock import MockExecutor
+from .git_manager import Git, safe_path
+from .process import Runner, redact
+from .providers.base import Architect, ArchitectConnection, ArchitectRequest, Decision, Plan
+from .providers.mock import MockArchitect
+from .providers.registry import architect_for
+from .reporting import render_ledger, write_ledger
+from .tasks import ACTIVE, State, Task
+from .test_runner import validate
+
+
+class Supervisor:
+    def __init__(self, db: Database, config: Config, home: Path, *,
+                 architect: Architect | None = None, executor: Executor | None = None,
+                 architects: list[ArchitectConnection] | None = None):
+        self.db = db
+        self.config = config
+        self.home = home
+        self.runner = Runner(monotonic() + config.execution.max_runtime_minutes * 60)
+        self.git = Git(self.runner)
+        if architects is not None:
+            connections = architects
+        elif architect is not None:
+            connections = [ArchitectConnection(config.architect.provider, architect)]
+        else:
+            connections = [
+                ArchitectConnection(name, architect_for(name, config.architect, self.runner, home))
+                for name in config.architect.preferred()
+            ]
+        self.architects = {connection.name: connection for connection in connections}
+        if not connections or len(self.architects) != len(connections) or any(not name for name in self.architects):
+            raise ValueError("Provide at least one architect with a unique name.")
+        self.executor = executor or (MockExecutor() if config.executor.provider == "mock"
+                                     else AiderExecutor(config.executor, self.runner))
+
+    def allow(self, task: Task) -> None:
+        project = self.config.project
+        if not project.repository or (task.repository, task.protected_branch) != (
+            project.repository, project.protected_branch,
+        ):
+            raise NightShiftError("Task repository and protected branch must match the registered project.", "permission")
+        repo = Path(task.repository)
+        if not repo.is_absolute() or repo.resolve() != repo or self.home.is_relative_to(repo):
+            raise NightShiftError("Repository path changed or contains the NightShift data directory.", "permission")
+
+    def worktree_path(self, task: Task) -> Path:
+        path = self.home / "worktrees" / task.id
+        if path.parent.is_symlink() or path.is_symlink() or (task.worktree and Path(task.worktree) != path):
+            raise NightShiftError("Unexpected worktree path.", "permission")
+        return path
+
+    def update(self, task: Task, state: State | None = None, **changes) -> Task:
+        task = self.db.update(task, state, **changes)
+        write_ledger(self.home, task)
+        return task
+
+    def recover(self) -> None:
+        for task in self.db.recover():
+            write_ledger(self.home, task)
+        for task in self.db.list(State.INTERRUPTED):
+            if task.checkpoint is None:
+                continue
+            try:
+                self.allow(task)
+                self.finish(task, self.worktree_path(task))
+            except (NightShiftError, OSError) as exc:
+                self.record_error(task, exc, State.INTERRUPTED)
+
+    def run(self, limit: int) -> list[Task]:
+        self.recover()
+        completed = []
+        for task in self.db.list(State.PENDING)[:limit]:
+            try:
+                self.runner.remaining(60)
+            except NightShiftError:
+                break
+            completed.append(self.run_task(task))
+            if completed[-1].report.get("error", {}).get("kind") in {"rate_limit", "authentication", "transient"}:
+                break
+        return completed
+
+    def preflight_overnight(self) -> None:
+        project = self.config.project
+        if not project.repository:
+            raise NightShiftError("Connect a project before starting an overnight run.", "configuration")
+        real_architect = any(name != "mock" for name in self.config.architect.preferred())
+        if (real_architect or self.config.executor.provider != "mock") and not self.config.validation.commands:
+            raise NightShiftError("Set a validation command before starting an overnight run with real tools.",
+                                  "configuration")
+        if real_architect and self.config.executor.provider == "mock":
+            raise NightShiftError("Select LM Studio rather than the mock executor for an overnight run with real architects.",
+                                  "configuration")
+        if real_architect and not any(
+            name != "mock" and which(self.config.architect.for_provider(name).executable)
+            for name in self.config.architect.preferred()
+        ):
+            raise NightShiftError("Install at least one architect from the preferred queue before starting.",
+                                  "dependency")
+        repo = self.git.repository(Path(project.repository), project.protected_branch)
+        if self.config.execution.auto_commit:
+            try:
+                self.git.run(repo, "var", "GIT_AUTHOR_IDENT")
+                self.git.run(repo, "var", "GIT_COMMITTER_IDENT")
+            except NightShiftError as exc:
+                raise NightShiftError(f"Configure a Git name and email for the project before the run. {exc}",
+                                      "configuration") from exc
+        if isinstance(self.executor, AiderExecutor):
+            with TemporaryDirectory(prefix="nightshift-preflight-") as directory:
+                self.executor.check(Path(directory))
+            self.executor.check_model()
+
+    def run_task(self, task: Task) -> Task:
+        try:
+            self.allow(task)
+            if not self.config.validation.commands and (
+                any(name != "mock" for name in self.config.architect.preferred())
+                or self.config.executor.provider != "mock"
+            ):
+                raise NightShiftError("Configure at least one validation command for real adapters.", "configuration")
+            selected = task.architect if task.architect in self.architects else next(iter(self.architects))
+            task = self.update(task, State.PLANNING, architect=selected,
+                                  executor=self.config.executor.provider)
+            return self.execute(task)
+        except KeyboardInterrupt:
+            current = self.db.get(task.id)
+            if current.status in ACTIVE:
+                self.record_error(current, NightShiftError("Run interrupted.", "interrupted"), State.INTERRUPTED)
+            raise
+        except (NightShiftError, OSError) as exc:
+            current = self.db.get(task.id)
+            kind = getattr(exc, "kind", "permission")
+            if current.status in {State.PENDING, *ACTIVE}:
+                state = State.FAILED
+                if current.status == State.PENDING or kind == "permission" or getattr(exc, "blocks", False):
+                    state = State.BLOCKED
+                if current.checkpoint or kind == "runtime":
+                    state = State.INTERRUPTED
+                return self.record_error(current, exc, state)
+            raise
+
+    def record_error(self, task: Task, exc: Exception, state: State) -> Task:
+        report = task.report
+        report["error"] = {"kind": getattr(exc, "kind", "permission"), "message": str(exc)}
+        if result := getattr(exc, "result", None):
+            report["attempts"][-1]["executor"] = asdict(result)
+        if (attempts := report.get("attempts")) and "finished_at" not in attempts[-1]:
+            attempts[-1]["finished_at"] = timestamp()
+        return self.update(task, state if state != task.status else None, report=redact(report))
+
+    def execute(self, task: Task) -> Task:
+        root = self.worktree_path(task)
+        root.parent.mkdir(parents=True, exist_ok=True)
+        if task.worktree is None:
+            repo = Path(task.repository)
+            base = (self.git.resolve_base(repo, task.base_ref) if task.base_ref
+                    else self.git.base(repo, task.protected_branch))
+            task = self.update(task, worktree=str(root), base_commit=base)
+        if not root.exists():
+            self.git.create(task, root)
+        self.git.guard(task, root)
+        while task.status == State.PLANNING:
+            task = self.execute_step(task, root)
+        return task
+
+    def execute_step(self, task: Task, root: Path) -> Task:
+        previous = task.step_attempts
+        completed = [step for step in task.report.get("steps", []) if step.get("completed_at")]
+        accepted_tree = completed[-1]["tree"] if completed else task.base_commit
+        accepted_paths = {name for step in completed for name in step["files"]}
+        if not previous and completed and self.git.stage(root, accepted_paths, editable=set()) != accepted_tree:
+            raise NightShiftError("Completed checklist work changed before the next step.", "permission")
+        if previous and previous[-1].get("validated_tree"):
+            task = self.update(task, State.VALIDATING)
+            return self.review(task, root, accepted_tree, accepted_paths)
+        previous_plan = Plan(**previous[-1]["plan"]) if previous else None
+        feedback = self.feedback(previous[-1]) if previous else {}
+        for attempt_number in range(len(previous) + 1, self.config.execution.max_attempts + 1):
+            number = task.attempts + 1
+            request = self.request(task, root, number, previous_plan, feedback)
+            task, decision = self.ask_architect(task, request)
+            plan = self.plan(decision, root, previous_plan)
+            report = task.report
+            attempts = report.setdefault("attempts", [])
+            attempt = {"number": number, "step": task.next_step, "started_at": timestamp(), "plan": asdict(plan)}
+            attempts.append(attempt)
+            task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
+            result = self.executor.implement(plan, root)
+            attempt["executor"] = asdict(result)
+            task = self.update(task, State.VALIDATING, report=redact(report))
+            self.git.guard(task, root)
+            tree = self.stage_step(root, set(plan.files), accepted_tree, accepted_paths)
+            passed = False
+            if result.ok:
+                tests = validate(self.runner, root, self.config.validation.commands, self.config.validation.timeout_seconds)
+                attempt["tests"] = [asdict(test) for test in tests]
+                task = self.update(task, report=redact(report))
+                self.git.guard(task, root)
+                if self.stage_step(root, set(plan.files), accepted_tree, accepted_paths) != tree:
+                    raise NightShiftError("Validation changed the proposed files.", "permission")
+                passed = all(test.ok for test in tests)
+            attempt["outcome"] = "passed" if passed else "failed"
+            attempt["finished_at"] = timestamp()
+            if passed:
+                attempt["validated_tree"] = tree
+            task = self.update(task, report=redact(report))
+            if passed:
+                return self.review(task, root, accepted_tree, accepted_paths)
+            previous_plan, feedback = plan, self.feedback(attempt)
+            if attempt_number < self.config.execution.max_attempts:
+                task = self.update(task, State.PLANNING)
+        raise NightShiftError("Attempt limit exhausted; inspect the attempt results.", "attempt_limit")
+
+    def stage_step(self, root: Path, paths: set[str], accepted_tree: str,
+                   accepted_paths: set[str]) -> str:
+        tree = self.git.stage(root, paths | accepted_paths, editable=paths)
+        if accepted_paths and self.git.staged_paths_since(root, accepted_tree) - paths:
+            raise NightShiftError("Changes outside the current checklist step's plan.", "permission")
+        return tree
+
+    def review(self, task: Task, root: Path, accepted_tree: str, accepted_paths: set[str]) -> Task:
+        report = task.report
+        attempt = report["attempts"][-1]
+        plan, tree = Plan(**attempt["plan"]), attempt["validated_tree"]
+        if self.stage_step(root, set(plan.files), accepted_tree, accepted_paths) != tree:
+            raise NightShiftError("Validated files changed before review.", "permission")
+        report["diff_stat"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat")
+        report["patch"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", output_limit=32_000)
+        patch = (self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv",
+                              accepted_tree, "--", output_limit=12_000)
+                 if accepted_paths else report["patch"][:12_000])
+        task = self.update(task, report=redact(report))
+        request = self.request(task, root, task.attempts, plan, {
+            **self.feedback(attempt), "patch": redact(patch),
+        })
+        task, review = self.ask_architect(task, request)
+        report = task.report
+        if review.status != "completed":
+            raise self.decision_error(review, "Architect declined validation results.")
+        report["review"] = review.summary
+        if (step := task.next_step) is not None:
+            steps = report["steps"]
+            steps[step - 1].update(
+                completed_at=timestamp(), architect=task.architect, files=sorted(set(plan.files)),
+                tree=tree, review=review.summary, validation_commands=len(attempt.get("tests", [])),
+            )
+            if step < len(steps):
+                return self.update(task, State.PLANNING, report=redact(report))
+        checkpoint = {"tree": tree, "auto_commit": self.config.execution.auto_commit}
+        task = self.update(task, checkpoint=checkpoint, report=redact(report))
+        return self.finish(task, root)
+
+    def finish(self, task: Task, root: Path) -> Task:
+        checkpoint = task.checkpoint
+        self.git.guard(task, root, check_head=not checkpoint["auto_commit"])
+        if not checkpoint["auto_commit"] and self.git.run(root, "write-tree").strip() != checkpoint["tree"]:
+            raise NightShiftError("Validated index changed before completion.", "permission")
+        commit = self.git.commit(task, root, checkpoint["tree"]) if checkpoint["auto_commit"] else None
+        report = task.report
+        report.pop("error", None)
+        return self.update(task, State.COMPLETED, commit_sha=commit, checkpoint=None, report=report)
+
+    @staticmethod
+    def decision_error(decision: Decision, fallback: str) -> NightShiftError:
+        return NightShiftError(decision.summary or fallback, "permission" if decision.status == "blocked" else "architect")
+
+    def ask_architect(self, task: Task, request: ArchitectRequest) -> tuple[Task, Decision]:
+        names = list(self.architects)
+        selected = names.index(task.architect)
+        for index in range(selected, len(names)):
+            connection = self.architects[names[index]]
+            self.runner.remaining(60)
+            try:
+                remaining = connection.remaining_percent() if connection.remaining_percent else None
+            except NightShiftError:
+                remaining = None
+            if remaining is not None and not 0 <= remaining <= 100:
+                remaining = None
+            if remaining is not None and 0 <= remaining < 5:
+                reason = "low_quota"
+                failure = NightShiftError(f"{connection.name} has less than 5% remaining.", "rate_limit")
+            else:
+                try:
+                    decision = connection.adapter.decide(replace(
+                        request, handovers=task.report.get("handovers", []), ledger=render_ledger(task),
+                    ))
+                    return task, decision
+                except NightShiftError as exc:
+                    if exc.kind not in {"rate_limit", "authentication", "dependency", "transient", "timeout"}:
+                        raise
+                    failure = exc
+                    reason = exc.kind
+            if index + 1 == len(names):
+                raise failure
+            successor = names[index + 1]
+            report = task.report
+            report.setdefault("handovers", []).append({
+                "from": connection.name, "to": successor, "reason": reason,
+                "remaining_percent": remaining, "phase": task.status.value,
+                "attempt": request.attempt, "step": request.step, "time": timestamp(),
+                "previous_plan": asdict(request.previous_plan) if request.previous_plan else None,
+                "outcome": request.feedback.get("outcome"),
+            })
+            task = self.update(task, architect=successor, report=redact(report))
+        raise AssertionError("Architect selection did not terminate")
+
+    def plan(self, decision: Decision, root: Path, previous: Plan | None) -> Plan:
+        plan = decision.plan
+        if decision.status != "implement" or plan is None:
+            raise self.decision_error(decision, "Architect did not provide an implementation plan.")
+        if not plan.instructions.strip() or not 1 <= len(plan.files) <= 24:
+            raise NightShiftError("Plan must specify instructions and 1–24 file paths.", "protocol")
+        for name in plan.files:
+            safe_path(root, name)
+            if not shareable(name):
+                raise NightShiftError(f"Restricted plan path: {name!r}", "permission")
+        if previous and set(previous.files) - set(plan.files):
+            raise NightShiftError("Repair plan omitted a prior planned path.", "protocol")
+        return plan
+
+    def request(self, task: Task, root: Path, number: int, previous: Plan | None,
+                feedback: dict) -> ArchitectRequest:
+        step = task.next_step
+        description = task.report["steps"][step - 1]["description"] if step is not None else task.description
+        if all(isinstance(connection.adapter, MockArchitect) for connection in self.architects.values()):
+            return ArchitectRequest(description, number, [], {}, previous, feedback, step=step,
+                                    brief=task.report.get("brief", ""))
+        tracked = [name for name in self.git.tracked(root) if shareable(name)]
+        needles = set(description.lower().split())
+        tracked.sort(key=lambda name: (
+            name not in (previous.files if previous else []),
+            not any(word in name.lower() for word in needles if len(word) > 3),
+            not Path(name).name.lower().startswith("readme"),
+            name,
+        ))
+        excerpts = {}
+        budget = 24_000
+        for name in tracked[:60]:
+            try:
+                path = safe_path(root, name)
+                if not path.is_file():
+                    continue
+                with path.open("rb") as file:
+                    data = file.read(min(3000, budget))
+                if b"\0" in data:
+                    continue
+                excerpts[name] = data.decode("utf-8")
+                budget -= len(data)
+                if budget <= 0:
+                    break
+            except (NightShiftError, OSError, UnicodeError):
+                continue
+        return ArchitectRequest(redact(description), number, tracked[:600], redact(excerpts),
+                                previous, redact(feedback), step=step, brief=redact(task.report.get("brief", "")))
+
+    @staticmethod
+    def feedback(attempt: dict) -> dict:
+        def compact(result: dict) -> dict:
+            return {**result, "stdout": result["stdout"][-1800:], "stderr": result["stderr"][-1800:]}
+
+        executor = attempt.get("executor")
+        return {
+            "outcome": attempt.get("outcome", "interrupted"),
+            "executor": compact(executor) if executor else None,
+            "tests": [compact(test) for test in attempt.get("tests", [])],
+        }
+
+
+def shareable(name: str) -> bool:
+    return not any(part.startswith(".env") or part in {".git", ".ssh", ".aws", ".claude"}
+                   or part.endswith((".pem", ".key", ".p12")) for part in name.lower().split("/"))

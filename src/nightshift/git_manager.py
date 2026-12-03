@@ -1,0 +1,213 @@
+import re
+import shlex
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
+
+from .errors import NightShiftError
+from .github_auth import credential_environment
+from .managed_tools import find_github_cli
+from .process import Runner, redact
+from .tasks import Task
+
+
+def github_repository(value: str) -> tuple[str, str]:
+    value = value.strip()
+    try:
+        if "://" in value:
+            url = urlsplit(value)
+            if url.scheme != "https" or url.netloc.lower() != "github.com" or url.query or url.fragment:
+                raise ValueError
+            value = url.path.strip("/")
+        match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})", value)
+        if match is None:
+            raise ValueError
+        owner, repository = match.groups()
+        repository = repository.lower().removesuffix(".git")
+        if repository in {"", ".", ".."}:
+            raise ValueError
+        return owner.lower(), repository.lower()
+    except ValueError as exc:
+        raise NightShiftError("Enter a github.com HTTPS URL or owner/repository.", "configuration") from exc
+
+
+def safe_path(root: Path, name: str) -> Path:
+    path = PurePosixPath(name)
+    if (not name or name != path.as_posix() or path.is_absolute()
+            or any(part in {".", ".."} or part.lower() == ".git" for part in path.parts)
+            or not path.parts or any(ord(char) < 32 for char in name)):
+        raise NightShiftError(f"Invalid worktree path: {name!r}", "permission")
+    target = root
+    for part in path.parts:
+        target = target / part
+        if target.is_symlink():
+            raise NightShiftError(f"Symlink in worktree path: {name!r}", "permission")
+    if target.exists() and not target.is_file():
+        raise NightShiftError(f"Expected a regular file: {name!r}", "permission")
+    return target
+
+
+class Git:
+    def __init__(self, runner: Runner, home: Path | None = None):
+        self.runner = runner
+        self.home = home
+
+    def run(self, cwd: Path, *args: str, output_limit: int = 256_000) -> str:
+        command = ["git", "-c", "core.hooksPath=/dev/null"]
+        if args[0] in {"clone", "fetch"} and (gh := find_github_cli(self.home)):
+            command.extend(["-c", f"credential.https://github.com.helper=!{shlex.quote(gh)} auth git-credential"])
+        result = self.runner.run(
+            [*command, *args], cwd, 60,
+            env=credential_environment() | {"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
+            output_limit=output_limit,
+        )
+        if not result.ok:
+            detail = "timed out" if result.timed_out else redact(result.stderr.strip() or result.stdout.strip())
+            if args[0] in {"clone", "fetch"} and re.search(
+                r"authentication failed|terminal prompts disabled|could not read username|repository not found|403",
+                detail, re.IGNORECASE,
+            ):
+                raise NightShiftError(f"GitHub repository access failed. Check the URL and sign in with an account "
+                                      f"that can read it. {detail}", "authentication")
+            raise NightShiftError(f"git {args[0]}: {detail}", "permission" if "Permission denied" in detail else "git")
+        return result.stdout
+
+    def repository(self, path: Path, branch: str) -> Path:
+        if not path.is_dir():
+            raise NightShiftError(f"Repository directory unavailable: {path}", "configuration")
+        root = Path(self.run(path, "rev-parse", "--show-toplevel").strip()).resolve()
+        if root != path.resolve():
+            raise NightShiftError("Register the Git repository root.", "configuration")
+        self.run(root, "check-ref-format", f"refs/heads/{branch}")
+        self.base(root, branch)
+        return root
+
+    def base(self, path: Path, branch: str) -> str:
+        return self.run(path, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").strip()
+
+    def branch_refs(self, path: Path) -> list[str]:
+        output = self.run(path, "for-each-ref", "--format=%(refname)%09%(symref)",
+                          "refs/heads/", "refs/remotes/")
+        if output.endswith("[output truncated]"):
+            raise NightShiftError("Branch listing exceeds the supported size.", "configuration")
+        return [ref for line in output.splitlines() for ref, target in [line.split("\t", 1)]
+                if not target and not ref.startswith("refs/heads/nightshift/")]
+
+    def fetch_origin(self, path: Path) -> None:
+        self.run(path, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                 "origin", "+refs/heads/*:refs/remotes/origin/*")
+
+    def connect_github(self, home: Path, value: str, *, refresh: bool = False) -> tuple[Path, str]:
+        owner, repo = github_repository(value)
+        checkout = home / "projects" / owner / repo
+        if checkout.resolve() != checkout:
+            raise NightShiftError("The GitHub checkout path must not use symlinks.", "permission")
+        url = f"https://github.com/{owner}/{repo}.git"
+        if checkout.exists():
+            origin = self.run(checkout, "config", "--local", "--get", "remote.origin.url").strip()
+            if github_repository(origin) != (owner, repo):
+                raise NightShiftError("Existing checkout belongs to a different GitHub repository.", "permission")
+            if refresh:
+                self.fetch_origin(checkout)
+        else:
+            checkout.parent.mkdir(parents=True, exist_ok=True)
+            self.run(checkout.parent, "clone", "--no-recurse-submodules", "--", url, str(checkout))
+        protected = self.run(checkout, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").strip()
+        if not protected.startswith("origin/"):
+            raise NightShiftError("GitHub origin has no usable default branch.", "configuration")
+        branch = protected.removeprefix("origin/")
+        if branch.startswith("nightshift/"):
+            raise NightShiftError("The remote default branch conflicts with reserved NightShift branches.", "configuration")
+        return self.repository(checkout, branch), branch
+
+    def resolve_base(self, path: Path, ref: str) -> str:
+        if (not ref.startswith(("refs/heads/", "refs/remotes/"))
+                or ref.startswith("refs/heads/nightshift/")):
+            raise NightShiftError("Select a local branch or a remote-tracking branch.", "configuration")
+        self.run(path, "check-ref-format", ref)
+        if ref not in self.branch_refs(path):
+            raise NightShiftError(f"Source branch is unavailable: {ref}", "configuration")
+        return self.run(path, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+
+    @staticmethod
+    def branch(task: Task) -> str:
+        return task.branch
+
+    def create(self, task: Task, path: Path) -> None:
+        repo = Path(task.repository)
+        # The branch can already exist if a prior worktree creation stopped partway.
+        branch = self.branch(task)
+        branches = self.run(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").splitlines()
+        if f"refs/heads/{branch}" in branches:
+            if self.base(repo, branch) != task.base_commit:
+                raise NightShiftError("Existing task branch has an unexpected commit.", "permission")
+            self.run(repo, "worktree", "add", "--", str(path), branch)
+        else:
+            self.run(repo, "worktree", "add", "-b", branch, "--", str(path), task.base_commit)
+
+    def guard(self, task: Task, path: Path, *, check_head: bool = True) -> None:
+        if path.is_symlink() or not path.is_dir():
+            raise NightShiftError("Task worktree is missing or unsafe.", "permission")
+        repo = Path(task.repository)
+        for cwd in (repo, path):
+            if Path(self.run(cwd, "rev-parse", "--show-toplevel").strip()).resolve() != cwd:
+                raise NightShiftError("Unexpected Git top-level directory.", "permission")
+        common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if self.run(repo, *common) != self.run(path, *common):
+            raise NightShiftError("Worktree belongs to a different repository.", "permission")
+        if self.run(path, "symbolic-ref", "HEAD").strip() != f"refs/heads/{self.branch(task)}":
+            raise NightShiftError("Worktree switched off the task branch.", "permission")
+        if check_head and self.head(path) != task.base_commit:
+            raise NightShiftError("Task branch moved outside NightShift.", "permission")
+
+    def head(self, path: Path) -> str:
+        return self.run(path, "rev-parse", "HEAD").strip()
+
+    def tracked(self, path: Path) -> list[str]:
+        output = self.run(path, "ls-files", "-z")
+        if output and not output.endswith("\0"):
+            raise NightShiftError("Git path listing exceeds the supported size.", "configuration")
+        return list(dict.fromkeys(output.split("\0")[:-1]))
+
+    def stage(self, path: Path, allowed: set[str], *, editable: set[str] | None = None) -> str:
+        output = self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+        if output and not output.endswith("\0"):
+            raise NightShiftError("Changed path listing exceeds the supported size.", "configuration")
+        records = output.split("\0")[:-1]
+        changed = {record[3:] for record in records}
+        if changed - allowed:
+            raise NightShiftError(f"Changes outside planned files: {sorted(changed - allowed)}", "permission")
+        for name in changed:
+            safe_path(path, name)
+        unstaged = sorted(record[3:] for record in records if record[1] != " ")
+        if editable is not None and set(unstaged) - editable:
+            raise NightShiftError("Changes outside the current checklist step's plan.", "permission")
+        if unstaged:
+            self.run(path, "add", "-A", "--", *(f":(literal){name}" for name in unstaged))
+        return self.run(path, "write-tree").strip()
+
+    def staged_paths_since(self, path: Path, tree: str) -> set[str]:
+        output = self.run(path, "diff", "--cached", "--no-ext-diff", "--no-renames",
+                          "--name-only", "-z", tree, "--")
+        if output and not output.endswith("\0"):
+            raise NightShiftError("Staged path listing exceeds the supported size.", "configuration")
+        return set(output.split("\0")[:-1])
+
+    def commit(self, task: Task, path: Path, tree: str) -> str | None:
+        self.guard(task, path, check_head=False)
+        head = self.head(path)
+        message = f"NightShift task {task.id}"
+        if head != task.base_commit:
+            parents = self.run(path, "rev-list", "--parents", "-n", "1", "HEAD").split()
+            if (parents == [head, task.base_commit]
+                    and self.run(path, "show", "-s", "--format=%B", "HEAD").strip() == message
+                    and self.run(path, "rev-parse", "HEAD^{tree}").strip() == tree):
+                return head
+            raise NightShiftError("Task branch moved outside NightShift.", "permission")
+        if self.run(path, "write-tree").strip() != tree:
+            raise NightShiftError("Validated index changed before commit.", "permission")
+        if self.run(path, "rev-parse", "HEAD^{tree}").strip() == tree:
+            return None
+        # Commit the validated tree, then compare-and-swap only the task ref.
+        commit = self.run(path, "commit-tree", tree, "-p", head, "-m", message).strip()
+        self.run(path, "update-ref", f"refs/heads/{self.branch(task)}", commit, head)
+        return commit

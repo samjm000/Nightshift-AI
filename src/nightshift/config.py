@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import os
+import re
+import shlex
+from dataclasses import asdict, dataclass, field, fields, replace
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .errors import NightShiftError
+
+ARCHITECT_LABELS = {
+    "claude": "Claude Code", "codex": "OpenAI Codex", "agy": "Google Antigravity",
+    "grok": "Grok Build", "mock": "Mock",
+}
+DEFAULT_LOCAL_URL = "http://127.0.0.1:1234/v1"
+
+
+@dataclass
+class Project:
+    repository: str = ""
+    protected_branch: str = "main"
+    source_ref: str = ""
+
+
+@dataclass
+class ArchitectSettings:
+    provider: str = "mock"
+    timeout_seconds: int = 900
+    executable: str = "claude"
+    args: list[str] = field(default_factory=list)
+    order: list[str] = field(default_factory=list)
+    providers: dict = field(default_factory=dict)
+
+    def preferred(self) -> list[str]:
+        return self.order or [self.provider]
+
+    def for_provider(self, name: str) -> ArchitectSettings:
+        executable = name
+        args = []
+        if name == self.provider:
+            executable = self.executable if self.executable != "claude" else name
+            args = self.args
+        defaults = {"executable": executable, "args": args, "timeout_seconds": self.timeout_seconds}
+        return replace(self, provider=name, **(defaults | self.providers.get(name, {})))
+
+
+@dataclass
+class ExecutorSettings:
+    provider: str = "mock"
+    model: str = ""
+    base_url: str = DEFAULT_LOCAL_URL
+    timeout_seconds: int = 900
+    executable: str = "aider"
+    args: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Execution:
+    max_attempts: int = 3
+    max_tasks_per_run: int = 5
+    max_runtime_minutes: int = 360
+    auto_commit: bool = True
+    auto_push: bool = False
+
+
+@dataclass
+class Validation:
+    commands: list = field(default_factory=list)
+    timeout_seconds: int = 300
+
+
+@dataclass
+class Reporting:
+    output_directory: str = "./nightshift-reports"
+
+
+@dataclass
+class Config:
+    project: Project = field(default_factory=Project)
+    architect: ArchitectSettings = field(default_factory=ArchitectSettings)
+    executor: ExecutorSettings = field(default_factory=ExecutorSettings)
+    execution: Execution = field(default_factory=Execution)
+    validation: Validation = field(default_factory=Validation)
+    reporting: Reporting = field(default_factory=Reporting)
+
+
+def invalid(message: str) -> NightShiftError:
+    return NightShiftError(message, "configuration")
+
+
+def validate_architect_order(order: list[str], executor_provider: str) -> None:
+    if any(not isinstance(name, str) or name not in ARCHITECT_LABELS for name in order) or len(set(order)) != len(order):
+        raise invalid(f"architect.order must contain unique providers: {', '.join(ARCHITECT_LABELS)}.")
+    if len(order) > 1 and "mock" in order and executor_provider != "mock":
+        raise invalid("Include mock in a fallback queue only with the mock executor.")
+
+
+def yaml_module():
+    try:
+        import yaml
+    except ImportError as exc:
+        raise NightShiftError("Install the PyYAML dependency.", "dependency") from exc
+    return yaml
+
+
+def command_args(command: str | list[str]) -> list[str]:
+    if isinstance(command, str):
+        try:
+            command = shlex.split(command)
+        except ValueError as exc:
+            raise invalid(f"Invalid validation command: {exc}") from exc
+    if not isinstance(command, list) or not command or not all(
+        isinstance(arg, str) and arg and "\0" not in arg for arg in command
+    ):
+        raise invalid("Validation commands must be nonempty strings or argv lists.")
+    if any(arg in {";", "&", "&&", "|", "||", ">", ">>", "<", "2>"} for arg in command):
+        raise invalid("Validation commands must use direct argv without shell operators.")
+    return command
+
+
+def validate_endpoint(base_url: str) -> None:
+    try:
+        endpoint = urlsplit(base_url)
+        endpoint_port = endpoint.port
+    except ValueError as exc:
+        raise invalid("Invalid inference URL.") from exc
+    if (endpoint.scheme not in {"http", "https"} or endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or endpoint.username is not None or endpoint.query or endpoint.fragment
+            or endpoint_port == 0 or endpoint.path.rstrip("/") != "/v1"):
+        raise invalid("Use a loopback OpenAI-compatible URL ending in /v1.")
+
+
+def validate_executor(settings: ExecutorSettings) -> None:
+    validate_endpoint(settings.base_url)
+    if settings.provider == "aider" and not re.fullmatch(r"[A-Za-z0-9_.:/@+-]+", settings.model):
+        raise invalid("Set executor.model to the server's exact model ID.")
+
+
+def load(path: Path) -> Config:
+    yaml = yaml_module()
+    try:
+        raw = yaml.safe_load(path.read_text())
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise invalid(f"Could not read {path}: {exc}") from exc
+    config = Config()
+    if not isinstance(raw, dict) or set(raw) - {item.name for item in fields(config)}:
+        raise invalid("Configuration must be a mapping with known sections.")
+    for section, values in raw.items():
+        target = getattr(config, section)
+        if not isinstance(values, dict):
+            raise invalid(f"{section} must be a mapping.")
+        for key, value in values.items():
+            if key not in {item.name for item in fields(target)} or type(value) is not type(getattr(target, key)):
+                raise invalid(f"Unknown or invalid setting {section}.{key}.")
+            if type(value) is int and value <= 0:
+                raise invalid(f"{section}.{key} must be positive.")
+            if isinstance(value, str) and "\0" in value:
+                raise invalid(f"{section}.{key} contains a NUL character.")
+            setattr(target, key, value)
+    for adapter, choices in ((config.architect, ARCHITECT_LABELS), (config.executor, {"mock", "aider"})):
+        if adapter.provider not in choices or not adapter.executable.strip():
+            raise invalid("Invalid adapter provider or executable.")
+        if any(not isinstance(arg, str) or "\0" in arg for arg in adapter.args):
+            raise invalid("Adapter args must be strings.")
+    validate_architect_order(config.architect.preferred(), config.executor.provider)
+    for name, options in config.architect.providers.items():
+        if name not in ARCHITECT_LABELS or name == "mock" or not isinstance(options, dict):
+            raise invalid("architect.providers requires a mapping for a supported real architect.")
+        for key, value in options.items():
+            valid = (
+                (key == "executable" and isinstance(value, str) and bool(value.strip()) and "\0" not in value)
+                or (key == "timeout_seconds" and type(value) is int and value > 0)
+                or (key == "args" and isinstance(value, list)
+                    and all(isinstance(arg, str) and "\0" not in arg for arg in value))
+            )
+            if not valid:
+                raise invalid(f"Invalid setting architect.providers.{name}.{key}.")
+    if config.execution.auto_push:
+        raise invalid("v0.1 supports local commits only. Set execution.auto_push to false.")
+    if not config.project.protected_branch or config.project.protected_branch.startswith(("-", "nightshift/")):
+        raise invalid("Invalid protected branch.")
+    if not config.reporting.output_directory.strip():
+        raise invalid("Set reporting.output_directory to a directory.")
+    validate_executor(config.executor)
+    config.validation.commands = [command_args(command) for command in config.validation.commands]
+    return config
+
+
+def save(path: Path, config: Config) -> None:
+    yaml = yaml_module()
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(yaml.safe_dump(asdict(config), sort_keys=False))
+    os.replace(temporary, path)

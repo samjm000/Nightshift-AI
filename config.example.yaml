@@ -1,0 +1,36 @@
+# Copy to ~/.nightshift/config.yaml after init, then use project add.
+project:
+  repository: ""
+  protected_branch: main
+  source_ref: "" # Optional default source ref selected in the GitHub dialog.
+
+architect:
+  provider: claude
+  timeout_seconds: 900
+  executable: claude
+  args: [] # e.g. [--model, sonnet]
+  order: [] # Optional ordered provider names. Empty uses provider above.
+  providers: {} # Optional per-provider executable, timeout_seconds and args.
+
+executor:
+  provider: aider
+  model: REPLACE_WITH_LOCAL_MODEL_ID # Use an exact ID advertised by /v1/models.
+  base_url: http://127.0.0.1:1234/v1
+  timeout_seconds: 900
+  executable: aider
+  args: [] # e.g. [--edit-format, diff]
+
+execution:
+  max_attempts: 3
+  max_tasks_per_run: 5
+  max_runtime_minutes: 360
+  auto_commit: true
+  auto_push: false
+
+validation:
+  commands:
+    - [python3, -m, pytest] # Replace with the project's trusted validation command.
+  timeout_seconds: 300
+
+reporting:
+  output_directory: ./nightshift-reports # Relative to the NightShift data directory.

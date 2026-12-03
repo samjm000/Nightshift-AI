@@ -1,0 +1,642 @@
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from nightshift.cli import main
+from nightshift.config import Config, load, save
+from nightshift.database import Database
+from nightshift.errors import NightShiftError
+from nightshift.executors.aider import AiderExecutor
+from nightshift.executors.mock import MockExecutor
+from nightshift.git_manager import Git, safe_path
+from nightshift.inference.lmstudio import detect_loaded_model, test_model
+from nightshift.process import Result, Runner, adapter_failure, redact
+from nightshift.providers.antigravity import AntigravityArchitect
+from nightshift.providers.base import ArchitectConnection, ArchitectRequest, Decision, Plan
+from nightshift.providers.claude import ClaudeArchitect
+from nightshift.providers.codex import CodexArchitect
+from nightshift.providers.grok import GrokArchitect
+from nightshift.providers.mock import MockArchitect
+from nightshift.reporting import write_reports
+from nightshift.scheduler import run_lock
+from nightshift.supervisor import Supervisor
+from nightshift.tasks import State
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+
+class Workspace(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-qb", "main")
+        git(self.repo, "config", "user.name", "NightShift Tests")
+        git(self.repo, "config", "user.email", "test@example.invalid")
+        (self.repo / "README.md").write_text("Example\n")
+        git(self.repo, "add", "README.md")
+        git(self.repo, "commit", "-qm", "Initial")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        self.home = self.root / "data"
+        self.home.mkdir()
+        self.db = Database(self.home / "queue.sqlite3")
+        self.db.init()
+        self.config = Config()
+        self.config.project.repository = str(self.repo)
+        self.config.validation.commands = [[sys.executable, "-c",
+            "from pathlib import Path; assert Path('nightshift-demo.txt').read_text() == 'Demo task\\n'"]]
+
+    def add(self):
+        return self.db.add("Demo task", str(self.repo), "main")
+
+    def run_one(self, **kwargs):
+        return Supervisor(self.db, self.config, self.home, **kwargs).run(1)[0]
+
+    def test_task_creation_transition_and_persistence(self):
+        item = self.add()
+        reopened = Database(self.db.path)
+        self.assertEqual(reopened.get(item.id).status, State.PENDING)
+        item = reopened.update(item, State.PLANNING)
+        with self.assertRaises(NightShiftError):
+            reopened.update(item, State.COMPLETED)
+        self.assertEqual(self.db.get(item.id).status, State.PLANNING)
+
+    def test_restart_recovers_running_task(self):
+        item = self.db.update(self.add(), State.PLANNING)
+        restarted = Supervisor(Database(self.db.path), self.config, self.home)
+        self.assertEqual(restarted.run(1), [])
+        self.assertEqual(self.db.get(item.id).status, State.INTERRUPTED)
+        save(self.home / "config.yaml", self.config)
+        self.assertEqual(main(["--home", str(self.home), "task", "retry", item.id]), 0)
+        self.assertEqual(self.run_one().status, State.COMPLETED)
+
+    def test_run_excludes_concurrent_recovery(self):
+        with run_lock(self.home), self.assertRaises(NightShiftError), run_lock(self.home):
+            self.fail("Acquired a held lock")
+
+    def test_mock_worktree_commit_and_reports(self):
+        item = self.add()
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.attempts, 1)
+        self.assertEqual(Path(task.worktree, "nightshift-demo.txt").read_text(), "Demo task\n")
+        self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
+        self.assertEqual(git(self.repo, "rev-parse", f"nightshift/{item.id}"), task.commit_sha)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        out = self.home / "reports"
+        self.assertIn("completed", write_reports(out, [task]).read_text())
+        report = json.loads((out / f"{item.id}.json").read_text())
+        self.assertEqual(report["report"]["attempts"][0]["tests"][0]["returncode"], 0)
+        self.assertIn("+Demo task", report["report"]["patch"])
+
+    def test_auto_commit_false(self):
+        self.config.execution.auto_commit = False
+        self.add()
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertIsNone(task.commit_sha)
+        self.assertIn("nightshift-demo.txt", git(task.worktree, "diff", "--cached", "--name-only"))
+
+    def test_plan_can_delete_a_tracked_file(self):
+        class RemoveFile(MockArchitect):
+            def decide(self, request):
+                if request.feedback.get("outcome") == "passed":
+                    return Decision("completed", "Removed")
+                return Decision("implement", "Remove README", Plan("Remove README", "Delete it", ["README.md"]))
+
+        class RemoveExecutor(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / "README.md").unlink()
+                return Result(["mock"], 0, "", "", False, 0)
+
+        self.config.validation.commands = [[sys.executable, "-c",
+            "from pathlib import Path; assert not Path('README.md').exists()"]]
+        self.add()
+        task = self.run_one(architect=RemoveFile(), executor=RemoveExecutor())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(git(task.worktree, "ls-tree", "--name-only", "HEAD"), "")
+        self.assertTrue((self.repo / "README.md").is_file())
+
+    def test_review_outage_keeps_validated_result_for_retry(self):
+        class ReviewUnavailable(MockArchitect):
+            def decide(self, request):
+                if request.feedback.get("outcome") == "passed":
+                    raise NightShiftError("Service unavailable", "transient")
+                return super().decide(request)
+
+        self.config.execution.max_attempts = 1
+        self.add()
+        blocked = self.run_one(architect=ReviewUnavailable())
+        self.assertEqual(blocked.status, State.BLOCKED)
+        save(self.home / "config.yaml", self.config)
+        self.assertEqual(main(["--home", str(self.home), "task", "retry", blocked.id]), 0)
+        completed = self.run_one()
+        self.assertEqual(completed.status, State.COMPLETED)
+        self.assertEqual(completed.attempts, 1)
+
+    def test_three_architects_handover_on_low_quota_and_rate_limit(self):
+        item = self.add()
+        readings = iter([40.0, 4.0])
+        calls = []
+        db = self.db
+        case = self
+
+        class First(MockArchitect):
+            def decide(self, request):
+                calls.append("first")
+                return super().decide(request)
+
+        class Second(MockArchitect):
+            def decide(self, request):
+                calls.append("second")
+                case.assertEqual(request.handovers[0]["remaining_percent"], 4.0)
+                raise NightShiftError("Rate limited", "rate_limit")
+
+        class Third(MockArchitect):
+            def decide(self, request):
+                calls.append("third")
+                case.assertEqual(db.get(item.id).architect, "third")
+                case.assertEqual([event["reason"] for event in request.handovers], ["low_quota", "rate_limit"])
+                case.assertEqual(request.previous_plan.files, ["nightshift-demo.txt"])
+                case.assertEqual(request.feedback["tests"][0]["returncode"], 0)
+                case.assertIn("+Demo task", request.feedback["patch"])
+                return super().decide(request)
+
+        task = self.run_one(architects=[
+            ArchitectConnection("first", First(), lambda: next(readings)),
+            ArchitectConnection("second", Second()),
+            ArchitectConnection("third", Third()),
+        ])
+        self.assertEqual(calls, ["first", "second", "third"])
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.attempts, 1)
+        self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
+        self.assertIn("first → second", write_reports(self.home / "reports", [task]).read_text())
+
+    def test_configured_codex_agy_grok_queue_hands_off_validated_work(self):
+        self.config.architect.order = ["codex", "agy", "grok"]
+        self.add()
+
+        def codex(_adapter, request):
+            if request.feedback.get("outcome") == "passed":
+                raise NightShiftError("Codex usage limit", "rate_limit")
+            return MockArchitect().decide(request)
+
+        def grok(_adapter, request):
+            self.assertEqual(request.feedback["tests"][0]["returncode"], 0)
+            self.assertIn("codex → agy", request.ledger)
+            self.assertIn("agy → grok", request.ledger)
+            return MockArchitect().decide(request)
+
+        with (patch.object(CodexArchitect, "decide", autospec=True, side_effect=codex),
+              patch.object(AntigravityArchitect, "decide", side_effect=NightShiftError("Log in", "authentication")),
+              patch.object(GrokArchitect, "decide", autospec=True, side_effect=grok)):
+            task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.architect, "grok")
+        self.assertEqual(task.attempts, 1)
+        self.assertEqual([event["reason"] for event in task.report["handovers"]], ["rate_limit", "authentication"])
+
+    def test_checklist_handover_passes_live_ledger_and_keeps_one_branch(self):
+        item = self.db.add("Overnight batch", str(self.repo), "main", ["Prepare notes", "Add example"])
+        self.config.execution.max_attempts = 1
+        self.config.validation.commands = [[sys.executable, "-c",
+            "from pathlib import Path; assert Path('nightshift-demo-1.txt').read_text().strip() == 'Prepare notes'"]]
+        readings = iter([70.0, 30.0, 4.0])
+        case = self
+
+        class Successor(MockArchitect):
+            def decide(self, request):
+                case.assertEqual(request.step, 2)
+                case.assertIn("- [x] 1. Prepare notes", request.ledger)
+                case.assertIn("first → successor", request.ledger)
+                case.assertEqual(request.ledger, (case.home / "ledgers" / f"{item.id}.md").read_text())
+                return super().decide(request)
+
+        task = self.run_one(architects=[
+            ArchitectConnection("first", MockArchitect(), lambda: next(readings)),
+            ArchitectConnection("successor", Successor()),
+        ])
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.attempts, 2)
+        self.assertEqual([step["architect"] for step in task.report["steps"]], ["first", "successor"])
+        self.assertEqual(git(self.repo, "rev-list", "--count", f"main..nightshift/{item.id}"), "1")
+        self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
+        self.assertEqual(Path(task.worktree, "nightshift-demo-2.txt").read_text(), "Add example\n")
+        ledger = (self.home / "ledgers" / f"{item.id}.md").read_text()
+        self.assertIn("- [x] 2. Add example", ledger)
+        self.assertIn(task.commit_sha, ledger)
+
+    def test_checklist_restores_completed_step_after_interruption(self):
+        class InterruptSecondStep(MockArchitect):
+            def decide(self, request):
+                if request.step == 2:
+                    raise KeyboardInterrupt
+                return super().decide(request)
+
+        self.config.execution.max_attempts = 1
+        self.config.validation.commands = []
+        item = self.db.add("Batch", str(self.repo), "main", ["First", "Second"])
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_one(architect=InterruptSecondStep())
+        interrupted = self.db.get(item.id)
+        self.assertEqual(interrupted.status, State.INTERRUPTED)
+        self.assertEqual(interrupted.next_step, 2)
+        first_completed = interrupted.report["steps"][0]["completed_at"]
+        save(self.home / "config.yaml", self.config)
+        self.assertEqual(main(["--home", str(self.home), "task", "retry", item.id]), 0)
+        resumed = self.run_one()
+        self.assertEqual(resumed.status, State.COMPLETED)
+        self.assertEqual(resumed.report["steps"][0]["completed_at"], first_completed)
+        self.assertEqual([attempt["step"] for attempt in resumed.report["attempts"]], [1, 2])
+
+    def test_checklist_blocks_undeclared_changes_to_prior_step(self):
+        class ChangesPriorFile(MockExecutor):
+            def implement(self, plan, worktree):
+                if plan.files == ["nightshift-demo-2.txt"]:
+                    (worktree / "nightshift-demo-1.txt").write_text("Out of scope\n")
+                return super().implement(plan, worktree)
+
+        self.config.validation.commands = []
+        self.db.add("Batch", str(self.repo), "main", ["First", "Second"])
+        task = self.run_one(executor=ChangesPriorFile())
+        self.assertEqual(task.status, State.BLOCKED)
+        self.assertEqual(task.next_step, 2)
+        self.assertIn("outside the current checklist", task.report["error"]["message"])
+        self.assertEqual(git(self.repo, "rev-parse", f"nightshift/{task.id}"), self.base)
+
+    def test_architect_unavailable_preserves_queue(self):
+        class Offline(MockArchitect):
+            def decide(self, request):
+                raise NightShiftError("No login", "authentication")
+        item = self.add()
+        following = self.add()
+        result = Supervisor(self.db, self.config, self.home, architect=Offline()).run(2)
+        self.assertEqual([task.id for task in result], [item.id])
+        self.assertEqual(result[0].status, State.BLOCKED)
+        self.assertEqual(result[0].attempts, 0)
+        self.assertEqual(self.db.get(following.id).status, State.PENDING)
+
+    def test_executor_failure_is_bounded(self):
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["mock"], 9, "", "broken", False, 0)
+        self.add()
+        task = self.run_one(executor=Broken())
+        self.assertEqual(task.status, State.FAILED)
+        self.assertEqual(task.attempts, 3)
+        self.assertEqual(task.report["attempts"][-1]["executor"]["returncode"], 9)
+        self.assertIsNone(task.commit_sha)
+
+    def test_test_failure_gets_bounded_repairs(self):
+        self.config.validation.commands = [[sys.executable, "-c", "raise SystemExit(7)"]]
+        self.add()
+        task = self.run_one()
+        self.assertEqual(task.status, State.FAILED)
+        self.assertEqual(task.attempts, self.config.execution.max_attempts)
+        self.assertTrue(all(attempt["tests"][0]["returncode"] == 7 for attempt in task.report["attempts"]))
+        self.assertEqual(git(self.repo, "rev-parse", f"nightshift/{task.id}"), self.base)
+
+    def test_repair_receives_failure_and_can_complete(self):
+        class RepairingArchitect(MockArchitect):
+            def decide(self, request):
+                if request.attempt == 2 and request.feedback.get("outcome") == "failed":
+                    if request.feedback["tests"][0]["returncode"] != 1:
+                        raise AssertionError("Missing test failure")
+                return super().decide(request)
+
+        class RepairingExecutor(MockExecutor):
+            calls = 0
+
+            def implement(self, plan, worktree):
+                self.calls += 1
+                if self.calls == 1:
+                    (worktree / plan.files[0]).write_text("bad\n")
+                    return Result(["mock"], 0, "", "", False, 0)
+                return super().implement(plan, worktree)
+
+        self.add()
+        task = self.run_one(architect=RepairingArchitect(), executor=RepairingExecutor())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.attempts, 2)
+
+    def test_recovery_detects_commit_made_before_db_write(self):
+        self.add()
+        real_commit = Git.commit
+
+        def crash_after_commit(git_manager, *args):
+            real_commit(git_manager, *args)
+            raise KeyboardInterrupt
+
+        with patch.object(Git, "commit", crash_after_commit), self.assertRaises(KeyboardInterrupt):
+            self.run_one()
+        task = self.db.list()[0]
+        self.assertEqual(task.status, State.INTERRUPTED)
+        branch = f"nightshift/{task.id}"
+        commit = git(self.repo, "rev-parse", branch)
+        Supervisor(self.db, self.config, self.home).recover()
+        recovered = self.db.get(task.id)
+        self.assertEqual(recovered.status, State.COMPLETED)
+        self.assertEqual(recovered.commit_sha, commit)
+        self.assertEqual(git(self.repo, "rev-list", "--count", f"main..{branch}"), "1")
+
+    def test_git_ref_and_out_of_scope_guards(self):
+        repo = self.repo
+        class Unsafe(MockExecutor):
+            def implement(self, plan, worktree):
+                git(repo, "branch", "unrelated")
+                git(worktree, "checkout", "-q", "unrelated")
+                return super().implement(plan, worktree)
+        self.add()
+        task = self.run_one(executor=Unsafe())
+        self.assertEqual(task.status, State.BLOCKED)
+        self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
+        self.assertEqual(git(self.repo, "rev-parse", "unrelated"), self.base)
+        for name in ("../escape", ".git/config", "/tmp/file"):
+            with self.assertRaises(NightShiftError):
+                safe_path(Path(task.worktree), name)
+
+    def test_out_of_scope_edit_blocks(self):
+        class OutOfScope(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / "README.md").write_text("Unauthorized edit\n")
+                return super().implement(plan, worktree)
+        self.add()
+        task = self.run_one(executor=OutOfScope())
+        self.assertEqual(task.status, State.BLOCKED)
+        self.assertIn("outside planned files", task.report["error"]["message"])
+
+    def test_allowlist_is_rechecked(self):
+        self.add()
+        self.config.project.repository = str(self.root / "different")
+        task = self.run_one()
+        self.assertEqual(task.status, State.BLOCKED)
+        self.assertIsNone(task.worktree)
+
+    def test_cli_flow(self):
+        home = str(self.root / "cli")
+        def command(*args):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = main(["--home", home, *args])
+            self.assertEqual(code, 0)
+            return output.getvalue().strip()
+        command("init")
+        command("project", "add", str(self.repo))
+        self.assertEqual(command("architect", "queue", "mock", "claude"), "mock → claude")
+        self.assertEqual(command("architect", "queue"), "mock → claude")
+        command("architect", "queue", "mock")
+        task_id = command("task", "add", "CLI demo")
+        self.assertIn(task_id, command("task", "list"))
+        self.assertIn("completed", command("run", "--once"))
+        self.assertEqual(json.loads(command("task", "show", task_id))["status"], "completed")
+        self.assertIn("completed: 1", command("status"))
+        self.assertTrue(Path(command("report")).is_file())
+        batch_id = command("task", "add", "CLI checklist", "--step", "One", "--step", "Two")
+        self.assertIn("- [ ] 1. One", command("task", "ledger", batch_id))
+        self.assertIn("completed", command("run", "--once"))
+        self.assertIn("- [x] 2. Two", command("task", "ledger", batch_id))
+
+    def test_selecting_a_remote_tracking_branch_keeps_existing_refs_unchanged(self):
+        git(self.repo, "checkout", "-qb", "feature")
+        (self.repo / "feature.txt").write_text("Feature branch only\n")
+        git(self.repo, "add", "feature.txt")
+        git(self.repo, "commit", "-qm", "Feature")
+        feature = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        ref = "refs/remotes/origin/feature"
+        git(self.repo, "update-ref", ref, feature)
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", ref)
+        save(self.home / "config.yaml", self.config)
+        root_args = ["--home", str(self.home)]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(main([*root_args, "project", "branches"]), 0)
+        refs = json.loads(output.getvalue())
+        self.assertIn(ref, refs)
+        self.assertNotIn("refs/remotes/origin/HEAD", refs)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(main([*root_args, "task", "add", "--base-ref", ref, "--", "Demo task"]), 0)
+        item = self.db.get(output.getvalue().strip())
+        self.assertEqual(item.base_ref, ref)
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.base_commit, feature)
+        self.assertEqual(git(self.repo, "rev-parse", ref), feature)
+        self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
+        self.assertTrue(Path(task.worktree, "feature.txt").is_file())
+
+    def test_fetch_origin_exposes_branches_without_creating_local_branches(self):
+        origin = self.root / "origin"
+        git(self.root, "clone", "-q", str(self.repo), str(origin))
+        git(origin, "branch", "upstream")
+        git(self.repo, "remote", "add", "origin", str(origin))
+        save(self.home / "config.yaml", self.config)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["--home", str(self.home), "project", "branches", "--fetch"])
+        self.assertEqual(code, 0)
+        self.assertIn("refs/remotes/origin/upstream", json.loads(output.getvalue()))
+        self.assertEqual(git(self.repo, "branch", "--list", "upstream"), "")
+
+    def test_github_connect_uses_default_branch_and_reuses_the_managed_clone(self):
+        git(self.repo, "branch", "-m", "trunk")
+        git(self.repo, "branch", "feature")
+        credentials_home = self.root / "git-home"
+        credentials_home.mkdir()
+        git(self.root, "config", "--file", str(credentials_home / ".gitconfig"),
+            f"url.{self.repo.as_uri()}.insteadOf", "https://github.com/demo/example.git")
+        save(self.home / "config.yaml", Config())
+        with patch.dict(os.environ, {"HOME": str(credentials_home)}):
+            for value in ("https://github.com/Demo/Example.git", "demo/example"):
+                self.assertEqual(main(["--home", str(self.home), "project", "connect", value]), 0)
+        project = load(self.home / "config.yaml").project
+        self.assertEqual(project.protected_branch, "trunk")
+        self.assertEqual(Path(project.repository), self.home / "projects" / "demo" / "example")
+        self.assertIn("refs/remotes/origin/feature", Git(Runner()).branch_refs(Path(project.repository)))
+
+    def test_project_wizard_inspects_and_saves_selected_branch(self):
+        git(self.repo, "branch", "feature")
+        save(self.home / "config.yaml", Config())
+        args = ["--home", str(self.home)]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(main([*args, "project", "inspect", "--local", str(self.repo)]), 0)
+        inspected = json.loads(output.getvalue())
+        self.assertIn("refs/heads/feature", inspected["branches"])
+        self.assertEqual(load(self.home / "config.yaml").project.repository, "")
+        self.assertEqual(main([*args, "project", "add", str(self.repo), "--protected-branch", "main",
+                               "--source-ref", "refs/heads/feature", "--test", "python3 -m pytest"]), 0)
+        config = load(self.home / "config.yaml")
+        self.assertEqual(config.project.source_ref, "refs/heads/feature")
+        self.assertEqual(config.project.protected_branch, "main")
+        self.assertEqual(config.validation.commands, [["python3", "-m", "pytest"]])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(main([*args, "task", "add", "New note", "--brief=- Document setup"]), 0)
+        task = self.db.get(output.getvalue().strip())
+        self.assertEqual(task.base_ref, "refs/heads/feature")
+        self.assertEqual(task.report["steps"][0]["description"], "Document setup")
+
+    def test_local_autodetect_saves_only_after_a_chat_test(self):
+        save(self.home / "config.yaml", self.config)
+        args = ["--home", str(self.home), "local", "detect", "--url", "http://127.0.0.1:1234/v1"]
+        with (patch("nightshift.cli.detect_loaded_model", return_value="local/coder"),
+              patch("nightshift.cli.test_model", side_effect=NightShiftError("Chat test failed"))):
+            self.assertEqual(main(args), 1)
+        self.assertEqual(load(self.home / "config.yaml").executor.provider, "mock")
+        with (patch("nightshift.cli.detect_loaded_model", return_value="local/coder"),
+              patch("nightshift.cli.test_model") as probe):
+            self.assertEqual(main(args), 0)
+        self.assertEqual(probe.call_args.args[1], "local/coder")
+        self.assertEqual(load(self.home / "config.yaml").executor.model, "local/coder")
+
+    def test_uploaded_note_named_branch_and_overnight_log(self):
+        self.config.validation.commands = []
+        save(self.home / "config.yaml", self.config)
+        path = self.root / "work.md"
+        note = "# Work list\n\nUse the existing patterns.\n\n- [x] Already done\n- [ ] Write notes\n2. Add examples"
+        path.write_text(note)
+        args = ["--home", str(self.home)]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(main([*args, "task", "add", "Overnight plan", "--note", str(path),
+                                   "--branch-name", "Night Run X"]), 0)
+        item = self.db.get(output.getvalue().strip())
+        self.assertEqual(item.report["brief"], note)
+        self.assertEqual([step["description"] for step in item.report["steps"]], ["Write notes", "Add examples"])
+        self.assertTrue(item.branch.startswith("nightshift/night-run-x-"))
+        self.assertEqual(main([*args, "run", "--overnight"]), 0)
+        done = self.db.get(item.id)
+        self.assertEqual(done.status, State.COMPLETED)
+        self.assertGreater(done.report["elapsed_seconds"], 0)
+        self.assertEqual(git(self.repo, "rev-parse", done.branch), done.commit_sha)
+        self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
+        log = (self.home / "nightshift-reports" / "overnight.log").read_text()
+        self.assertIn("2 attempts", log)
+        self.assertIn("validating", log)
+        self.assertIn("1/1 tasks completed", (self.home / "overnight-runs.log").read_text())
+
+    def test_local_config_and_overnight_preflight_preserve_pending_work(self):
+        self.config.architect.order = ["codex"]
+        save(self.home / "config.yaml", self.config)
+        item = self.add()
+        args = ["--home", str(self.home)]
+        self.assertEqual(main([*args, "local", "configure", "--provider", "aider", "--model", "local/coder",
+                               "--url", "http://127.0.0.1:1234/v1", "--test", ""]), 0)
+        config = load(self.home / "config.yaml")
+        self.assertEqual(config.executor.model, "local/coder")
+        self.assertEqual(config.validation.commands, [])
+        self.assertEqual(main([*args, "run", "--overnight"]), 1)
+        self.assertEqual(self.db.get(item.id).status, State.PENDING)
+        self.assertIn("Set a validation command", (self.home / "overnight-runs.log").read_text())
+
+    def test_base_ref_migration_preserves_existing_queue(self):
+        old_task = self.add()
+        with self.db.connection() as connection:
+            connection.execute("ALTER TABLE tasks DROP COLUMN base_ref")
+        self.assertIsNone(self.db.queue_rows()[0]["base_ref"])
+        self.assertIsNone(self.db.get(old_task.id).base_ref)
+        save(self.home / "config.yaml", self.config)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["--home", str(self.home), "task", "add", "New task", "--base-ref", "refs/heads/main"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.db.get(output.getvalue().strip()).base_ref, "refs/heads/main")
+        self.assertEqual(self.db.get(old_task.id).description, "Demo task")
+
+
+class Components(unittest.TestCase):
+    def test_lm_studio_uses_only_loaded_chat_instances(self):
+        base = "http://127.0.0.1:1234/v1"
+        models = {"models": [
+            {"type": "llm", "loaded_instances": []},
+            {"type": "embedding", "loaded_instances": [{"id": "embedding"}]},
+            {"type": "llm", "loaded_instances": [{"id": "local/coder"}]},
+        ]}
+        with patch("nightshift.inference.lmstudio.request_json", return_value=models) as request:
+            self.assertEqual(detect_loaded_model(base), "local/coder")
+        self.assertEqual(request.call_args.args[0], "http://127.0.0.1:1234/api/v1/models")
+        models["models"][0]["loaded_instances"] = [{"id": "another"}]
+        with patch("nightshift.inference.lmstudio.request_json", return_value=models):
+            with self.assertRaisesRegex(NightShiftError, "Load one chat model"):
+                detect_loaded_model(base)
+        with patch("nightshift.inference.lmstudio.request_json", return_value={"choices": []}):
+            with self.assertRaisesRegex(NightShiftError, "did not return a chat response"):
+                test_model(base, "local/coder")
+
+    def test_runner_timeout_and_missing_dependency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            result = Runner().run([sys.executable, "-c", "import time; print('start', flush=True); time.sleep(30)"],
+                                  cwd, 0.25)
+            self.assertTrue(result.timed_out)
+            self.assertEqual(result.stdout.strip(), "start")
+            with self.assertRaisesRegex(NightShiftError, "Executable unavailable"):
+                Runner().run(["nightshift-nonexistent-command"], cwd, 1)
+
+    def test_invalid_yaml_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            for content in ("execution: {max_attempts: 0}", "execution: {auto_push: true}",
+                            "executor: {provider: aider}", "validation: {commands: ['a && b']}",
+                            "executor: {base_url: 'https://example.com/v1'}", "wrong: {}", "[broken"):
+                with self.subTest(content=content):
+                    path.write_text(content)
+                    with self.assertRaises(NightShiftError):
+                        load(path)
+
+    def test_redaction_and_error_classification(self):
+        with patch.dict(os.environ, {"TEST_API_KEY": "example-secret-value"}):
+            value = redact("example-secret-value Authorization: Bearer keyvalue")
+        self.assertNotIn("example-secret-value", value)
+        self.assertNotIn("keyvalue", value)
+        for kind, message in [("authentication", "401 Unauthorized"), ("rate_limit", "429 rate limit"),
+                              ("transient", "503 network error"), ("permission", "permission denied")]:
+            self.assertEqual(adapter_failure(Result(["test"], 1, "", message, False, 0), "Test").kind, kind)
+
+    def test_claude_contract_uses_tools_disabled_and_stdin(self):
+        runner = Runner()
+        settings = Config().architect
+        adapter = ClaudeArchitect(settings, runner)
+        payload = {"structured_output": {"status": "implement", "summary": "Add docs",
+                                          "instructions": "Write a README", "files": ["README.md"]}}
+        result = Result(["claude"], 0, json.dumps(payload), "", False, 0)
+        with patch.object(adapter, "check"), patch.object(runner, "run", return_value=result) as run:
+            decision = adapter.decide(ArchitectRequest("Add docs", 1, [], {}))
+        self.assertEqual(decision.plan.files, ["README.md"])
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+        self.assertIn("Add docs", run.call_args.kwargs["input_text"])
+
+    def test_aider_contract_passes_only_scoped_files_and_local_model(self):
+        settings = Config().executor
+        settings.model = "local/coder"
+        runner = Runner()
+        executor = AiderExecutor(settings, runner)
+        result = Result(["aider"], 0, "ok", "", False, 0)
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(executor, "check"),
+              patch("nightshift.executors.aider.list_models", return_value=[settings.model]),
+              patch.object(runner, "run", return_value=result) as run):
+            root = Path(directory)
+            outcome = executor.implement(Plan("Update docs", "Edit README.md", ["README.md"]), root)
+            self.assertTrue(outcome.ok)
+            argv, cwd, _ = run.call_args.args
+            self.assertEqual(cwd, root)
+            self.assertIn("--no-git", argv)
+            self.assertIn("--no-suggest-shell-commands", argv)
+            self.assertEqual(argv[argv.index("--model") + 1], "openai/local/coder")
+            self.assertEqual(argv[argv.index("--") + 1:], [str(root / "README.md")])

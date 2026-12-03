@@ -1,0 +1,424 @@
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+
+from .briefs import note_steps, read_note
+from .config import (ARCHITECT_LABELS, Config, command_args, load, save, validate_architect_order,
+                     validate_endpoint, validate_executor, yaml_module)
+from .database import Database
+from .demo import prepare_demo
+from .errors import NightShiftError
+from .executors.aider import AiderExecutor
+from .git_manager import Git
+from .github_auth import check_github_account
+from .inference.lmstudio import detect_loaded_model, list_models, test_model
+from .managed_tools import install_github_cli
+from .process import Runner, redact
+from .providers.claude import ClaudeArchitect
+from .providers.base import ArchitectRequest
+from .providers.registry import architect_for
+from .reporting import record_overnight, render_ledger, render_overnight, write_ledger, write_reports
+from .scheduler import run_lock
+from .supervisor import Supervisor
+from .tasks import State
+
+
+def positive(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def parser() -> argparse.ArgumentParser:
+    root = argparse.ArgumentParser(prog="nightshift", description="Run development tasks in isolated Git worktrees.")
+    root.add_argument("--home", default=os.environ.get("NIGHTSHIFT_HOME", "~/.nightshift"))
+    sub = root.add_subparsers(dest="command", required=True)
+    sub.add_parser("init", help="Create configuration and queue")
+    sub.add_parser("demo", help="Prepare a disposable sample project and its task")
+    project = sub.add_parser("project").add_subparsers(dest="action", required=True)
+    add = project.add_parser("add", help="Register the active repository")
+    add.add_argument("repository")
+    add.add_argument("--protected-branch")
+    add.add_argument("--source-ref", help="Default source branch for new tasks")
+    add.add_argument("--test", action="append", help="Trusted validation command; repeat in order")
+    connect = project.add_parser("connect", help="Clone or reconnect a GitHub repository")
+    connect.add_argument("repository")
+    connect.add_argument("--source-ref", help="Default source branch for new tasks")
+    inspect = project.add_parser("inspect", help="Prepare a GitHub or local clone and return branch choices")
+    inspect.add_argument("repository")
+    inspect.add_argument("--local", action="store_true")
+    project.add_parser("github-auth", help="Verify GitHub CLI sign-in")
+    project.add_parser("github-install", help="Install GitHub CLI privately for NightShift")
+    branches = project.add_parser("branches", help="List branches in the registered clone as JSON")
+    branches.add_argument("--fetch", action="store_true", help="Refresh origin's remote-tracking branches first")
+    architect = sub.add_parser("architect").add_subparsers(dest="action", required=True)
+    architect.add_parser("queue", help="Show or replace the preferred architect order").add_argument(
+        "providers", nargs="*", metavar="PROVIDER",
+    )
+    architect.add_parser("check", help="Send one synthetic planning request without repository context").add_argument(
+        "provider", choices=ARCHITECT_LABELS,
+    )
+    model = sub.add_parser("local").add_subparsers(dest="action", required=True)
+    model.add_parser("models", help="List model IDs from the local endpoint").add_argument("--url")
+    model.add_parser("detect", help="Detect and test the one chat model loaded in LM Studio").add_argument("--url", required=True)
+    configure = model.add_parser("configure", help="Save local inference and validation settings")
+    configure.add_argument("--provider", choices=("mock", "aider"), required=True)
+    configure.add_argument("--url", required=True)
+    configure.add_argument("--model", default="")
+    configure.add_argument("--test", action="append", help="Trusted validation command; repeat in order")
+    task = sub.add_parser("task").add_subparsers(dest="action", required=True)
+    add_task = task.add_parser("add")
+    add_task.add_argument("description")
+    add_task.add_argument("--step", action="append", help="Add a checklist item; repeat in execution order")
+    add_task.add_argument("--base-ref", help="Start from a local or remote-tracking branch ref")
+    add_task.add_argument("--branch-name", default="", help="Label for the new NightShift branch")
+    brief = add_task.add_mutually_exclusive_group()
+    brief.add_argument("--brief", help="Task requirements or free-form prompt")
+    brief.add_argument("--note", type=Path, help="Read a Markdown or plain-text task brief")
+    task.add_parser("list")
+    task.add_parser("show").add_argument("id")
+    task.add_parser("ledger", help="Read the live task ledger").add_argument("id")
+    task.add_parser("retry", help="Requeue blocked or interrupted work").add_argument("id")
+    run = sub.add_parser("run", help="Process pending tasks")
+    bounds = run.add_mutually_exclusive_group()
+    bounds.add_argument("--once", action="store_true")
+    bounds.add_argument("--max-tasks", type=positive)
+    bounds.add_argument("--overnight", action="store_true", help="Preflight and run a bounded unattended batch")
+    sub.add_parser("status")
+    sub.add_parser("report")
+    sub.add_parser("log", help="Read recent task timing and execution activity")
+    sub.add_parser("doctor")
+    sub.add_parser("gui", help="Open the NightShift desktop window")
+    return root
+
+
+def doctor(config_path: Path) -> int:
+    config = Config()
+    issues = 0
+
+    def emit(name, action):
+        nonlocal issues
+        try:
+            print(f"{name}: {action()}")
+        except (NightShiftError, OSError, sqlite3.Error) as exc:
+            issues += 1
+            print(redact(f"{name}: {exc}"))
+
+    def read_config():
+        nonlocal config
+        config = load(config_path)
+        return "valid"
+
+    def claude():
+        settings = config.architect.for_provider("claude")
+        adapter = ClaudeArchitect(settings, runner)
+        adapter.check(cwd)
+        result = runner.run([settings.executable, "auth", "status"], cwd, 15)
+        try:
+            logged_in = json.loads(result.stdout).get("loggedIn") is True
+        except (ValueError, AttributeError):
+            logged_in = False
+        if not result.ok or not logged_in:
+            raise NightShiftError("Authentication unavailable. Run claude auth login.", "authentication")
+        return "CLI flags supported, login reported"
+
+    def aider():
+        AiderExecutor(config.executor, runner).check(cwd)
+        return "CLI flags supported"
+
+    def inference():
+        models = list_models(config.executor.base_url, os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY"))
+        if config.executor.model and config.executor.model not in models:
+            raise NightShiftError("Configured model ID is absent.")
+        if not models:
+            raise NightShiftError("No models advertised.")
+        return redact(", ".join(models))
+
+    print(f"Python: {'.'.join(map(str, sys.version_info[:3]))}")
+    emit("SQLite", lambda: sqlite3.sqlite_version)
+    emit("PyYAML", lambda: yaml_module().__version__)
+    if config_path.exists():
+        emit("Configuration", read_config)
+    runner = Runner()
+    # Avoid loading settings from the directory from which doctor was invoked.
+    with TemporaryDirectory(prefix="nightshift-doctor-") as directory:
+        cwd = Path(directory)
+
+        def git_version():
+            result = runner.run(["git", "--version"], cwd, 15)
+            if not result.ok:
+                raise NightShiftError("git --version failed.")
+            return result.stdout.strip()
+
+        emit("Git", git_version)
+        emit("Claude Code", claude)
+        for name in config.architect.preferred():
+            if name in {"agy", "codex", "grok"}:
+                def check_configured():
+                    adapter = architect_for(name, config.architect, runner, config_path.parent)
+                    adapter.check(cwd)
+                    if name == "agy":
+                        adapter.check_permissions()
+                    if name == "codex":
+                        result = runner.run([adapter.settings.executable, "login", "status"], cwd, 15,
+                                            env=adapter.environment())
+                        if not result.ok:
+                            raise NightShiftError("Codex login unavailable. Run codex login.", "authentication")
+                        return "CLI flags supported, login reported"
+                    return f"CLI flags supported. For a live check use nightshift architect check {name}."
+
+                emit(ARCHITECT_LABELS[name], check_configured)
+        emit("Aider", aider)
+        emit("Local inference", inference)
+    return int(bool(issues))
+
+
+def report_directory(home: Path, config: Config) -> Path:
+    path = (home / Path(config.reporting.output_directory).expanduser()).resolve()
+    if config.project.repository and path.is_relative_to(Path(config.project.repository)):
+        raise NightShiftError("Report directory must be outside the repository checkout.", "configuration")
+    if path.is_relative_to(home / "worktrees"):
+        raise NightShiftError("Report directory must be outside managed worktrees.", "configuration")
+    return path
+
+
+def execute(args: argparse.Namespace) -> int:
+    home = Path(args.home).expanduser().resolve()
+    config_path = home / "config.yaml"
+    db = Database(home / "queue.sqlite3")
+    if args.command == "demo":
+        demo_home, task_id = prepare_demo()
+        print(json.dumps({"home": str(demo_home), "task_id": task_id}))
+        return 0
+    if args.command == "doctor":
+        return doctor(config_path)
+    if args.command == "gui":
+        if not config_path.exists() or not db.path.is_file():
+            execute(argparse.Namespace(home=args.home, command="init"))
+        try:
+            from .desktop import launch
+        except ImportError as exc:
+            if exc.name not in {"tkinter", "_tkinter"}:
+                raise
+            raise NightShiftError("Desktop mode requires Python with Tk support (Tkinter).", "dependency") from exc
+        return launch(home)
+    if args.command == "init":
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with run_lock(home):
+            if not config_path.exists():
+                save(config_path, Config())
+            db.init()
+        print(f"NightShift initialized at {home}")
+        return 0
+    if not config_path.exists() or not db.path.is_file():
+        raise NightShiftError("Run nightshift init first.", "configuration")
+    if args.command == "task":
+        if args.action == "list":
+            for task in db.list():
+                print(redact(f"{task.id}  {task.status:13}  {task.description.splitlines()[0]}"))
+            return 0
+        if args.action == "show":
+            print(json.dumps(redact(asdict(db.get(args.id))), indent=2))
+            return 0
+        if args.action == "ledger":
+            print(render_ledger(db.get(args.id)), end="")
+            return 0
+    if args.command == "status":
+        counts = Counter(task.status for task in db.list())
+        print("  ".join(f"{state.value}: {counts[state]}" for state in State))
+        return 0
+    if args.command == "log":
+        print(render_overnight(home, db.recent()), end="")
+        return 0
+    if args.command == "local" and args.action == "models":
+        url = args.url or load(config_path).executor.base_url
+        validate_endpoint(url)
+        print(json.dumps(list_models(url, os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY"))))
+        return 0
+    if args.command == "architect":
+        if args.action == "check":
+            config = load(config_path)
+            runner = Runner(monotonic() + 45)
+            adapter = architect_for(args.provider, config.architect, runner, home)
+            decision = adapter.decide(ArchitectRequest(
+                "Plan to write a one-line greeting in hello.txt for a disposable demo. Return implement.",
+                1, [], {},
+            ))
+            expected = ["nightshift-demo.txt"] if args.provider == "mock" else ["hello.txt"]
+            if decision.status != "implement" or decision.plan is None or decision.plan.files != expected:
+                raise NightShiftError(f"{ARCHITECT_LABELS[args.provider]} did not return a plan: {decision.summary}")
+            print(f"{ARCHITECT_LABELS[args.provider]} returned a valid test plan.")
+            return 0
+        if not args.providers:
+            print(" → ".join(load(config_path).architect.preferred()))
+            return 0
+    if args.command == "project" and args.action == "branches" and not args.fetch:
+        config = load(config_path)
+        if not config.project.repository:
+            raise NightShiftError("Register a repository with nightshift project add.")
+        git = Git(Runner())
+        root = git.repository(Path(config.project.repository), config.project.protected_branch)
+        print(json.dumps(git.branch_refs(root)))
+        return 0
+    if args.command == "project" and args.action == "github-auth":
+        print(json.dumps({"account": check_github_account(Runner(), home)}))
+        return 0
+    with run_lock(home):
+        config = load(config_path)
+        if args.command == "project":
+            if args.action == "github-install":
+                print(install_github_cli(home))
+                return 0
+            if args.action == "branches":
+                if not config.project.repository:
+                    raise NightShiftError("Register a repository with nightshift project add.")
+                git = Git(Runner(), home)
+                root = git.repository(Path(config.project.repository), config.project.protected_branch)
+                git.fetch_origin(root)
+                print(json.dumps(git.branch_refs(root)))
+                return 0
+            git = Git(Runner(), home)
+            if args.action in {"connect", "inspect"} and not getattr(args, "local", False):
+                repo, branch = git.connect_github(home, args.repository, refresh=args.action == "inspect")
+            else:
+                branch = getattr(args, "protected_branch", None) or config.project.protected_branch
+                if branch.startswith(("-", "nightshift/")) or not branch:
+                    raise NightShiftError("Invalid protected branch.", "configuration")
+                repo = git.repository(Path(args.repository).expanduser().resolve(), branch)
+            if home.is_relative_to(repo):
+                raise NightShiftError("NightShift data must be outside the repository.", "configuration")
+            if args.action == "inspect":
+                is_current = config.project.repository == str(repo)
+                print(json.dumps({
+                    "repository": str(repo), "protected_branch": branch,
+                    "source_ref": config.project.source_ref if is_current else "",
+                    "branches": git.branch_refs(repo),
+                }))
+                return 0
+            source_ref = args.source_ref or ""
+            if source_ref:
+                git.resolve_base(repo, source_ref)
+            if getattr(args, "test", None) is not None:
+                config.validation.commands = [command_args(command) for command in args.test if command.strip()]
+            config.project.repository = str(repo)
+            config.project.protected_branch = branch
+            config.project.source_ref = source_ref
+            report_directory(home, config)
+            save(config_path, config)
+            print(f"Registered {repo} ({branch})")
+        elif args.command == "architect":
+            validate_architect_order(args.providers, config.executor.provider)
+            config.architect.order = args.providers
+            save(config_path, config)
+            print(" → ".join(config.architect.preferred()))
+        elif args.command == "local":
+            config.executor.base_url = args.url.strip()
+            if args.action == "detect":
+                validate_endpoint(config.executor.base_url)
+                api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
+                config.executor.provider = "aider"
+                config.executor.model = detect_loaded_model(config.executor.base_url, api_key)
+                validate_executor(config.executor)
+                validate_architect_order(config.architect.preferred(), config.executor.provider)
+                test_model(config.executor.base_url, config.executor.model, api_key)
+                save(config_path, config)
+                print(json.dumps({"model": config.executor.model}))
+                return 0
+            config.executor.provider = args.provider
+            config.executor.model = args.model.strip()
+            validate_executor(config.executor)
+            validate_architect_order(config.architect.preferred(), config.executor.provider)
+            if args.test is not None:
+                config.validation.commands = [command_args(command) for command in args.test if command.strip()]
+            save(config_path, config)
+            print("Local execution settings saved.")
+        elif args.command == "task":
+            if args.action == "add":
+                db.init()
+                if not config.project.repository:
+                    raise NightShiftError("Register a repository with nightshift project add.")
+                source = args.base_ref or config.project.source_ref or None
+                if source:
+                    Git(Runner()).resolve_base(Path(config.project.repository), source)
+                note = read_note(args.note) if args.note else args.brief or ""
+                steps = args.step if args.step is not None else note_steps(note)
+                task = db.add(args.description, config.project.repository, config.project.protected_branch,
+                              steps, base_ref=source, brief=note, branch_name=args.branch_name)
+                write_ledger(home, task)
+                print(task.id)
+            elif args.action == "retry":
+                supervisor = Supervisor(db, config, home)
+                supervisor.recover()
+                task = db.get(args.id)
+                supervisor.allow(task)
+                if task.status not in {State.BLOCKED, State.INTERRUPTED} or task.checkpoint:
+                    raise NightShiftError(f"Task {task.id} cannot be requeued in state {task.status}.")
+                attempts = task.step_attempts
+                can_resume_review = attempts and attempts[-1].get("validated_tree")
+                if len(attempts) >= config.execution.max_attempts and not can_resume_review:
+                    raise NightShiftError("Attempt limit exhausted. Inspect the worktree and task report.")
+                report = task.report
+                report.pop("error", None)
+                write_ledger(home, db.update(task, State.PENDING, architect=None, report=report))
+                print(f"Requeued {task.id}")
+        elif args.command in {"report", "run"}:
+            output = report_directory(home, config)
+            supervisor = Supervisor(db, config, home)
+            if args.command == "report":
+                tasks = db.list()
+                for task in tasks:
+                    write_ledger(home, task)
+                print(write_reports(output, tasks))
+                return 0
+            limit = 1 if args.once else min(args.max_tasks or config.execution.max_tasks_per_run,
+                                           config.execution.max_tasks_per_run)
+            try:
+                if args.overnight:
+                    record_overnight(home, f"Starting preflight · up to {limit} tasks · "
+                                     f"{config.execution.max_runtime_minutes} minutes")
+                    supervisor.preflight_overnight()
+                results = supervisor.run(limit)
+                for task in results:
+                    error = task.report.get("error", {}).get("message")
+                    print(redact(f"{task.id}  {task.status}" + (f"  {error}" if error else "")))
+                if not results:
+                    print("No pending tasks processed.")
+                if args.overnight:
+                    total = sum(task.status == State.COMPLETED for task in results)
+                    record_overnight(home, f"Batch ended · {total}/{len(results)} tasks completed")
+            except (NightShiftError, OSError, sqlite3.Error, KeyboardInterrupt) as exc:
+                if args.overnight:
+                    record_overnight(home, f"Batch stopped · {str(exc) or type(exc).__name__}")
+                raise
+            finally:
+                write_reports(output, db.list())
+            return int(any(task.status != State.COMPLETED for task in results)
+                       or any(task.checkpoint for task in db.list(State.INTERRUPTED)))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        return execute(args)
+    except (NightShiftError, OSError, sqlite3.Error) as exc:
+        print(redact(f"nightshift: {exc}"), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("nightshift: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

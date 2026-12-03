@@ -1,0 +1,44 @@
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from .config import ArchitectSettings
+from .errors import NightShiftError
+
+
+def architect_login(settings: ArchitectSettings, home: Path) -> list[str]:
+    match settings.provider:
+        case "claude":
+            return [settings.executable, "auth", "login"]
+        case "codex":
+            return [settings.executable, "login"]
+        case "agy":
+            return [settings.executable]
+        case "grok":
+            profile = home / "provider-homes" / "grok"
+            if profile.resolve() != profile:
+                raise NightShiftError("Use a local, non-symlinked Grok profile directory.", "permission")
+            profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+            return ["env", f"GROK_HOME={profile}", settings.executable, "login"]
+        case _:
+            raise NightShiftError("The mock architect is ready without authentication.", "configuration")
+
+
+def open_login_terminal(command: str) -> bool:
+    if sys.platform == "darwin":
+        args = [
+            "osascript", "-e", "on run argv", "-e", 'tell application "Terminal"',
+            "-e", "activate", "-e", "do script item 1 of argv", "-e", "end tell", "-e", "end run",
+            command,
+        ]
+    elif (distribution := os.environ.get("WSL_DISTRO_NAME")) and shutil.which("wt.exe"):
+        args = ["wt.exe", "wsl.exe", "--distribution", distribution, "--exec", "sh", "-lc", command]
+    elif terminal := shutil.which("x-terminal-emulator"):
+        args = [terminal, "-e", "sh", "-lc", command]
+    else:
+        return False
+    subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return True

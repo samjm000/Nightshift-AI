@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nightshift-ai"
+version = "0.1.0"
+description = "A local development task runner for cloud and local coding models"
+readme = "README.md"
+requires-python = ">=3.12"
+license = {file = "LICENSE"}
+dependencies = ["PyYAML>=6.0.1,<7"]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+bundle = ["PyInstaller>=6.9,<7"]
+
+[project.scripts]
+nightshift = "nightshift.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: opt-in tests for real coding services"]
