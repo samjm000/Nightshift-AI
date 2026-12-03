@@ -248,4 +248,3 @@ The deterministic tests mock external agents and exercise an actual local Git
 repository. The live smoke tests require explicit opt-in and skip if their
 dependencies or credentials are unavailable. This release's integration
 verification is recorded in the release notes.
-# nightshift-test
