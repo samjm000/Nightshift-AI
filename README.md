@@ -20,19 +20,21 @@ nightshift init
 
 ## Desktop
 
-Launch the desktop app with `nightshift gui`. It uses Tkinter, which you can
-check with `python -m tkinter` before launching.
+Launch the desktop app with `nightshift gui`. The window is a small HTML page
+shown by [pywebview](https://pywebview.flowrl.com/) in the system web view:
+WebKit on macOS, so the app ships no browser engine of its own.
 
-On a fresh workspace, click **Try demo** to get a disposable Git project and
-two queued checklist items. Click **Start run** to see a validated commit and
-live ledger. The demo uses system Git and mock agents, so it needs no network,
-provider account, model, or project to import. **Exit demo** returns to your
-own workspace.
+On a fresh workspace, click **Try the demo** to get a disposable Git project
+with a two-step task queued. Click **Start NightShift** to watch the live
+ledger, the commit, and the **NightShift over** handover at the end. The demo
+uses system Git and mock agents, so it needs no network, provider account,
+model, or project to import. **Leave the demo** returns to your own workspace.
 
 On Windows, run the current Linux build inside WSL 2. WSLg displays the
-window on your Windows desktop. In Ubuntu 24.04 under WSL, install the
-desktop prerequisites with `sudo apt install git python3.12-venv python3-tk`,
-then follow the install steps above in your WSL terminal. Use
+window on your Windows desktop. Linux has no built-in web view for pywebview,
+so in Ubuntu 24.04 under WSL install the prerequisites with
+`sudo apt install git python3.12-venv libnss3 libasound2t64` and install
+NightShift with `pip install -e '.[linux-desktop]'`, which adds Qt's web view. Use
 `sh examples/mock-demo.sh --gui` from the source directory to open a
 disposable project with two checklist items queued for the mock adapters.
 [Install WSL](https://learn.microsoft.com/en-us/windows/wsl/install) ·
@@ -49,21 +51,26 @@ disposable project with two checklist items queued for the mock adapters.
    in your browser. Once NightShift confirms the account,
    select **Find branches**. You can also choose a local clone. Set the trusted validation
    command for real runs in the same dialog. [Pinned GitHub CLI release](https://github.com/cli/cli/releases/tag/v2.106.0)
-2. Under **Architects**, select **Add**, sign in and test the provider in the
-   dialog, then add it to your list. Drag entries to change their order.
+2. Under **Architects**, select **Add architect**, sign in and test the provider
+   in the dialog, then add it to your list. Drag entries to change their order.
 3. Start the local server in LM Studio 0.4 or newer and load one chat model.
-   Under **Local LLM**, use **Autodetect & test** with the default endpoint
+   Under **Local model**, use **Find & test LM Studio** with the default endpoint
    `http://127.0.0.1:1234/v1` or your configured loopback endpoint. NightShift
    detects the loaded model and runs a short chat test. A fresh profile uses
    **Mock** so the demo runs without a model or account. [LM Studio loaded model API](https://lmstudio.ai/docs/developer/rest/list)
-4. In **Nightshift task list**, upload a UTF-8 `.md`, `.markdown`, or `.txt`
-   note up to 24 KB. Each upload creates a task. Top-level bullets, numbered
+4. In **Tonight's tasks**, type a task and press Enter, or upload or drop a
+   UTF-8 `.md`, `.markdown`, or `.txt` note up to 24 KB anywhere on the
+   window. Each note creates a task. Top-level bullets, numbered
    items, and unchecked boxes become steps. Checked items stay in the brief
    as context. Prose goes to the architect as a task brief. Select the task to
    see its progress in the live ledger.
-5. **Start run** runs one task. Check **Autonomous overnight** beside it to
-   preflight and start a bounded queue immediately. The **Overnight log**
-   shows timings, retries, handovers, and errors.
+5. Name tonight's branch in the footer, or leave it as today's date, and
+   click **Start NightShift**. It preflights and works through the list in
+   order on that one branch, stopping at the first task that does not
+   complete. **Run next task** runs just one. When the run ends, the
+   **NightShift over** summary opens the **Handover** tab: what got done, any
+   problems, and where the time went. The **Log** tab shows timings, retries,
+   architect handovers, and errors.
 
 All tasks in a run share one overnight branch, `nightshift/<YYYY-MM-DD>` by
 default or `nightshift/<name>` with `nightshift run --branch-name NAME`. The
@@ -204,15 +211,15 @@ See [architecture and operational limits](docs/architecture.md) and
 
 ## Build a Mac app
 
-On an Apple Silicon Mac with Python 3.12 or later and Tkinter:
+On an Apple Silicon Mac with Python 3.12 or later:
 
 ```sh
 python3 -m pip install -e '.[bundle]'
 sh packaging/build-macos.sh
 ```
 
-The build produces `dist/macos/NightShift.app` and a ZIP with Python and Tk
-included. System Git still runs repo operations. Aider, LM Studio, provider CLIs,
+The build produces `dist/macos/NightShift.app` and a ZIP with Python and
+pywebview included; the window uses the Mac's own WebKit. System Git still runs repo operations. Aider, LM Studio, provider CLIs,
 and model downloads are separate and used only when you configure those features.
 For a distributable release, set `NIGHTSHIFT_CODESIGN_IDENTITY` to your
 Developer ID Application identity and `NIGHTSHIFT_NOTARY_PROFILE` to an

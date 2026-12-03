@@ -16,7 +16,7 @@ from .process import Runner, redact
 from .providers.base import Architect, ArchitectConnection, ArchitectRequest, Decision, Plan
 from .providers.mock import MockArchitect
 from .providers.registry import architect_for
-from .reporting import render_ledger, write_ledger
+from .reporting import executor_tokens, render_ledger, write_ledger
 from .tasks import ACTIVE, State, Task
 from .test_runner import validate
 
@@ -212,6 +212,10 @@ class Supervisor:
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
             result = self.executor.implement(plan, root)
             attempt["executor"] = asdict(result)
+            # Count before redaction, which masks the "Tokens: …" lines.
+            if any(executor_tokens(result.stdout)):
+                sent, received = executor_tokens(result.stdout)
+                attempt["tokens"] = {"sent": sent, "received": received}
             task = self.update(task, State.VALIDATING, report=redact(report))
             self.git.guard(task, root)
             tree = self.stage_step(root, set(plan.files), accepted_tree, accepted_paths)

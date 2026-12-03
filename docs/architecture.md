@@ -8,9 +8,11 @@ the executor and validation results after each phase.
 When Claude becomes unavailable during review, a retry resumes review of the
 stored validated tree without spending another executor attempt.
 
-The Tkinter desktop submits the same CLI commands as the terminal frontend.
-It starts the runner in a separate process and reads the live queue and
-selected ledger from SQLite. A task can name a local or remote-tracking
+The desktop window is an HTML page in the system web view (pywebview). Its
+Python bridge, `nightshift.webapp.api`, submits the same CLI commands as the
+terminal in a separate process, so a run continues if the window closes, and
+reads the live queue, selected ledger, and latest handover from SQLite and the
+report directory. A task can name a local or remote-tracking
 source branch. The source resolves to a commit on first execution, while the
 registered protected branch continues to govern the checkout safety policy.
 GitHub connection uses local Git credentials and keeps its managed clones

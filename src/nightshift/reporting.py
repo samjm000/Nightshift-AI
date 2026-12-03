@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -205,6 +206,32 @@ def write_reports(output: Path, tasks: list[Task]) -> Path:
     return summary
 
 
+AIDER_TOKENS = re.compile(r"Tokens: ([\d.]+)(k?) sent, ([\d.]+)(k?) received", re.IGNORECASE)
+SLOW_TOKENS_PER_SECOND = 8.0
+
+
+def executor_tokens(stdout: str) -> tuple[int, int]:
+    """Total (sent, received) tokens from Aider's per-request "Tokens: …" lines."""
+    sent = received = 0
+    for match in AIDER_TOKENS.finditer(stdout):
+        sent += round(float(match.group(1)) * (1000 if match.group(2) else 1))
+        received += round(float(match.group(3)) * (1000 if match.group(4) else 1))
+    return sent, received
+
+
+def task_tokens(task: Task) -> dict | None:
+    """Local model throughput: tokens received per second of executor time."""
+    sent = received = 0
+    seconds = 0.0
+    for attempt in task.report.get("attempts", []):
+        if (tokens := attempt.get("tokens")) and tokens.get("received") and (result := attempt.get("executor")):
+            sent, received = sent + tokens["sent"], received + tokens["received"]
+            seconds += result.get("duration_seconds", 0)
+    if not received or seconds <= 0:
+        return None
+    return {"sent": sent, "received": received, "per_second": received / seconds}
+
+
 def task_timing(task: Task) -> dict[str, float]:
     """Split a task's active time into executor, validation, and architect (the remainder)."""
     attempts = task.report.get("attempts", [])
@@ -260,6 +287,9 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
             problems.append(f"- **{name}** needed {retries} repair attempt{'s' * (retries != 1)} before passing.")
         for event in task.report.get("handovers", []):
             problems.append(f"- **{name}**: architect handover {event['from']} → {event['to']} ({event['reason']})")
+        if (tokens := task_tokens(task)) and tokens["per_second"] < SLOW_TOKENS_PER_SECOND:
+            problems.append(f"- **{name}**: the local model was slow, {tokens['per_second']:.1f} tokens/s "
+                            f"(under {SLOW_TOKENS_PER_SECOND:g}). Try a smaller model or more GPU offload.")
     if stopped and run:
         problems.append(f"- Run stopped: {stopped}")
     if waiting and blocker:
@@ -267,13 +297,24 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
                         + "; ".join(" ".join(task.description.split()) for task in waiting[:10]))
     lines.extend(["", "## Problems", "", *(problems or ["None."])])
     lines.extend(["", "## Where the time went", "",
-                  "| Task | Total | Architect | Executor | Validation |", "|---|---|---|---|---|"])
+                  "| Task | Total | Architect | Executor | Validation | Tokens/s |", "|---|---|---|---|---|---|"])
+    measured = []
     for task in run:
         timing = task_timing(task)
-        lines.append(f"| {' '.join(task.description.split())[:60]} | "
-                     + " | ".join(format_elapsed(timing[key])
-                                  for key in ("total", "architect", "executor", "validation")) + " |")
-    lines.extend(["", "Token speed is not measured yet: the executor does not report token counts."])
+        tokens = task_tokens(task)
+        if tokens:
+            measured.append(tokens)
+        speed = f"{tokens['per_second']:.1f}" if tokens else "—"
+        times = " | ".join(format_elapsed(timing[key]) for key in ("total", "architect", "executor", "validation"))
+        lines.append(f"| {' '.join(task.description.split())[:60]} | {times} | {speed} |")
+    if measured:
+        received = sum(item["received"] for item in measured)
+        seconds = sum(item["received"] / item["per_second"] for item in measured)
+        lines.extend(["", f"Local model: {received:,} tokens generated at {received / seconds:.1f} tokens/s "
+                          f"({sum(item['sent'] for item in measured):,} sent). Tokens/s counts generated tokens "
+                          f"over the executor's whole run, including prompt processing."])
+    else:
+        lines.extend(["", "Token speed: no local model tokens were reported this run."])
     return redact("\n".join(lines)) + "\n"
 
 

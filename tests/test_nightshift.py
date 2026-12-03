@@ -352,6 +352,22 @@ class Workspace(unittest.TestCase):
         self.assertEqual(self.db.get(queued.id).status, State.PENDING)
         self.assertEqual(len(list((self.home / "nightshift-reports" / "handovers").iterdir())), 1)
 
+    def test_handover_reports_local_model_token_speed(self):
+        class SlowModel(MockExecutor):
+            def implement(self, plan, worktree):
+                super().implement(plan, worktree)
+                return Result(["aider"], 0, "Applied edit\nTokens: 2.4k sent, 120 received.\n"
+                              "Tokens: 1k sent, 80 received.", "", False, 40.0)
+
+        from nightshift.reporting import render_handover
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(executor=SlowModel())
+        handover = render_handover([task], [], task.branch, task.created_at, task.updated_at)
+        self.assertIn("| 5.0 |", handover)
+        self.assertIn("200 tokens generated at 5.0 tokens/s (3,400 sent)", handover)
+        self.assertIn("the local model was slow, 5.0 tokens/s", handover)
+
     def test_night_branch_moved_by_someone_else_is_not_overwritten(self):
         self.config.validation.commands = []
         real_commit = Git.commit

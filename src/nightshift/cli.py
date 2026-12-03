@@ -209,12 +209,7 @@ def execute(args: argparse.Namespace) -> int:
     if args.command == "gui":
         if not config_path.exists() or not db.path.is_file():
             execute(argparse.Namespace(home=args.home, command="init"))
-        try:
-            from .desktop import launch
-        except ImportError as exc:
-            if exc.name not in {"tkinter", "_tkinter"}:
-                raise
-            raise NightShiftError("Desktop mode requires Python with Tk support (Tkinter).", "dependency") from exc
+        from .webapp import launch
         return launch(home)
     if args.command == "init":
         home.mkdir(parents=True, exist_ok=True, mode=0o700)

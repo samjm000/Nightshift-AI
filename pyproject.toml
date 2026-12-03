@@ -9,14 +9,19 @@ description = "A local development task runner for cloud and local coding models
 readme = "README.md"
 requires-python = ">=3.12"
 license = {file = "LICENSE"}
-dependencies = ["PyYAML>=6.0.1,<7"]
+dependencies = ["PyYAML>=6.0.1,<7", "pywebview>=5,<7"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
 bundle = ["PyInstaller>=6.9,<7"]
+# Linux has no built-in web view for pywebview; Qt supplies one (macOS uses WebKit).
+linux-desktop = ["pywebview[qt]>=5,<7"]
 
 [project.scripts]
 nightshift = "nightshift.cli:main"
+
+[tool.setuptools.package-data]
+"nightshift.webapp" = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

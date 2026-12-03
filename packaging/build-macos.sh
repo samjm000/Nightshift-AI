@@ -21,11 +21,12 @@ if [ -n "$profile" ] && [ -z "$identity" ]; then
     exit 2
 fi
 
-"$python_bin" -c 'import platform, tkinter; assert platform.machine() == "arm64"'
+"$python_bin" -c 'import platform, webview; assert platform.machine() == "arm64"'
 mkdir -p "$output"
 set -- --noconfirm --onedir --windowed --target-arch arm64 --name NightShift \
     --osx-bundle-identifier io.github.samjm000.nightshift \
     --add-data "$root/LICENSE:." \
+    --add-data "$root/src/nightshift/webapp/static:nightshift/webapp/static" \
     --paths "$root/src" --specpath "$build" --workpath "$build/work" --distpath "$output"
 if [ -n "$identity" ]; then
     set -- "$@" --codesign-identity "$identity"

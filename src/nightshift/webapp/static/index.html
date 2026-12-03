@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NightShift AI</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M21.5 4.5a12 12 0 1 0 6 17.6A10 10 0 0 1 21.5 4.5Z" fill="#65f597"/>
+        <circle cx="25" cy="7" r="1.3" fill="#94ae9d"/><circle cx="28.5" cy="13" r="0.9" fill="#94ae9d"/>
+      </svg>
+      NightShift <small>AI</small>
+    </div>
+    <span id="demoBadge" class="demo-badge" hidden>DEMO</span>
+    <div id="pill" class="pill"><span class="dot"></span><span id="pillText">Idle</span></div>
+  </header>
+
+  <main>
+    <aside>
+      <section class="card">
+        <h2>Project</h2>
+        <div id="projectName" class="value">No project connected</div>
+        <div id="projectSource" class="sub"></div>
+        <div class="stack">
+          <button class="btn block" id="connectBtn">Connect GitHub</button>
+          <button class="btn block ghost" id="demoBtn">Try the demo</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Architects</h2>
+        <ol id="architects" class="architects"></ol>
+        <div class="hint">Drag to set the order. NightShift hands over to the next one if a provider runs out.</div>
+        <div class="stack"><button class="btn block" id="addArchitectBtn">Add architect</button></div>
+      </section>
+
+      <section class="card">
+        <h2>Local model</h2>
+        <input id="endpoint" class="field mono" placeholder="http://127.0.0.1:1234/v1" spellcheck="false">
+        <div id="modelStatus" class="hint">Mock demo · no model connected</div>
+        <div class="stack"><button class="btn block" id="detectBtn">Find &amp; test LM Studio</button></div>
+      </section>
+    </aside>
+
+    <section class="work">
+      <nav class="tabs">
+        <button class="tab active" data-tab="tasks">Tonight's tasks<span class="count" id="taskCount"></span></button>
+        <button class="tab" data-tab="handover">Handover<span class="new" id="handoverNew" hidden></span></button>
+        <button class="tab" data-tab="log">Log</button>
+      </nav>
+
+      <div class="pane active" id="pane-tasks">
+        <div class="composer">
+          <input id="newTask" class="field" placeholder="Add a task for tonight… (Enter to add)" spellcheck="true">
+          <button class="btn" id="addTaskBtn">Add</button>
+          <button class="btn" id="noteBtn">Upload note</button>
+          <input type="file" id="noteInput" accept=".md,.markdown,.txt" hidden>
+        </div>
+        <div class="split">
+          <div class="tasklist" id="tasklist"></div>
+          <div class="ledger">
+            <div class="ledger-bar">
+              <h3>Ledger</h3><span id="ledgerSteps" class="hint"></span>
+              <span class="spacer"></span>
+              <button class="btn small" id="retryBtn" hidden>Retry task</button>
+            </div>
+            <div class="progress"><div id="progress"></div></div>
+            <div class="doc" id="ledger"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane" id="pane-handover"><div class="doc" id="handover"></div></div>
+      <div class="pane" id="pane-log"><div class="doc log" id="log"></div></div>
+    </section>
+  </main>
+
+  <footer>
+    <label class="branch" title="All of tonight's tasks commit to this one branch">nightshift/<input id="branchName" spellcheck="false"></label>
+    <div id="status" class="status">Ready</div>
+    <button class="btn" id="onceBtn">Run next task</button>
+    <button class="btn primary big" id="startBtn">Start NightShift</button>
+  </footer>
+</div>
+
+<div class="drop" id="drop"><b>Drop your note</b><span>Markdown or text. Its checklist becomes the task's steps.</span></div>
+
+<template id="tpl-project">
+  <div class="modal">
+    <h2>Connect a project</h2>
+    <p class="lead">Pick the repository and the branch NightShift starts from. Your branch is never changed.</p>
+    <label class="lbl">GitHub repository</label>
+    <div class="row">
+      <input class="field" name="repo" placeholder="owner/repository or https://github.com/…" spellcheck="false">
+      <button class="btn" data-act="find">Find branches</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="btn small ghost" data-act="signin">Sign in to GitHub</button>
+      <button class="btn small ghost" data-act="local">Use a folder on this computer…</button>
+    </div>
+    <div class="device" data-part="device" hidden>
+      <div class="hint">Enter this code on GitHub to sign in</div>
+      <div class="code" data-part="code">····-····</div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn small" data-act="copycode">Copy code</button>
+        <button class="btn small" data-act="opengithub">Open GitHub</button>
+        <button class="btn small ghost" data-act="cancelsignin">Cancel</button>
+      </div>
+    </div>
+    <div data-part="install" hidden style="margin-top:10px"><button class="btn small" data-act="install">Install GitHub sign-in</button></div>
+    <label class="lbl">Start from branch</label>
+    <select class="field" name="branch" disabled><option>Find branches first</option></select>
+    <label class="lbl">Validation command <span class="hint">· runs after every change; required for real overnight runs</span></label>
+    <input class="field mono" name="validation" placeholder="e.g. pytest -q" spellcheck="false">
+    <div class="notice" data-part="notice"></div>
+    <div class="actions">
+      <button class="btn ghost" data-act="close">Cancel</button>
+      <button class="btn primary" data-act="connect" disabled>Connect project</button>
+    </div>
+  </div>
+</template>
+
+<template id="tpl-architect">
+  <div class="modal">
+    <h2>Add an architect</h2>
+    <p class="lead">Architects plan each change and review the result. Sign in, test, then add.</p>
+    <label class="lbl">Provider</label>
+    <select class="field" name="provider"></select>
+    <div class="row" style="margin-top:10px">
+      <button class="btn small" data-act="signin">Sign in</button>
+      <button class="btn small" data-act="test">Test connection</button>
+    </div>
+    <div class="cmd" data-part="cmd" hidden></div>
+    <div class="notice" data-part="notice">Sign in to the provider, then test the connection.</div>
+    <div class="actions">
+      <button class="btn ghost" data-act="close">Cancel</button>
+      <button class="btn primary" data-act="add" disabled>Add architect</button>
+    </div>
+  </div>
+</template>
+
+<template id="tpl-over">
+  <div class="modal over-card">
+    <svg viewBox="0 0 84 84" aria-hidden="true">
+      <circle cx="42" cy="54" r="20" fill="#65f597" opacity=".9"/>
+      <rect x="0" y="54" width="84" height="30" fill="#0b1710"/>
+      <path d="M8 54h68" stroke="#21402e" stroke-width="2"/>
+      <g stroke="#65f597" stroke-width="3" stroke-linecap="round" opacity=".7">
+        <path d="M42 20v8M17 31l6 5M67 31l-6 5M8 45h7M69 45h7"/>
+      </g>
+    </svg>
+    <h2>NightShift over</h2>
+    <p class="lead" data-part="lead"></p>
+    <div class="stats" data-part="stats"></div>
+    <div class="actions">
+      <button class="btn ghost" data-act="close">Close</button>
+      <button class="btn primary" data-act="read">Read the handover</button>
+    </div>
+  </div>
+</template>
+
+<script src="app.js"></script>
+</body>
+</html>
