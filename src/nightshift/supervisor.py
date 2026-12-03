@@ -226,10 +226,11 @@ class Supervisor:
         for attempt_number in range(len(previous) + 1, limit + 1):
             # The local model gets the first attempts; after that the architect writes the change itself.
             takeover = attempt_number > local_limit
-            if takeover and self.editor(task.architect) is None:
+            writer = self.takeover_by(task.architect) if takeover else None
+            if takeover and writer is None:
                 raise NightShiftError(
-                    f"The local model used all {local_limit} attempts, and {task.architect} can't take over "
-                    f"(only Claude Code and Codex can edit files). Add one of them to the architect list.",
+                    f"The local model used all {local_limit} attempts, and none of tonight's architects can "
+                    f"take over (only Claude Code and Codex can edit files). Add one of them to the architect list.",
                     "attempt_limit")
             number = task.attempts + 1
             request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
@@ -239,12 +240,12 @@ class Supervisor:
             report = task.report
             attempts = report.setdefault("attempts", [])
             attempt = {"number": number, "step": task.next_step, "started_at": timestamp(), "plan": asdict(plan),
-                       "by": f"architect:{task.architect}" if takeover else "local"}
+                       "by": f"architect:{writer}" if takeover else "local"}
             attempts.append(attempt)
             report.pop("requeued", None)
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
             if takeover:
-                editor = self.editor(task.architect)
+                editor = self.editor(writer)
                 editor.feedback = feedback
                 result = editor.implement(plan, root)
             else:
@@ -277,6 +278,16 @@ class Supervisor:
             if attempt_number < limit:
                 task = self.update(task, State.PLANNING)
         raise NightShiftError("Attempt limit exhausted; inspect the attempt results.", "attempt_limit")
+
+    def takeover_by(self, lead: str | None) -> str | None:
+        """Who writes a takeover change: the leading architect if it can edit files, otherwise the
+        first architect after it in your order that can (Antigravity and Grok only plan)."""
+        names = list(self.architects)
+        start = names.index(lead) if lead in names else 0
+        for name in names[start:] + names[:start]:
+            if self.editor(name) is not None:
+                return name
+        return None
 
     def editor(self, name: str | None) -> Executor | None:
         """The architect's own file editor for a takeover, if it has one."""

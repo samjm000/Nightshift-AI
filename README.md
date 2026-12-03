@@ -259,7 +259,9 @@ mock executor.
   architect's repair plan). If it still can't pass validation, the architect takes over
   for up to 2 attempts and writes the change itself: Claude Code with only its Read, Edit
   and Write tools, or Codex in its workspace-write sandbox with the shell disabled, in the
-  task's worktree. NightShift's scope and validation checks apply to its work exactly as
+  task's worktree. Antigravity and Grok only plan, so when one of them leads, the next
+  architect in your list that can edit files writes the takeover. NightShift's scope and
+  validation checks apply to its work exactly as
   to the local model's. Set both numbers under Setup → Project, or with
   `nightshift retries --attempts 5 --takeover 2` (0 turns takeover off). Takeovers use more
   of your subscription and are counted in the morning report.

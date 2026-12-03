@@ -493,6 +493,21 @@ class Workspace(unittest.TestCase):
         self.assertNotIn("autonomous", metrics["badges"])
         self.assertIn("comeback", metrics["badges"])
 
+    def test_planning_only_lead_hands_the_takeover_to_an_editing_architect(self):
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["aider"], 1, "", "nope", False, 0)
+
+        self.config.execution.max_attempts = 1
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(executor=Broken(), architects=[ArchitectConnection("agy", MockArchitect()),
+                                                           ArchitectConnection("claude", MockArchitect())],
+                            editors={"agy": None, "claude": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.architect, "agy")
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["local", "architect:claude"])
+
     def test_takeover_needs_an_architect_that_can_edit_files(self):
         class Broken(MockExecutor):
             def implement(self, plan, worktree):
@@ -507,7 +522,7 @@ class Workspace(unittest.TestCase):
         task = self.run_one(executor=Broken(), architects=[ArchitectConnection("agy", PlanOnly())],
                             editors={"agy": None})
         self.assertEqual(task.status, State.FAILED)
-        self.assertIn("can't take over", task.report["error"]["message"])
+        self.assertIn("can take over", task.report["error"]["message"])
 
     def test_claude_takeover_gets_file_tools_only_in_the_worktree(self):
         from nightshift.executors.architect import ClaudeEditor

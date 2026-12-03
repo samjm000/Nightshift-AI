@@ -207,7 +207,8 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
         + (f", then up to {takeover} by the architect." if takeover else "; architect takeover is off."))
     if takeover and real_architects and not [name for name in can_edit if name != "mock"]:
         add("takeover", "Architect takeover", "warn", "None of your architects can edit files, so a step the "
-            "local model can't finish will fail. Add Claude Code or Codex to take over.", "architect_sign_in")
+            "local model can't finish will fail. Antigravity and Grok only plan: add Claude Code or Codex "
+            "to take over.", "architect_sign_in")
     return checks
 
 

@@ -12,7 +12,10 @@ its shell tool disabled. Takeovers are recorded per attempt (`by`), shown in the
 counted in metrics (`architect_takeovers`, `rescued_by_architect`) and the morning report,
 and set from Setup or `nightshift retries`. Readiness warns when no architect can take over.
 
-**Verified**: 88 tests pass, including a step rescued by the architect after the local
+Antigravity and Grok leads hand the takeover to the next architect that can edit files;
+Antigravity's own editing was left out because its permission rules are global (see roadmap).
+
+**Verified**: 89 tests pass, including a step rescued by the architect after the local
 model's attempts, a refusal when the architect can't edit files, and the Claude editor's
 command contract. **Not verified**: a live Claude or Codex takeover.
 
