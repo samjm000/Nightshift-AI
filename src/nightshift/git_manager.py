@@ -125,6 +125,9 @@ class Git:
         branch = protected.removeprefix("origin/")
         if branch.startswith("nightshift/"):
             raise NightShiftError("The remote default branch conflicts with reserved NightShift branches.", "configuration")
+        if not self.run(checkout, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").strip():
+            # A clone made while the repository was empty has no local branch yet; start it from GitHub's.
+            self.run(checkout, "checkout", "-q", "-B", branch, "--track", f"origin/{branch}")
         return self.repository(checkout, branch), branch
 
     def resolve_base(self, path: Path, ref: str) -> str:
