@@ -209,6 +209,8 @@ def write_reports(output: Path, tasks: list[Task]) -> Path:
 
 AIDER_TOKENS = re.compile(r"Tokens: ([\d.]+)(k?) sent, ([\d.]+)(k?) received", re.IGNORECASE)
 SLOW_TOKENS_PER_SECOND = 8.0
+# Below this many generated tokens, Aider's own start-up time dominates the measurement.
+MEASURABLE_TOKENS = 400
 
 
 def executor_tokens(stdout: str) -> tuple[int, int]:
@@ -290,7 +292,8 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
             problems.append(f"- **{name}** needed {retries} repair attempt{'s' * (retries != 1)} before passing.")
         for event in task.report.get("handovers", []):
             problems.append(f"- **{name}**: architect handover {event['from']} → {event['to']} ({event['reason']})")
-        if (tokens := task_tokens(task)) and tokens["per_second"] < SLOW_TOKENS_PER_SECOND:
+        if ((tokens := task_tokens(task)) and tokens["received"] >= MEASURABLE_TOKENS
+                and tokens["per_second"] < SLOW_TOKENS_PER_SECOND):
             problems.append(f"- **{name}**: the local model was slow, {tokens['per_second']:.1f} tokens/s "
                             f"(under {SLOW_TOKENS_PER_SECOND:g}). Try a smaller model or more GPU offload.")
     if stopped and run:
@@ -315,9 +318,11 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
     if measured:
         received = sum(item["received"] for item in measured)
         seconds = sum(item["received"] / item["per_second"] for item in measured)
+        caveat = (" Too few tokens to judge the model's speed: Aider's start-up dominates short runs."
+                  if received < MEASURABLE_TOKENS else "")
         lines.extend(["", f"Local model: {received:,} tokens generated at {received / seconds:.1f} tokens/s "
-                          f"({sum(item['sent'] for item in measured):,} sent). Tokens/s counts generated tokens "
-                          f"over the executor's whole run, including prompt processing."])
+                          f"({sum(item['sent'] for item in measured):,} sent), measured over each whole Aider run "
+                          f"including start-up and prompt processing.{caveat}"])
     else:
         lines.extend(["", "Token speed: no local model tokens were reported this run."])
     return redact("\n".join(lines)) + "\n"
