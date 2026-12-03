@@ -113,7 +113,8 @@ def render_ledger(task: Task) -> str:
             lines.append(f"- [{done}] {index}. {description}{active}")
             if done == "x":
                 checks = step.get("validation_commands", 0)
-                verification = f"{checks} validation commands passed" if checks else "no validation commands configured"
+                verification = (f"{checks} validation command{'s' * (checks != 1)} passed" if checks
+                                else "no validation commands configured")
                 lines.append(f"  - Reviewed by {step['architect']} at {step['completed_at']} ({verification}).")
                 lines.append(f"  - Files: {', '.join(step['files'])}")
                 lines.append(f"  - Review: {' '.join(step['review'].split())[:500]}")
@@ -250,8 +251,8 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
     span = (datetime.fromisoformat(finished) - datetime.fromisoformat(started)).total_seconds()
     lines = ["# NightShift over", "",
              f"Branch: `{branch}`" + (f" · {ahead} commit{'s' * (ahead != 1)} to review" if ahead is not None else ""),
-             f"Started {started[:16].replace('T', ' ')} UTC · finished {finished[:16].replace('T', ' ')} UTC"
-             f" · {format_elapsed(span)}",
+             f"Started: {started[:16].replace('T', ' ')} UTC",
+             f"Finished: {finished[:16].replace('T', ' ')} UTC · {format_elapsed(span)}",
              f"Result: {len(done)} of {len(run)} task{'s' * (len(run) != 1)} completed"
              + (f", stopped at \"{' '.join(blocker.description.split())}\"" if blocker else "")]
     if waiting:

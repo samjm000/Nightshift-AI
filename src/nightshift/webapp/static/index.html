@@ -7,88 +7,137 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.2"/><circle cx="4.5" cy="12" r="1.2"/><circle cx="4.5" cy="18" r="1.2"/></symbol>
+    <symbol id="i-sunrise" viewBox="0 0 24 24"><path d="M5 18a7 7 0 0 1 14 0M2 18h20M12 3v4M4.2 9.2l1.6 1.6M19.8 9.2l-1.6 1.6M8 21h8"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></symbol>
+    <symbol id="i-repo" viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v14H7a2 2 0 0 0-2 2V5a2 2 0 0 1 1-2Z"/><path d="M5 20a2 2 0 0 0 2 1h11v-3"/></symbol>
+    <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11.5 7.5"/></symbol>
+    <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5v14l11-7Z"/></symbol>
+    <symbol id="i-step" viewBox="0 0 24 24"><path d="M6 5v14l9-7ZM18 5v14"/></symbol>
+    <symbol id="i-retry" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="7" r="1"/><circle cx="15" cy="7" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="17" r="1"/><circle cx="15" cy="17" r="1"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9 3h6M10 3v6L4.5 18.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3"/><path d="M7 15h10"/></symbol>
+  </defs>
+</svg>
+
 <div class="app">
-  <header>
-    <div class="brand">
-      <svg viewBox="0 0 32 32" aria-hidden="true">
-        <path d="M21.5 4.5a12 12 0 1 0 6 17.6A10 10 0 0 1 21.5 4.5Z" fill="#65f597"/>
-        <circle cx="25" cy="7" r="1.3" fill="#94ae9d"/><circle cx="28.5" cy="13" r="0.9" fill="#94ae9d"/>
-      </svg>
-      NightShift <small>AI</small>
+  <nav class="rail">
+    <div class="logo" title="NightShift AI">
+      <svg viewBox="0 0 32 32"><path d="M20.5 4.5a12 12 0 1 0 7 17.6A10 10 0 0 1 20.5 4.5Z" fill="currentColor"/></svg>
     </div>
-    <span id="demoBadge" class="demo-badge" hidden>DEMO</span>
-    <div id="pill" class="pill"><span class="dot"></span><span id="pillText">Idle</span></div>
-  </header>
+    <button class="tab active" data-tab="tasks" title="Tonight"><svg><use href="#i-list"/></svg><span>Tonight</span></button>
+    <button class="tab" data-tab="handover" title="Handover"><svg><use href="#i-sunrise"/></svg><span>Handover</span><i class="badge" id="handoverNew" hidden></i></button>
+    <button class="tab" data-tab="log" title="Log"><svg><use href="#i-terminal"/></svg><span>Log</span></button>
+    <div class="rail-spacer"></div>
+    <button class="tab" data-tab="setup" title="Setup"><svg><use href="#i-sliders"/></svg><span>Setup</span></button>
+  </nav>
 
-  <main>
-    <aside>
-      <section class="card">
-        <h2>Project</h2>
-        <div id="projectName" class="value">No project connected</div>
-        <div id="projectSource" class="sub"></div>
-        <div class="stack">
-          <button class="btn block" id="connectBtn">Connect GitHub</button>
-          <button class="btn block ghost" id="demoBtn">Try the demo</button>
-        </div>
-      </section>
+  <div class="shell">
+    <header class="topbar">
+      <button class="chip-btn" id="projectChip" title="Project and starting branch">
+        <svg><use href="#i-repo"/></svg><span id="projectName">No project</span>
+        <span class="sep">/</span><svg><use href="#i-branch"/></svg><span id="projectSource" class="mono">—</span>
+      </button>
+      <button class="chip-btn" id="modelChip" title="Local model">
+        <i class="led" id="modelLed"></i><svg><use href="#i-chip"/></svg><span id="modelName">No model</span>
+      </button>
+      <span id="demoBadge" class="tag info" hidden>Demo workspace</span>
+      <div class="grow"></div>
+      <div id="pill" class="pill"><i class="led"></i><span id="pillText">Idle</span></div>
+    </header>
 
-      <section class="card">
-        <h2>Architects</h2>
-        <ol id="architects" class="architects"></ol>
-        <div class="hint">Drag to set the order. NightShift hands over to the next one if a provider runs out.</div>
-        <div class="stack"><button class="btn block" id="addArchitectBtn">Add architect</button></div>
-      </section>
+    <main>
+      <!-- Tonight -->
+      <section class="pane active" id="pane-tasks">
+        <div class="columns">
+          <div class="col list-col">
+            <div class="col-head">
+              <h2>Tonight's tasks <span class="count" id="taskCount"></span></h2>
+              <button class="icon-btn" id="noteBtn" title="Upload a note (.md or .txt)"><svg><use href="#i-upload"/></svg></button>
+              <input type="file" id="noteInput" accept=".md,.markdown,.txt" hidden>
+            </div>
+            <div class="composer">
+              <svg class="lead-icon"><use href="#i-plus"/></svg>
+              <input id="newTask" placeholder="Add a task…" spellcheck="true">
+              <kbd>↵</kbd>
+              <button id="addTaskBtn" hidden></button>
+            </div>
+            <div class="tasklist" id="tasklist"></div>
+          </div>
 
-      <section class="card">
-        <h2>Local model</h2>
-        <input id="endpoint" class="field mono" placeholder="http://127.0.0.1:1234/v1" spellcheck="false">
-        <div id="modelStatus" class="hint">Mock demo · no model connected</div>
-        <div class="stack"><button class="btn block" id="detectBtn">Find &amp; test LM Studio</button></div>
-      </section>
-    </aside>
-
-    <section class="work">
-      <nav class="tabs">
-        <button class="tab active" data-tab="tasks">Tonight's tasks<span class="count" id="taskCount"></span></button>
-        <button class="tab" data-tab="handover">Handover<span class="new" id="handoverNew" hidden></span></button>
-        <button class="tab" data-tab="log">Log</button>
-      </nav>
-
-      <div class="pane active" id="pane-tasks">
-        <div class="composer">
-          <input id="newTask" class="field" placeholder="Add a task for tonight… (Enter to add)" spellcheck="true">
-          <button class="btn" id="addTaskBtn">Add</button>
-          <button class="btn" id="noteBtn">Upload note</button>
-          <input type="file" id="noteInput" accept=".md,.markdown,.txt" hidden>
-        </div>
-        <div class="split">
-          <div class="tasklist" id="tasklist"></div>
-          <div class="ledger">
-            <div class="ledger-bar">
-              <h3>Ledger</h3><span id="ledgerSteps" class="hint"></span>
-              <span class="spacer"></span>
-              <button class="btn small" id="retryBtn" hidden>Retry task</button>
+          <div class="col detail-col">
+            <div class="col-head">
+              <h2>Ledger</h2>
+              <span id="ledgerSteps" class="sub"></span>
+              <div class="grow"></div>
+              <button class="btn small" id="retryBtn" hidden><svg><use href="#i-retry"/></svg>Retry</button>
             </div>
             <div class="progress"><div id="progress"></div></div>
             <div class="doc" id="ledger"></div>
           </div>
         </div>
-      </div>
 
-      <div class="pane" id="pane-handover"><div class="doc" id="handover"></div></div>
-      <div class="pane" id="pane-log"><div class="doc log" id="log"></div></div>
-    </section>
-  </main>
+        <div class="runbar">
+          <label class="branch" title="All of tonight's tasks commit to this one branch">
+            <svg><use href="#i-branch"/></svg><span>nightshift/</span><input id="branchName" spellcheck="false">
+          </label>
+          <div id="status" class="status">Ready</div>
+          <button class="btn" id="onceBtn"><svg><use href="#i-step"/></svg>Run next task</button>
+          <button class="btn primary" id="startBtn"><svg><use href="#i-play"/></svg>Start NightShift</button>
+        </div>
+      </section>
 
-  <footer>
-    <label class="branch" title="All of tonight's tasks commit to this one branch">nightshift/<input id="branchName" spellcheck="false"></label>
-    <div id="status" class="status">Ready</div>
-    <button class="btn" id="onceBtn">Run next task</button>
-    <button class="btn primary big" id="startBtn">Start NightShift</button>
-  </footer>
+      <!-- Handover -->
+      <section class="pane" id="pane-handover"><div class="page"><div class="doc" id="handover"></div></div></section>
+
+      <!-- Log -->
+      <section class="pane" id="pane-log"><div class="page wide"><pre class="log" id="log"></pre></div></section>
+
+      <!-- Setup -->
+      <section class="pane" id="pane-setup">
+        <div class="page">
+          <h1 class="page-title">Setup</h1>
+
+          <div class="group">
+            <div class="group-head"><svg><use href="#i-repo"/></svg><div><h3>Project</h3><p>The repository NightShift works on, and the branch each night starts from. Your branch is never changed.</p></div></div>
+            <div class="setting">
+              <div><div class="label" id="setupProject">No project connected</div><div class="hint mono" id="setupSource"></div></div>
+              <div class="row"><button class="btn ghost" id="demoBtn">Try the demo</button><button class="btn" id="connectBtn">Connect GitHub</button></div>
+            </div>
+            <div class="setting">
+              <div><div class="label">Validation command</div><div class="hint">Runs after every change. Required for real overnight runs.</div></div>
+              <code class="value" id="setupValidation">none</code>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="group-head"><svg><use href="#i-flask"/></svg><div><h3>Architects</h3><p>Plan each change and review the result. If one runs out of quota, NightShift hands over to the next.</p></div></div>
+            <ol id="architects" class="architects"></ol>
+            <div class="setting end"><button class="btn" id="addArchitectBtn"><svg><use href="#i-plus"/></svg>Add architect</button></div>
+          </div>
+
+          <div class="group">
+            <div class="group-head"><svg><use href="#i-chip"/></svg><div><h3>Local model</h3><p>LM Studio writes the code. Start its server and load one chat model.</p></div></div>
+            <div class="setting">
+              <div class="grow"><div class="label">Server address</div><input id="endpoint" class="field mono" placeholder="http://127.0.0.1:1234/v1" spellcheck="false"></div>
+              <button class="btn" id="detectBtn">Find &amp; test</button>
+            </div>
+            <div class="setting"><div class="label">Status</div><div id="modelStatus" class="hint">Mock demo · no model connected</div></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
 
-<div class="drop" id="drop"><b>Drop your note</b><span>Markdown or text. Its checklist becomes the task's steps.</span></div>
+<div class="drop" id="drop"><svg><use href="#i-upload"/></svg><b>Drop your note</b><span>Markdown or text. Its checklist becomes the task's steps.</span></div>
 
 <template id="tpl-project">
   <div class="modal">
@@ -99,14 +148,15 @@
       <input class="field" name="repo" placeholder="owner/repository or https://github.com/…" spellcheck="false">
       <button class="btn" data-act="find">Find branches</button>
     </div>
-    <div class="row" style="margin-top:8px">
-      <button class="btn small ghost" data-act="signin">Sign in to GitHub</button>
-      <button class="btn small ghost" data-act="local">Use a folder on this computer…</button>
+    <div class="row links">
+      <button class="link" data-act="signin">Sign in to GitHub</button>
+      <span class="dotsep">·</span>
+      <button class="link" data-act="local">Use a folder on this computer…</button>
     </div>
     <div class="device" data-part="device" hidden>
       <div class="hint">Enter this code on GitHub to sign in</div>
       <div class="code" data-part="code">····-····</div>
-      <div class="row" style="margin-top:8px">
+      <div class="row">
         <button class="btn small" data-act="copycode">Copy code</button>
         <button class="btn small" data-act="opengithub">Open GitHub</button>
         <button class="btn small ghost" data-act="cancelsignin">Cancel</button>
@@ -115,7 +165,7 @@
     <div data-part="install" hidden style="margin-top:10px"><button class="btn small" data-act="install">Install GitHub sign-in</button></div>
     <label class="lbl">Start from branch</label>
     <select class="field" name="branch" disabled><option>Find branches first</option></select>
-    <label class="lbl">Validation command <span class="hint">· runs after every change; required for real overnight runs</span></label>
+    <label class="lbl">Validation command <span class="muted">· optional for the demo</span></label>
     <input class="field mono" name="validation" placeholder="e.g. pytest -q" spellcheck="false">
     <div class="notice" data-part="notice"></div>
     <div class="actions">
@@ -128,7 +178,7 @@
 <template id="tpl-architect">
   <div class="modal">
     <h2>Add an architect</h2>
-    <p class="lead">Architects plan each change and review the result. Sign in, test, then add.</p>
+    <p class="lead">Sign in to the provider, test the connection, then add it.</p>
     <label class="lbl">Provider</label>
     <select class="field" name="provider"></select>
     <div class="row" style="margin-top:10px">
@@ -146,14 +196,7 @@
 
 <template id="tpl-over">
   <div class="modal over-card">
-    <svg viewBox="0 0 84 84" aria-hidden="true">
-      <circle cx="42" cy="54" r="20" fill="#65f597" opacity=".9"/>
-      <rect x="0" y="54" width="84" height="30" fill="#0b1710"/>
-      <path d="M8 54h68" stroke="#21402e" stroke-width="2"/>
-      <g stroke="#65f597" stroke-width="3" stroke-linecap="round" opacity=".7">
-        <path d="M42 20v8M17 31l6 5M67 31l-6 5M8 45h7M69 45h7"/>
-      </g>
-    </svg>
+    <div class="sun"><svg><use href="#i-sunrise"/></svg></div>
     <h2>NightShift over</h2>
     <p class="lead" data-part="lead"></p>
     <div class="stats" data-part="stats"></div>

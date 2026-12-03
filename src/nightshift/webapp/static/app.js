@@ -19,6 +19,8 @@ function escapeHtml(text) {
 
 function inline(text) {
   return escapeHtml(text)
+    .replace(/(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?\+00:00/g, "$1 $2 UTC")
+    .replace(/\b([0-9a-f]{10})[0-9a-f]{30}\b/g, "$1")
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|\s)✓(\s)/g, '$1<span class="ok">✓</span>$2')
@@ -30,7 +32,9 @@ function markdown(source, {metaPrefixes = []} = {}) {
   const lines = source.replace(/\r/g, "").split("\n");
   const out = [];
   let list = null;
-  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  let kv = null;
+  const closeKv = () => { if (kv) { out.push(`<dl class="kv">${kv.join("")}</dl>`); kv = null; } };
+  const closeList = () => { closeKv(); if (list) { out.push(`</${list}>`); list = null; } };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (/^ {4}\S/.test(line) || (line.startsWith("    ") && line.trim())) {
@@ -64,19 +68,26 @@ function markdown(source, {metaPrefixes = []} = {}) {
     } else if ((match = /^(\s*)- \[([ x])\] (.*)$/.exec(line))) {
       if (list !== "ul") { closeList(); out.push("<ul>"); list = "ul"; }
       const done = match[2] === "x";
-      out.push(`<li class="check${done ? " done" : ""}"><span class="box">${done ? "✓" : "○"}</span>${inline(match[3])}</li>`);
+      out.push(`<li class="check${done ? " done" : ""}"><span class="box">${done ? "✓" : ""}</span><span>${inline(match[3])}</span></li>`);
     } else if ((match = /^(\s*)- (.*)$/.exec(line))) {
       if (list !== "ul") { closeList(); out.push("<ul>"); list = "ul"; }
-      out.push(`<li${match[1] ? ' style="margin-left:18px"' : ""}>${inline(match[2])}</li>`);
+      out.push(`<li${match[1] ? ' class="sub"' : ""}>${inline(match[2])}</li>`);
     } else if ((match = /^\d+\. (.*)$/.exec(line))) {
       if (list !== "ol") { closeList(); out.push("<ol>"); list = "ol"; }
       out.push(`<li>${inline(match[1])}</li>`);
     } else if (!line.trim()) {
+      if (!kv) closeList();
+    } else if (metaPrefixes.some(prefix => line.startsWith(prefix)) && (match = /^([^:]+): (.*)$/.exec(line))) {
+      if (list) { out.push(`</${list}>`); list = null; }
+      kv = kv || [];
+      const value = match[1] === "State" ? `<span class="s-${escapeHtml(match[2])}">${inline(match[2])}</span>` : inline(match[2]);
+      kv.push(`<dt>${escapeHtml(match[1].replace(" (UTC)", ""))}</dt><dd>${value}</dd>`);
+    } else if (/^(Token speed|Local model:)/.test(line)) {
       closeList();
+      out.push(`<p class="note">${inline(line)}</p>`);
     } else {
       closeList();
-      const meta = metaPrefixes.some(prefix => line.startsWith(prefix));
-      out.push(`<p${meta ? ' class="meta"' : ""}>${inline(line)}</p>`);
+      out.push(`<p>${inline(line)}</p>`);
     }
   }
   closeList();
@@ -117,9 +128,14 @@ async function act(promise, {onOk} = {}) {
 function render() {
   const s = state;
   $("#demoBadge").hidden = !s.demo;
-  $("#projectName").textContent = s.project.connected ? s.project.name : "No project connected";
-  $("#projectSource").textContent = s.project.connected ? `from ${s.project.source}` : "";
+  $("#projectName").textContent = s.project.connected ? s.project.name : "Connect a project";
+  $("#projectSource").textContent = s.project.connected ? s.project.source : "—";
+  $("#setupProject").textContent = s.project.connected ? s.project.name : "No project connected";
+  $("#setupSource").textContent = s.project.connected ? `starts from ${s.project.source}` : "";
+  $("#setupValidation").textContent = s.project.validation || "none";
   $("#connectBtn").textContent = s.project.connected && !s.demo ? "Change project" : "Connect GitHub";
+  $("#modelName").textContent = s.local.model || (s.local.provider === "mock" ? "Mock executor" : "No model");
+  $("#modelLed").classList.toggle("on", Boolean(s.local.model));
   $("#demoBtn").textContent = s.demo ? "Leave the demo" : "Try the demo";
   $("#demoBtn").hidden = s.project.connected && !s.demo;
 
@@ -176,8 +192,10 @@ function renderArchitects() {
   list.dataset.keys = keys;
   list.innerHTML = state.architects.map((a, index) => `
     <li draggable="true" data-key="${a.key}">
+      <svg class="grip"><use href="#i-grip"/></svg>
       <span class="rank">${index + 1}</span><span class="name">${escapeHtml(a.label)}</span>
-      ${a.key === "mock" ? "" : `<button class="x" title="Remove" data-remove="${a.key}">×</button>`}
+      ${index === 0 ? '<span class="primary-tag">first choice</span>' : ""}
+      ${a.key === "mock" ? "" : `<button class="x" title="Remove" data-remove="${a.key}"><svg><use href="#i-x"/></svg></button>`}
     </li>`).join("");
 }
 
@@ -186,17 +204,18 @@ function renderTasks() {
   $("#taskCount").textContent = tasks.length ? String(tasks.length) : "";
   if (!state.selected || !tasks.some(t => t.id === selectedId)) selectedId = state.selected?.id || "";
   const html = tasks.length ? tasks.map((task, index) => `
-    <div class="task${task.id === selectedId ? " selected" : ""}" data-id="${task.id}">
+    <div class="task ${task.status}${task.id === selectedId ? " selected" : ""}" data-id="${task.id}">
       <span class="num">${index + 1}</span>
       <span class="title">${escapeHtml(task.title)}</span>
       <span class="meta">
         ${task.steps ? `<span>${task.done}/${task.steps}</span>` : ""}
         ${task.commit ? `<span title="Commit">${task.commit}</span>` : ""}
-        <span class="chip ${task.status}">${task.status}</span>
+        <span class="state ${task.status}">${task.status}</span>
       </span>
     </div>`).join("")
-    : `<div class="empty"><strong>No tasks yet.</strong><br>Type one above, upload a note, or drop a Markdown file anywhere.<br>
-       ${state.project.connected ? "" : "Connect a project first — or try the demo."}</div>`;
+    : `<div class="empty"><svg><use href="#i-list"/></svg><strong>No tasks yet</strong>
+       Type one above, or drop a Markdown note anywhere.<br>
+       ${state.project.connected ? "" : "Connect a project first, or try the demo in Setup."}</div>`;
   setHtml($("#tasklist"), "tasks", html);
 }
 
@@ -209,18 +228,19 @@ function renderLedger() {
   const fraction = steps ? task.done / steps : task?.status === "completed" ? 1 : 0;
   $("#progress").style.width = `${Math.round(fraction * 100)}%`;
   const html = chosen
-    ? markdown(chosen.ledger.replace(/^# NightShift ledger · \w+\n\n/, ""),
+    ? markdown(chosen.ledger.replace(/^# NightShift ledger · \w+\n\n/, "# "),
         {metaPrefixes: ["Branch:", "Source:", "State:", "Architect:", "Updated", "Run time:", "Base revision:", "Commit:"]})
-    : `<div class="empty">Select a task to see its ledger: the plan, attempts, validation and review.</div>`;
+    : `<div class="empty"><svg><use href="#i-terminal"/></svg><strong>Nothing selected</strong>
+       Pick a task to see its plan, attempts, validation and review.</div>`;
   setHtml($("#ledger"), "ledger", html);
 }
 
 function renderHandover() {
   const handover = state.handover;
   const html = handover
-    ? markdown(handover.content, {metaPrefixes: ["Branch:", "Started", "Result:", "Still queued:", "Token speed", "Local model:"]})
-    : `<div class="empty"><strong>No handover yet.</strong><br>When a NightShift ends you'll find a tidy summary here:
-       what got done, any problems, and where the time went.</div>`;
+    ? markdown(handover.content, {metaPrefixes: ["Branch:", "Started:", "Finished:", "Result:", "Still queued:"]})
+    : `<div class="empty"><svg><use href="#i-sunrise"/></svg><strong>No handover yet</strong>
+       When a NightShift ends, a summary lands here: what got done, any problems, and where the time went.</div>`;
   setHtml($("#handover"), "handover", html);
 
   const updated = handover?.updated ?? null;
@@ -432,6 +452,8 @@ async function importFile(file) {
 function wire() {
   $$(".tab").forEach(tab => tab.addEventListener("click", () => showTab(tab.dataset.tab)));
   $("#connectBtn").addEventListener("click", projectDialog);
+  $("#projectChip").addEventListener("click", projectDialog);
+  $("#modelChip").addEventListener("click", () => showTab("setup"));
   $("#addArchitectBtn").addEventListener("click", architectDialog);
   $("#demoBtn").addEventListener("click", () => act(api(state?.demo ? "leave_demo" : "start_demo"),
     {onOk: result => { selectedId = result.task_id || ""; rendered = {}; lastHandover = null; }}));
@@ -485,7 +507,7 @@ function wire() {
     act(api("save_architects", keys));
   });
   list.addEventListener("click", event => {
-    const key = event.target.dataset.remove;
+    const key = event.target.closest("[data-remove]")?.dataset.remove;
     if (key) act(api("save_architects", state.architects.map(a => a.key).filter(k => k !== key)));
   });
 
