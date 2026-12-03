@@ -92,7 +92,9 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.attempts, 1)
         self.assertEqual(Path(task.worktree, "nightshift-demo.txt").read_text(), "Demo task\n")
         self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
-        self.assertEqual(git(self.repo, "rev-parse", f"nightshift/{item.id}"), task.commit_sha)
+        self.assertEqual(git(self.repo, "rev-parse", task.branch), task.commit_sha)
+        self.assertRegex(task.branch, r"^nightshift/\d{4}-\d{2}-\d{2}$")
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s", task.branch), "Demo task")
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         out = self.home / "reports"
         self.assertIn("completed", write_reports(out, [task]).read_text())
@@ -231,7 +233,7 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.COMPLETED)
         self.assertEqual(task.attempts, 2)
         self.assertEqual([step["architect"] for step in task.report["steps"]], ["first", "successor"])
-        self.assertEqual(git(self.repo, "rev-list", "--count", f"main..nightshift/{item.id}"), "1")
+        self.assertEqual(git(self.repo, "rev-list", "--count", f"main..{self.db.get(item.id).branch}"), "1")
         self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
         self.assertEqual(Path(task.worktree, "nightshift-demo-2.txt").read_text(), "Add example\n")
         ledger = (self.home / "ledgers" / f"{item.id}.md").read_text()
@@ -274,7 +276,99 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.BLOCKED)
         self.assertEqual(task.next_step, 2)
         self.assertIn("outside the current checklist", task.report["error"]["message"])
-        self.assertEqual(git(self.repo, "rev-parse", f"nightshift/{task.id}"), self.base)
+        self.assertEqual(git(self.repo, "branch", "--list", task.branch), "")
+
+    def test_night_tasks_share_one_branch_in_order(self):
+        self.config.validation.commands = []
+        first, second = (self.db.add(name, str(self.repo), "main") for name in ("First fix", "Second fix"))
+        supervisor = Supervisor(self.db, self.config, self.home, branch_name="Tonight")
+        done = supervisor.run(2)
+        self.assertEqual([task.status for task in done], [State.COMPLETED, State.COMPLETED])
+        self.assertEqual({task.branch for task in done}, {"nightshift/tonight"})
+        # The second task started from the first task's commit, so the branch has both changes.
+        self.assertEqual(done[1].base_commit, done[0].commit_sha)
+        self.assertEqual(git(self.repo, "rev-parse", "nightshift/tonight"), done[1].commit_sha)
+        self.assertEqual(git(self.repo, "log", "--format=%s", "main..nightshift/tonight").splitlines(),
+                         ["Second fix", "First fix"])
+        self.assertEqual(git(self.repo, "show", "nightshift/tonight~1:nightshift-demo.txt"), "First fix")
+        self.assertEqual(git(self.repo, "show", "nightshift/tonight:nightshift-demo.txt"), "Second fix")
+        self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
+
+    def test_unresolved_task_stops_the_night(self):
+        class FailsBroken(MockExecutor):
+            def implement(self, plan, worktree):
+                if "Broken" in plan.instructions:
+                    return Result(["mock"], 9, "", "broken", False, 0)
+                return super().implement(plan, worktree)
+
+        self.config.validation.commands = []
+        self.db.add("Good fix", str(self.repo), "main")
+        self.db.add("Broken fix", str(self.repo), "main")
+        later = self.db.add("Later fix", str(self.repo), "main")
+        done = Supervisor(self.db, self.config, self.home, executor=FailsBroken()).run(3)
+        self.assertEqual([task.status for task in done], [State.COMPLETED, State.FAILED])
+        self.assertEqual(self.db.get(later.id).status, State.PENDING)
+        self.assertEqual(git(self.repo, "log", "--format=%s", f"main..{done[0].branch}").splitlines(), ["Good fix"])
+
+    def test_requeued_task_resumes_its_night_branch(self):
+        class OfflineOnce(MockArchitect):
+            calls = 0
+
+            def decide(self, request):
+                OfflineOnce.calls += 1
+                if OfflineOnce.calls == 3:  # plan + review for task one, then task two's plan
+                    raise NightShiftError("Usage limit", "rate_limit")
+                return super().decide(request)
+
+        self.config.validation.commands = []
+        first = self.db.add("First fix", str(self.repo), "main")
+        second = self.db.add("Second fix", str(self.repo), "main")
+        done = Supervisor(self.db, self.config, self.home, branch_name="Monday", architect=OfflineOnce()).run(2)
+        self.assertEqual([task.status for task in done], [State.COMPLETED, State.BLOCKED])
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "task", "retry", second.id]), 0)
+        resumed = Supervisor(self.db, self.config, self.home).run(1)[0]
+        self.assertEqual(resumed.status, State.COMPLETED)
+        self.assertEqual(resumed.branch, "nightshift/monday")
+        self.assertEqual(resumed.base_commit, self.db.get(first.id).commit_sha)
+
+    def test_run_ends_with_nightshift_over_handover(self):
+        self.config.validation.commands = [[sys.executable, "-c", "import sys; sys.exit('tests broke')"]]
+        save(self.home / "config.yaml", self.config)
+        self.add()
+        queued = self.db.add("Queued fix", str(self.repo), "main")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            main(["--home", str(self.home), "run", "--max-tasks", "2", "--branch-name", "Fri"])
+        self.assertIn("NightShift over", output.getvalue())
+        handover = (self.home / "nightshift-reports" / "handover.md").read_text()
+        self.assertTrue(handover.startswith("# NightShift over"))
+        self.assertIn("Branch: `nightshift/fri`", handover)
+        self.assertIn("0 of 1 task completed, stopped at \"Demo task\"", handover)
+        self.assertIn("tests broke", handover)
+        self.assertIn("Queued fix", handover)
+        self.assertIn("| Demo task |", handover)
+        self.assertEqual(self.db.get(queued.id).status, State.PENDING)
+        self.assertEqual(len(list((self.home / "nightshift-reports" / "handovers").iterdir())), 1)
+
+    def test_night_branch_moved_by_someone_else_is_not_overwritten(self):
+        self.config.validation.commands = []
+        real_commit = Git.commit
+
+        def someone_pushes_first(git_manager, task, path, tree):
+            git(self.repo, "branch", "-f", task.branch, self.base)
+            git(self.repo, "commit", "-q", "--allow-empty", "-m", "Elsewhere")
+            git(self.repo, "branch", "-f", task.branch, "HEAD")
+            git(self.repo, "reset", "-q", "--hard", self.base)
+            return real_commit(git_manager, task, path, tree)
+
+        self.add()
+        with patch.object(Git, "commit", someone_pushes_first):
+            task = self.run_one()
+        self.assertEqual(task.status, State.INTERRUPTED)
+        self.assertIn("moved since this task started", task.report["error"]["message"])
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s", task.branch), "Elsewhere")
 
     def test_architect_unavailable_preserves_queue(self):
         class Offline(MockArchitect):
@@ -306,7 +400,7 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.FAILED)
         self.assertEqual(task.attempts, self.config.execution.max_attempts)
         self.assertTrue(all(attempt["tests"][0]["returncode"] == 7 for attempt in task.report["attempts"]))
-        self.assertEqual(git(self.repo, "rev-parse", f"nightshift/{task.id}"), self.base)
+        self.assertEqual(git(self.repo, "branch", "--list", task.branch), "")
 
     def test_repair_receives_failure_and_can_complete(self):
         class RepairingArchitect(MockArchitect):
@@ -343,7 +437,7 @@ class Workspace(unittest.TestCase):
             self.run_one()
         task = self.db.list()[0]
         self.assertEqual(task.status, State.INTERRUPTED)
-        branch = f"nightshift/{task.id}"
+        branch = task.branch
         commit = git(self.repo, "rev-parse", branch)
         Supervisor(self.db, self.config, self.home).recover()
         recovered = self.db.get(task.id)
@@ -512,16 +606,16 @@ class Workspace(unittest.TestCase):
         args = ["--home", str(self.home)]
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            self.assertEqual(main([*args, "task", "add", "Overnight plan", "--note", str(path),
-                                   "--branch-name", "Night Run X"]), 0)
+            self.assertEqual(main([*args, "task", "add", "Overnight plan", "--note", str(path)]), 0)
         item = self.db.get(output.getvalue().strip())
         self.assertEqual(item.report["brief"], note)
         self.assertEqual([step["description"] for step in item.report["steps"]], ["Write notes", "Add examples"])
-        self.assertTrue(item.branch.startswith("nightshift/night-run-x-"))
-        self.assertEqual(main([*args, "run", "--overnight"]), 0)
+        self.assertEqual(item.branch, "")
+        self.assertEqual(main([*args, "run", "--overnight", "--branch-name", "Night Run X"]), 0)
         done = self.db.get(item.id)
         self.assertEqual(done.status, State.COMPLETED)
         self.assertGreater(done.report["elapsed_seconds"], 0)
+        self.assertEqual(done.branch, "nightshift/night-run-x")
         self.assertEqual(git(self.repo, "rev-parse", done.branch), done.commit_sha)
         self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
         log = (self.home / "nightshift-reports" / "overnight.log").read_text()

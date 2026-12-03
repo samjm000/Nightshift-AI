@@ -4,6 +4,7 @@ from shutil import which
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+from .briefs import night_branch
 from .config import Config
 from .database import Database, timestamp
 from .errors import NightShiftError
@@ -23,8 +24,11 @@ from .test_runner import validate
 class Supervisor:
     def __init__(self, db: Database, config: Config, home: Path, *,
                  architect: Architect | None = None, executor: Executor | None = None,
-                 architects: list[ArchitectConnection] | None = None):
+                 architects: list[ArchitectConnection] | None = None, branch_name: str = ""):
         self.db = db
+        # Every task this run starts commits, in order, to one overnight branch.
+        self.named_branch = bool(branch_name.strip())
+        self.night_branch = night_branch(branch_name)
         self.config = config
         self.home = home
         self.runner = Runner(monotonic() + config.execution.max_runtime_minutes * 60)
@@ -80,13 +84,18 @@ class Supervisor:
     def run(self, limit: int) -> list[Task]:
         self.recover()
         completed = []
-        for task in self.db.list(State.PENDING)[:limit]:
+        pending = self.db.list(State.PENDING)
+        # A requeued task resumes the night it belongs to unless this run names a branch.
+        if pending and not self.named_branch and (branch := pending[0].report.get("branch")):
+            self.night_branch = branch
+        for task in pending[:limit]:
             try:
                 self.runner.remaining(60)
             except NightShiftError:
                 break
             completed.append(self.run_task(task))
-            if completed[-1].report.get("error", {}).get("kind") in {"rate_limit", "authentication", "transient"}:
+            # Later tasks build on this one, so the night stops until it is resolved.
+            if completed[-1].status != State.COMPLETED:
                 break
         return completed
 
@@ -163,9 +172,15 @@ class Supervisor:
         root.parent.mkdir(parents=True, exist_ok=True)
         if task.worktree is None:
             repo = Path(task.repository)
-            base = (self.git.resolve_base(repo, task.base_ref) if task.base_ref
-                    else self.git.base(repo, task.protected_branch))
-            task = self.update(task, worktree=str(root), base_commit=base)
+            branch = task.report.get("branch") or self.night_branch
+            self.git.run(repo, "check-ref-format", f"refs/heads/{branch}")
+            # Build on the night's earlier work; the first task starts from the selected source.
+            base = self.git.tip(repo, branch) or (
+                self.git.resolve_base(repo, task.base_ref) if task.base_ref
+                else self.git.base(repo, task.protected_branch))
+            report = task.report
+            report["branch"] = branch
+            task = self.update(task, worktree=str(root), base_commit=base, report=report)
         if not root.exists():
             self.git.create(task, root)
         self.git.guard(task, root)

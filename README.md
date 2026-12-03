@@ -3,7 +3,8 @@
 NightShift AI queues software development tasks, asks an architect for a bounded plan,
 runs an executor in a Git worktree, validates the changes, and writes a morning
 report. v0.1 targets Apple Silicon Macs with 16 GB of unified memory and runs
-one task at a time. Changes remain on local `nightshift/<task-id>` branches.
+one task at a time. Each run's tasks commit in order to one local overnight
+branch, `nightshift/<date>`, ready to review as a single pull request.
 
 ## Install
 
@@ -64,8 +65,15 @@ disposable project with two checklist items queued for the mock adapters.
    preflight and start a bounded queue immediately. The **Overnight log**
    shows timings, retries, handovers, and errors.
 
-The branch selected during setup supplies the starting revision for a new
-`nightshift/<task-id>` branch. The protected branch remains the safety
+All tasks in a run share one overnight branch, `nightshift/<YYYY-MM-DD>` by
+default or `nightshift/<name>` with `nightshift run --branch-name NAME`. The
+first task starts from the branch selected during setup, and each later task
+starts from the previous task's commit, so fixes can build on each other. Every
+completed task adds one commit titled with the task, which the ledger links to
+its attempts and validation results. A failed task adds nothing, and the next
+task continues from the last good commit. A second run on the same day
+continues the same branch. In the pull request, review the night as a whole or
+revert individual task commits. The protected branch remains the safety
 boundary. GitHub clones managed by the app live under `~/.nightshift/projects`.
 Desktop and terminal commands use the same queue, preferences, and reports.
 The run continues if you close the desktop window. `nightshift log` shows
@@ -94,8 +102,8 @@ NightShift stores configuration, the SQLite queue, worktrees, and reports in
 `~/.nightshift`. Set `NIGHTSHIFT_HOME` or pass `--home PATH` before the
 subcommand to use a different directory. Each data directory registers one
 active repository. Existing tasks remain associated with the repository and
-protected branch selected at enqueue time. The base revision is captured on
-the task's first run.
+protected branch selected at enqueue time. A task joins the overnight branch
+and captures its base revision when a run first starts it.
 
 ## Connect architects and Aider
 

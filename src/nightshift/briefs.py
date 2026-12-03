@@ -1,4 +1,5 @@
 import re
+from datetime import date
 from pathlib import Path
 
 from .errors import NightShiftError
@@ -56,3 +57,8 @@ def branch_label(value: str) -> str:
     if not slug:
         raise NightShiftError("The overnight branch name needs at least one letter or digit.", "configuration")
     return slug
+
+
+def night_branch(name: str = "", today: date | None = None) -> str:
+    """One branch per overnight run: nightshift/<name>, or nightshift/<local date>."""
+    return f"nightshift/{branch_label(name) or (today or date.today()).isoformat()}"

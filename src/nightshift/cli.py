@@ -24,7 +24,9 @@ from .process import Runner, redact
 from .providers.claude import ClaudeArchitect
 from .providers.base import ArchitectRequest
 from .providers.registry import architect_for
-from .reporting import record_overnight, render_ledger, render_overnight, write_ledger, write_reports
+from .database import timestamp
+from .reporting import (record_overnight, render_handover, render_ledger, render_overnight, write_handover,
+                        write_ledger, write_reports)
 from .scheduler import run_lock
 from .supervisor import Supervisor
 from .tasks import State
@@ -82,7 +84,6 @@ def parser() -> argparse.ArgumentParser:
     add_task.add_argument("description")
     add_task.add_argument("--step", action="append", help="Add a checklist item; repeat in execution order")
     add_task.add_argument("--base-ref", help="Start from a local or remote-tracking branch ref")
-    add_task.add_argument("--branch-name", default="", help="Label for the new NightShift branch")
     brief = add_task.add_mutually_exclusive_group()
     brief.add_argument("--brief", help="Task requirements or free-form prompt")
     brief.add_argument("--note", type=Path, help="Read a Markdown or plain-text task brief")
@@ -95,6 +96,8 @@ def parser() -> argparse.ArgumentParser:
     bounds.add_argument("--once", action="store_true")
     bounds.add_argument("--max-tasks", type=positive)
     bounds.add_argument("--overnight", action="store_true", help="Preflight and run a bounded unattended batch")
+    run.add_argument("--branch-name", default="",
+                     help="Name of the branch all of this run's tasks commit to (default: nightshift/<date>)")
     sub.add_parser("status")
     sub.add_parser("report")
     sub.add_parser("log", help="Read recent task timing and execution activity")
@@ -354,7 +357,7 @@ def execute(args: argparse.Namespace) -> int:
                 note = read_note(args.note) if args.note else args.brief or ""
                 steps = args.step if args.step is not None else note_steps(note)
                 task = db.add(args.description, config.project.repository, config.project.protected_branch,
-                              steps, base_ref=source, brief=note, branch_name=args.branch_name)
+                              steps, base_ref=source, brief=note)
                 write_ledger(home, task)
                 print(task.id)
             elif args.action == "retry":
@@ -374,7 +377,7 @@ def execute(args: argparse.Namespace) -> int:
                 print(f"Requeued {task.id}")
         elif args.command in {"report", "run"}:
             output = report_directory(home, config)
-            supervisor = Supervisor(db, config, home)
+            supervisor = Supervisor(db, config, home, branch_name=getattr(args, "branch_name", ""))
             if args.command == "report":
                 tasks = db.list()
                 for task in tasks:
@@ -383,6 +386,7 @@ def execute(args: argparse.Namespace) -> int:
                 return 0
             limit = 1 if args.once else min(args.max_tasks or config.execution.max_tasks_per_run,
                                            config.execution.max_tasks_per_run)
+            started, results, stopped = timestamp(), [], ""
             try:
                 if args.overnight:
                     record_overnight(home, f"Starting preflight · up to {limit} tasks · "
@@ -398,14 +402,35 @@ def execute(args: argparse.Namespace) -> int:
                     total = sum(task.status == State.COMPLETED for task in results)
                     record_overnight(home, f"Batch ended · {total}/{len(results)} tasks completed")
             except (NightShiftError, OSError, sqlite3.Error, KeyboardInterrupt) as exc:
+                stopped = str(exc) or type(exc).__name__
                 if args.overnight:
-                    record_overnight(home, f"Batch stopped · {str(exc) or type(exc).__name__}")
+                    record_overnight(home, f"Batch stopped · {stopped}")
                 raise
             finally:
                 write_reports(output, db.list())
+                handover = end_of_night(home, db, config, supervisor, output, started, results, stopped)
+                print(f"NightShift over. Handover: {handover}")
             return int(any(task.status != State.COMPLETED for task in results)
                        or any(task.checkpoint for task in db.list(State.INTERRUPTED)))
     return 0
+
+
+def end_of_night(home: Path, db: Database, config, supervisor: Supervisor, output: Path,
+                 started: str, results: list, stopped: str) -> Path:
+    ran = [db.get(task.id) for task in results]
+    branch = supervisor.night_branch
+    ahead = None
+    try:
+        git = Git(Runner(), home)
+        repo = Path(config.project.repository)
+        if git.tip(repo, branch):
+            ahead = int(git.run(repo, "rev-list", "--count",
+                                f"refs/heads/{config.project.protected_branch}..refs/heads/{branch}").strip())
+    except (NightShiftError, OSError, ValueError):
+        pass
+    finished = timestamp()
+    return write_handover(output, render_handover(ran, db.list(State.PENDING), branch, started, finished,
+                                                  ahead, stopped), finished)
 
 
 def main(argv: list[str] | None = None) -> int:

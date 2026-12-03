@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from .briefs import branch_label, validate_brief
+from .briefs import validate_brief
 from .errors import NightShiftError
 from .tasks import ACTIVE, TRANSITIONS, State, Task
 
@@ -58,7 +58,7 @@ class Database:
         return Task(**values)
 
     def add(self, description: str, repository: str, branch: str, steps: list[str] | None = None,
-            *, base_ref: str | None = None, brief: str = "", branch_name: str = "") -> Task:
+            *, base_ref: str | None = None, brief: str = "") -> Task:
         if not description.strip():
             raise NightShiftError("Task description is empty.", "configuration")
         steps = steps or []
@@ -67,8 +67,6 @@ class Database:
         report = {"steps": [{"description": step.strip()} for step in steps]} if steps else {}
         if brief := validate_brief(brief):
             report["brief"] = brief
-        if label := branch_label(branch_name):
-            report["branch_label"] = label
         task_id, now = uuid4().hex[:12], timestamp()
         with self.connection() as connection:
             connection.execute(

@@ -32,7 +32,7 @@ def render_activity(tasks: list[Task]) -> str:
         retries = len(attempts) - len(groups)
         lines.extend([f"{task.id}  {task.status.upper()}  {format_elapsed(elapsed_seconds(task))}"
                       f"  ·  {task.attempts} attempts  ·  {retries} retries",
-                      task.description, f"Branch: {task.branch}"])
+                      task.description, f"Branch: {task.branch or 'not started'}"])
         for item in sorted([*timeline, *handovers], key=lambda event: event["time"]):
             when = item["time"].replace("T", " ", 1)
             if "state" in item:
@@ -92,7 +92,7 @@ def render_ledger(task: Task) -> str:
         "",
         task.description,
         "",
-        f"Branch: {task.branch}" + ("" if task.worktree else " (queued)"),
+        f"Branch: {task.branch or 'assigned when the run starts'}",
         f"Source: {task.base_ref or 'refs/heads/' + task.protected_branch}",
         f"State: {task.status}",
         f"Architect: {task.architect or 'unassigned'}",
@@ -203,3 +203,82 @@ def write_reports(output: Path, tasks: list[Task]) -> Path:
     atomic_write(summary, "\n".join(parts))
     atomic_write(output / "overnight.log", render_activity(list(reversed(tasks))))
     return summary
+
+
+def task_timing(task: Task) -> dict[str, float]:
+    """Split a task's active time into executor, validation, and architect (the remainder)."""
+    attempts = task.report.get("attempts", [])
+    executor = sum((attempt.get("executor") or {}).get("duration_seconds", 0) for attempt in attempts)
+    validation = sum(test.get("duration_seconds", 0) for attempt in attempts for test in attempt.get("tests", []))
+    total = task.report.get("elapsed_seconds", 0)
+    return {"total": total, "executor": executor, "validation": validation,
+            "architect": max(0.0, total - executor - validation)}
+
+
+def render_handover(run: list[Task], waiting: list[Task], branch: str, started: str, finished: str,
+                    ahead: int | None = None, stopped: str = "") -> str:
+    """The end-of-night handover: what was done, what went wrong, and where the time went."""
+    done = [task for task in run if task.status == "completed"]
+    blocker = next((task for task in run if task.status != "completed"), None)
+    span = (datetime.fromisoformat(finished) - datetime.fromisoformat(started)).total_seconds()
+    lines = ["# NightShift over", "",
+             f"Branch: `{branch}`" + (f" · {ahead} commit{'s' * (ahead != 1)} to review" if ahead is not None else ""),
+             f"Started {started[:16].replace('T', ' ')} UTC · finished {finished[:16].replace('T', ' ')} UTC"
+             f" · {format_elapsed(span)}",
+             f"Result: {len(done)} of {len(run)} task{'s' * (len(run) != 1)} completed"
+             + (f", stopped at \"{' '.join(blocker.description.split())}\"" if blocker else "")]
+    if waiting:
+        lines.append(f"Still queued: {len(waiting)} task{'s' * (len(waiting) != 1)}")
+    lines.extend(["", "## Tasks", ""])
+    if not run:
+        lines.append("No tasks ran." + (f" {stopped}" if stopped else ""))
+    for index, task in enumerate(run, 1):
+        mark = "✓" if task.status == "completed" else "✗"
+        commit = f" · `{task.commit_sha[:7]}`" if task.commit_sha else ""
+        lines.append(f"{index}. {mark} {' '.join(task.description.split())} — {task.status}{commit}"
+                     f" · {format_elapsed(task.report.get('elapsed_seconds', 0))}"
+                     f" · {task.attempts} attempt{'s' * (task.attempts != 1)}"
+                     f" · {task.architect or 'no architect'}")
+    problems = []
+    for task in run:
+        name = " ".join(task.description.split())
+        if error := task.report.get("error"):
+            problems.append(f"- **{name}** ({error['kind']}): {' '.join(error['message'].split())[:600]}")
+            attempt = (task.report.get("attempts") or [{}])[-1]
+            for test in attempt.get("tests", []):
+                if test["returncode"] != 0 or test["timed_out"]:
+                    tail = (test["stderr"].strip() or test["stdout"].strip())[-400:]
+                    problems.append(f"  - Validation `{' '.join(test['argv'])}` exited {test['returncode']}"
+                                    + (" (timed out)" if test["timed_out"] else "")
+                                    + (f":\n\n    " + tail.replace("\n", "\n    ") if tail else ""))
+                    break
+            if (result := attempt.get("executor")) and (result["returncode"] != 0 or result["timed_out"]):
+                problems.append(f"  - Executor exited {result['returncode']}"
+                                + (" (timed out)" if result["timed_out"] else ""))
+        retries = task.attempts - len({attempt.get("step") for attempt in task.report.get("attempts", [])})
+        if task.status == "completed" and retries:
+            problems.append(f"- **{name}** needed {retries} repair attempt{'s' * (retries != 1)} before passing.")
+        for event in task.report.get("handovers", []):
+            problems.append(f"- **{name}**: architect handover {event['from']} → {event['to']} ({event['reason']})")
+    if stopped and run:
+        problems.append(f"- Run stopped: {stopped}")
+    if waiting and blocker:
+        problems.append(f"- Not started, waiting on the task above: "
+                        + "; ".join(" ".join(task.description.split()) for task in waiting[:10]))
+    lines.extend(["", "## Problems", "", *(problems or ["None."])])
+    lines.extend(["", "## Where the time went", "",
+                  "| Task | Total | Architect | Executor | Validation |", "|---|---|---|---|---|"])
+    for task in run:
+        timing = task_timing(task)
+        lines.append(f"| {' '.join(task.description.split())[:60]} | "
+                     + " | ".join(format_elapsed(timing[key])
+                                  for key in ("total", "architect", "executor", "validation")) + " |")
+    lines.extend(["", "Token speed is not measured yet: the executor does not report token counts."])
+    return redact("\n".join(lines)) + "\n"
+
+
+def write_handover(output: Path, content: str, finished: str) -> Path:
+    path = output / "handover.md"
+    atomic_write(path, content)
+    atomic_write(output / "handovers" / f"{finished[:19].replace(':', '')}.md", content)
+    return path

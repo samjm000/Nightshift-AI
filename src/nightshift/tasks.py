@@ -47,6 +47,12 @@ class Task:
 
     @property
     def branch(self) -> str:
+        """The overnight branch this task commits to; empty until a run picks it up."""
+        if branch := self.report.get("branch"):
+            return branch
+        if self.worktree is None:
+            return ""
+        # Tasks started before overnight branches each had their own branch.
         label = self.report.get("branch_label")
         return f"nightshift/{label}-{self.id}" if label else f"nightshift/{self.id}"
 

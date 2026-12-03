@@ -14,8 +14,11 @@ selected ledger from SQLite. A task can name a local or remote-tracking
 source branch. The source resolves to a commit on first execution, while the
 registered protected branch continues to govern the checkout safety policy.
 GitHub connection uses local Git credentials and keeps its managed clones
-under the NightShift data directory. A task branch label is normalized and
-combined with the task ID inside the reserved `nightshift/` namespace.
+under the NightShift data directory. Each run names one overnight branch in
+the reserved `nightshift/` namespace, from the local date or a normalized
+`--branch-name`. A task records that branch when it starts and takes the
+branch tip as its base, or the source branch when the overnight branch does
+not exist yet. Each task works in its own worktree, detached at its base.
 Task activity timestamps and durations live in SQLite. The desktop combines
 that activity with the local overnight batch start, finish, and preflight log.
 
@@ -89,11 +92,13 @@ a restricted tool list, and explicit deny rules. These adapters may retain run
 metadata in their provider-managed stores, and the providers receive the
 approved planning context.
 
-NightShift checks the worktree's branch and base revision, stages only scoped
-changes, and verifies that tests left the staged tree unchanged. A commit uses
-the validated tree and updates only the task ref with an expected old SHA.
-Recovery recognizes an already-written commit by its parent, tree and task
-message. With `auto_commit: false`, validated changes remain staged.
+NightShift checks that the worktree stays detached at its base revision,
+stages only scoped changes, and verifies that tests left the staged tree
+unchanged. A commit uses the validated tree with the task's base as parent and
+advances the overnight branch only if it still points at that base, or creates
+it if it does not exist yet. If anything else moved the branch, the task stops
+rather than overwriting it. Recovery recognizes an already-written commit by
+its parent, tree and task message. With `auto_commit: false`, validated changes remain staged.
 Ignored files, host processes, and repository-defined external Git filters
 remain outside these file change checks. Git hooks are disabled for NightShift
 Git commands.

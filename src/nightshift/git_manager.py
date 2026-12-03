@@ -132,17 +132,25 @@ class Git:
     def branch(task: Task) -> str:
         return task.branch
 
+    def tip(self, path: Path, branch: str) -> str | None:
+        ref = f"refs/heads/{branch}"
+        if ref not in self.run(path, "for-each-ref", "--format=%(refname)", ref).splitlines():
+            return None
+        return self.base(path, branch)
+
+    def is_ancestor(self, path: Path, ancestor: str, descendant: str) -> bool:
+        try:
+            self.run(path, "merge-base", "--is-ancestor", ancestor, descendant)
+        except NightShiftError:
+            return False
+        return True
+
     def create(self, task: Task, path: Path) -> None:
         repo = Path(task.repository)
-        # The branch can already exist if a prior worktree creation stopped partway.
-        branch = self.branch(task)
-        branches = self.run(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").splitlines()
-        if f"refs/heads/{branch}" in branches:
-            if self.base(repo, branch) != task.base_commit:
-                raise NightShiftError("Existing task branch has an unexpected commit.", "permission")
-            self.run(repo, "worktree", "add", "--", str(path), branch)
-        else:
-            self.run(repo, "worktree", "add", "-b", branch, "--", str(path), task.base_commit)
+        # Task worktrees stay detached at the task's base so several tasks can share one
+        # overnight branch; commit() advances that branch. Prune clears a half-made worktree.
+        self.run(repo, "worktree", "prune")
+        self.run(repo, "worktree", "add", "--detach", "--", str(path), task.base_commit)
 
     def guard(self, task: Task, path: Path, *, check_head: bool = True) -> None:
         if path.is_symlink() or not path.is_dir():
@@ -154,10 +162,10 @@ class Git:
         common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
         if self.run(repo, *common) != self.run(path, *common):
             raise NightShiftError("Worktree belongs to a different repository.", "permission")
-        if self.run(path, "symbolic-ref", "HEAD").strip() != f"refs/heads/{self.branch(task)}":
-            raise NightShiftError("Worktree switched off the task branch.", "permission")
+        if self.run(path, "rev-parse", "--symbolic-full-name", "HEAD").strip() != "HEAD":
+            raise NightShiftError("Worktree switched onto a branch.", "permission")
         if check_head and self.head(path) != task.base_commit:
-            raise NightShiftError("Task branch moved outside NightShift.", "permission")
+            raise NightShiftError("Task worktree moved outside NightShift.", "permission")
 
     def head(self, path: Path) -> str:
         return self.run(path, "rev-parse", "HEAD").strip()
@@ -192,22 +200,41 @@ class Git:
             raise NightShiftError("Staged path listing exceeds the supported size.", "configuration")
         return set(output.split("\0")[:-1])
 
+    @staticmethod
+    def message(task: Task) -> str:
+        title = " ".join(task.description.split())
+        title = title if len(title) <= 72 else title[:71].rstrip() + "…"
+        return f"{title}\n\nNightShift task {task.id}"
+
     def commit(self, task: Task, path: Path, tree: str) -> str | None:
         self.guard(task, path, check_head=False)
-        head = self.head(path)
-        message = f"NightShift task {task.id}"
-        if head != task.base_commit:
-            parents = self.run(path, "rev-list", "--parents", "-n", "1", "HEAD").split()
-            if (parents == [head, task.base_commit]
-                    and self.run(path, "show", "-s", "--format=%B", "HEAD").strip() == message
-                    and self.run(path, "rev-parse", "HEAD^{tree}").strip() == tree):
+        repo, base, branch = Path(task.repository), task.base_commit, self.branch(task)
+        head, tip = self.head(path), self.tip(Path(task.repository), branch)
+        message = self.message(task)
+
+        def ours(commit: str) -> bool:
+            return (self.run(path, "rev-list", "--parents", "-n", "1", commit).split() == [commit, base]
+                    and self.run(path, "show", "-s", "--format=%B", commit).strip() == message
+                    and self.run(path, "rev-parse", f"{commit}^{{tree}}").strip() == tree)
+
+        # A crash can land between the commit and the database write; recognise our own commit.
+        if head != base:
+            if ours(head) and tip and self.is_ancestor(repo, head, tip):
                 return head
-            raise NightShiftError("Task branch moved outside NightShift.", "permission")
+            raise NightShiftError("Task worktree moved outside NightShift.", "permission")
+        if tip and tip != base:
+            if ours(tip):
+                self.run(path, "update-ref", "--no-deref", "HEAD", tip, base)
+                return tip
+            raise NightShiftError(f"{branch} moved since this task started; requeue the task from the "
+                                  f"branch's latest commit.", "permission")
         if self.run(path, "write-tree").strip() != tree:
             raise NightShiftError("Validated index changed before commit.", "permission")
         if self.run(path, "rev-parse", "HEAD^{tree}").strip() == tree:
             return None
-        # Commit the validated tree, then compare-and-swap only the task ref.
-        commit = self.run(path, "commit-tree", tree, "-p", head, "-m", message).strip()
-        self.run(path, "update-ref", f"refs/heads/{self.branch(task)}", commit, head)
+        # Commit the validated tree, then compare-and-swap the overnight branch:
+        # it must still point at this task's base, or not exist yet.
+        commit = self.run(path, "commit-tree", tree, "-p", base, "-m", message).strip()
+        self.run(path, "update-ref", f"refs/heads/{branch}", commit, tip or "0" * len(base))
+        self.run(path, "update-ref", "--no-deref", "HEAD", commit, base)
         return commit
