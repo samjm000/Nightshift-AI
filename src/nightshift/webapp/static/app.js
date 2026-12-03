@@ -331,7 +331,12 @@ function projectDialog() {
   setTimeout(() => repo.focus(), 30);
 
   const listed = result => {
-    if (!result.ok) { if (!result.cancelled) notice(modal, result.message, "error"); return; }
+    if (!result.ok) {
+      if (result.cancelled) return;
+      const auth = /access failed|sign in|authentication|not found/i.test(result.message);
+      notice(modal, auth ? "Couldn't read that repository. If it's private, sign in to GitHub first." : result.message, "error");
+      return;
+    }
     found = result;
     branch.innerHTML = result.branches.map(b =>
       `<option value="${escapeHtml(b.ref)}"${b.ref === result.selected ? " selected" : ""}>${escapeHtml(b.label)}</option>`).join("");

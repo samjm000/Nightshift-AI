@@ -203,8 +203,7 @@ class Api:
         try:
             require_github_cli(self.home)
         except NightShiftError:
-            return {"ok": False, "needs_install": True,
-                    "message": "GitHub sign-in needs GitHub CLI, a one-time download of about 15 MB."}
+            return {"ok": True, "needs_install": True, "message": ""}
         checked = self.command(["project", "github-auth"], "Checking GitHub sign-in")
         if not checked["ok"]:
             return checked

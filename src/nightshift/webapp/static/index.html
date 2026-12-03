@@ -28,10 +28,24 @@
 </svg>
 
 <div class="app">
-  <nav class="rail">
-    <div class="logo" title="NightShift AI">
-      <svg viewBox="0 0 32 32"><path d="M20.5 4.5a12 12 0 1 0 7 17.6A10 10 0 0 1 20.5 4.5Z" fill="currentColor"/></svg>
+  <header class="topbar">
+    <div class="brand" title="NightShift AI">
+      <div class="logo"><svg viewBox="0 0 32 32"><path class="z1" d="M4.5 11.5h13l-13 14h13"/><path class="z2" d="M20 4.5h7l-7 7.5h7"/></svg></div>
+      <span class="wordmark">NightShift</span>
     </div>
+    <button class="chip-btn" id="projectChip" title="Project and starting branch">
+      <svg><use href="#i-repo"/></svg><span id="projectName">No project</span>
+      <span class="sep">/</span><svg><use href="#i-branch"/></svg><span id="projectSource" class="mono">—</span>
+    </button>
+    <button class="chip-btn" id="modelChip" title="Local model">
+      <i class="led" id="modelLed"></i><svg><use href="#i-chip"/></svg><span id="modelName">No model</span>
+    </button>
+    <span id="demoBadge" class="tag info" hidden>Demo workspace</span>
+    <div class="grow"></div>
+    <div id="pill" class="pill"><i class="led"></i><span id="pillText">Idle</span></div>
+  </header>
+
+  <nav class="rail">
     <button class="tab active" data-tab="tasks" title="Tonight"><svg><use href="#i-list"/></svg><span>Tonight</span></button>
     <button class="tab" data-tab="handover" title="Handover"><svg><use href="#i-sunrise"/></svg><span>Handover</span><i class="badge" id="handoverNew" hidden></i></button>
     <button class="tab" data-tab="log" title="Log"><svg><use href="#i-terminal"/></svg><span>Log</span></button>
@@ -40,19 +54,6 @@
   </nav>
 
   <div class="shell">
-    <header class="topbar">
-      <button class="chip-btn" id="projectChip" title="Project and starting branch">
-        <svg><use href="#i-repo"/></svg><span id="projectName">No project</span>
-        <span class="sep">/</span><svg><use href="#i-branch"/></svg><span id="projectSource" class="mono">—</span>
-      </button>
-      <button class="chip-btn" id="modelChip" title="Local model">
-        <i class="led" id="modelLed"></i><svg><use href="#i-chip"/></svg><span id="modelName">No model</span>
-      </button>
-      <span id="demoBadge" class="tag info" hidden>Demo workspace</span>
-      <div class="grow"></div>
-      <div id="pill" class="pill"><i class="led"></i><span id="pillText">Idle</span></div>
-    </header>
-
     <main>
       <!-- Tonight -->
       <section class="pane active" id="pane-tasks">
@@ -148,8 +149,9 @@
       <input class="field" name="repo" placeholder="owner/repository or https://github.com/…" spellcheck="false">
       <button class="btn" data-act="find">Find branches</button>
     </div>
+    <div class="hint" style="margin-top:6px">Public repositories need no sign-in.</div>
     <div class="row links">
-      <button class="link" data-act="signin">Sign in to GitHub</button>
+      <button class="link" data-act="signin">Private repository? Sign in to GitHub</button>
       <span class="dotsep">·</span>
       <button class="link" data-act="local">Use a folder on this computer…</button>
     </div>
@@ -162,7 +164,11 @@
         <button class="btn small ghost" data-act="cancelsignin">Cancel</button>
       </div>
     </div>
-    <div data-part="install" hidden style="margin-top:10px"><button class="btn small" data-act="install">Install GitHub sign-in</button></div>
+    <div class="install" data-part="install" hidden>
+      <div><b>Sign-in uses GitHub's official tool (GitHub CLI).</b>
+      NightShift can fetch it for you: about 15 MB, checksum-verified, kept in NightShift's own folder.</div>
+      <button class="btn primary small" data-act="install">Install and sign in</button>
+    </div>
     <label class="lbl">Start from branch</label>
     <select class="field" name="branch" disabled><option>Find branches first</option></select>
     <label class="lbl">Validation command <span class="muted">· optional for the demo</span></label>
