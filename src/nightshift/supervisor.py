@@ -200,6 +200,8 @@ class Supervisor:
             return self.review(task, root, accepted_tree, accepted_paths)
         previous_plan = Plan(**previous[-1]["plan"]) if previous else None
         feedback = self.feedback(previous[-1]) if previous else {}
+        if note := task.report.get("requeued"):
+            feedback["requeued"] = note
         for attempt_number in range(len(previous) + 1, self.config.execution.max_attempts + 1):
             number = task.attempts + 1
             request = self.request(task, root, number, previous_plan, feedback)
@@ -209,6 +211,7 @@ class Supervisor:
             attempts = report.setdefault("attempts", [])
             attempt = {"number": number, "step": task.next_step, "started_at": timestamp(), "plan": asdict(plan)}
             attempts.append(attempt)
+            report.pop("requeued", None)
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
             result = self.executor.implement(plan, root)
             attempt["executor"] = asdict(result)

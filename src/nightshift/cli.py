@@ -379,7 +379,13 @@ def execute(args: argparse.Namespace) -> int:
                 if len(attempts) >= config.execution.max_attempts and not can_resume_review:
                     raise NightShiftError("Attempt limit exhausted. Inspect the worktree and task report.")
                 report = task.report
-                report.pop("error", None)
+                if error := report.pop("error", None):
+                    # Tell the architect the stop was dealt with, so it tries again instead of
+                    # re-reading the old failure and blocking on it.
+                    report["requeued"] = (f"The user requeued this task after it stopped ({error['kind']}: "
+                                          f"{error['message'][:300]}). They may have fixed the cause, such as a "
+                                          f"tool, sign-in or environment problem. Plan a fresh attempt; only block "
+                                          f"again if this attempt shows the same problem.")
                 write_ledger(home, db.update(task, State.PENDING, architect=None, report=report))
                 print(f"Requeued {task.id}")
         elif args.command in {"report", "run"}:

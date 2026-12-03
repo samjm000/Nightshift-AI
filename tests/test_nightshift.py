@@ -386,6 +386,37 @@ class Workspace(unittest.TestCase):
         self.assertIn("moved since this task started", task.report["error"]["message"])
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s", task.branch), "Elsewhere")
 
+    def test_retry_tells_the_architect_the_stop_was_dealt_with(self):
+        seen = []
+
+        class Watching(MockArchitect):
+            def decide(self, request):
+                seen.append(request.feedback.get("requeued"))
+                return super().decide(request)
+
+        class BrokenOnce(MockExecutor):
+            calls = 0
+
+            def implement(self, plan, worktree):
+                BrokenOnce.calls += 1
+                if BrokenOnce.calls == 1:
+                    raise NightShiftError("aider: error: bad config", "dependency")
+                return super().implement(plan, worktree)
+
+        self.config.validation.commands = []
+        item = self.add()
+        first = self.run_one(architect=Watching(), executor=BrokenOnce())
+        self.assertNotEqual(first.status, State.COMPLETED)
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "task", "retry", item.id]), 0)
+        self.assertIn("bad config", self.db.get(item.id).report["requeued"])
+        seen.clear()
+        done = self.run_one(architect=Watching(), executor=BrokenOnce())
+        self.assertEqual(done.status, State.COMPLETED)
+        self.assertIn("requeued this task", seen[0])
+        self.assertNotIn("requeued", done.report)
+
     def test_architect_unavailable_preserves_queue(self):
         class Offline(MockArchitect):
             def decide(self, request):

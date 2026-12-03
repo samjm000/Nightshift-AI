@@ -14,7 +14,7 @@ FIXED_ARGS = [
     "--no-git", "--no-auto-commits", "--no-dirty-commits", "--yes-always", "--no-auto-lint",
     "--no-auto-test", "--no-suggest-shell-commands", "--no-detect-urls", "--no-analytics",
     "--no-check-update", "--no-gui", "--no-watch-files",
-    "--map-tokens", "0", "--config", os.devnull, "--env-file", os.devnull,
+    "--map-tokens", "0", "--env-file", os.devnull,
     "--input-history-file", os.devnull, "--chat-history-file", os.devnull,
 ]
 OPTIONS = {"--edit-format", "--encoding"}
@@ -32,7 +32,7 @@ class AiderExecutor(Executor):
                                 for flag, value in zip(args[::2], args[1::2])):
             raise invalid("Aider args must be flag/value pairs for edit format or encoding.")
         require_flags(self.runner, self.settings.executable, worktree, [
-            *(arg for arg in FIXED_ARGS if arg.startswith("--")),
+            *(arg for arg in FIXED_ARGS if arg.startswith("--")), "--config",
             "--model", "--openai-api-base", "--message", *args[::2],
         ])
         self.checked = True
@@ -54,8 +54,12 @@ class AiderExecutor(Executor):
         self.check_model()
         files = [str(safe_path(worktree, name)) for name in plan.files]
         with TemporaryDirectory(prefix="nightshift-aider-") as directory:
+            # An explicit empty mapping: newer Aider rejects /dev/null, and this still keeps any
+            # .aider.conf.yml in the repository or home directory from being loaded.
+            config = Path(directory) / "aider.conf.yml"
+            config.write_text("{}\n", encoding="utf-8")
             result = self.runner.run([
-                self.settings.executable, *FIXED_ARGS, *self.settings.args,
+                self.settings.executable, *FIXED_ARGS, "--config", str(config), *self.settings.args,
                 "--model", f"openai/{self.settings.model}",
                 "--openai-api-base", self.settings.base_url, "--message",
                 "Edit only the explicitly provided files. Do not run commands.\n" + plan.instructions,
