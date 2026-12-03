@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shlex
@@ -127,10 +128,22 @@ def validate_endpoint(base_url: str) -> None:
         endpoint_port = endpoint.port
     except ValueError as exc:
         raise invalid("Invalid inference URL.") from exc
-    if (endpoint.scheme not in {"http", "https"} or endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}
+    if (endpoint.scheme not in {"http", "https"} or not local_host(endpoint.hostname)
             or endpoint.username is not None or endpoint.query or endpoint.fragment
             or endpoint_port == 0 or endpoint.path.rstrip("/") != "/v1"):
-        raise invalid("Use a loopback OpenAI-compatible URL ending in /v1.")
+        raise invalid("Use a local OpenAI-compatible URL ending in /v1: this computer (127.0.0.1) or a "
+                      "private network address such as 192.168.x.x or 10.x.x.x.")
+
+
+def local_host(host: str | None) -> bool:
+    """This machine or a private network, as a literal address so DNS can't redirect it elsewhere."""
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    return address.is_loopback or (address.is_private and not address.is_unspecified)
 
 
 def validate_executor(settings: ExecutorSettings) -> None:

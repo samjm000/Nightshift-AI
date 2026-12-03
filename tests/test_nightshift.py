@@ -697,6 +697,16 @@ class Components(unittest.TestCase):
             with self.assertRaisesRegex(NightShiftError, "Executable unavailable"):
                 Runner().run(["nightshift-nonexistent-command"], cwd, 1)
 
+    def test_model_endpoint_must_stay_local(self):
+        from nightshift.config import validate_endpoint
+        for url in ("http://127.0.0.1:1234/v1", "http://localhost:1234/v1", "http://10.126.244.254:1234/v1",
+                    "http://192.168.1.20:1234/v1", "http://[::1]:1234/v1"):
+            validate_endpoint(url)
+        for url in ("http://8.8.8.8:1234/v1", "https://example.com/v1", "http://lmstudio.lan:1234/v1",
+                    "http://0.0.0.0:1234/v1", "http://10.0.0.5:1234/v2"):
+            with self.subTest(url=url), self.assertRaises(NightShiftError):
+                validate_endpoint(url)
+
     def test_invalid_yaml_values(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"

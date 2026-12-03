@@ -55,7 +55,9 @@ disposable project with two checklist items queued for the mock adapters.
    in the dialog, then add it to your list. Drag entries to change their order.
 3. Start the local server in LM Studio 0.4 or newer and load one chat model.
    Under **Local model**, use **Find & test LM Studio** with the default endpoint
-   `http://127.0.0.1:1234/v1` or your configured loopback endpoint. NightShift
+   `http://127.0.0.1:1234/v1`, or LM Studio's private network address (for example
+   `http://192.168.1.20:1234/v1`) when it runs on another machine or on Windows
+   while NightShift runs in WSL. Public internet addresses are refused. NightShift
    detects the loaded model and runs a short chat test. A fresh profile uses
    **Mock** so the demo runs without a model or account. [LM Studio loaded model API](https://lmstudio.ai/docs/developer/rest/list)
 4. In **Tonight's tasks**, type a task and press Enter, or upload or drop a
