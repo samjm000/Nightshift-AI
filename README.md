@@ -386,6 +386,21 @@ native Ollama route with a 16k context window by default (`executor.context_wind
 because its OpenAI-compatible route silently truncates to Ollama's small default.
 `executor.temperature` sets the sampling temperature.
 
+To check that a model answers and how fast it generates, send it a test packet:
+
+```sh
+nightshift local probe --url http://192.168.4.53:1234/v1 --runs 3   # add --json for machine output
+nightshift local chat  --url http://192.168.4.53:1234/v1            # /reset, /quit
+```
+
+Both stream the reply and report the time to first token and the decode speed in
+tokens per second. The token count comes from the server where it reports usage, and
+otherwise is estimated from stream chunks, marked `~`. Without `--url`, they use the
+saved endpoint or find LM Studio or Ollama on this computer. Without `--model`, they
+use the one loaded model. Neither command needs `nightshift init` or changes any
+settings. Under WSL, when Linux can't reach a LAN address or Windows' own localhost,
+NightShift sends the request through Windows `curl.exe` instead.
+
 ## Build the apps
 
 Model weights, Git, GitHub CLI, Aider, LM Studio or Ollama and the provider CLIs are never

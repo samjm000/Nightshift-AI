@@ -69,6 +69,122 @@ def task_lines(text: str) -> list[str]:
     # Headings ("# Tonight", "Bugs:") label the list; they aren't tasks.
     return [line[:500] for line in lines if line and not line.startswith("#") and not line.endswith(":")]
 
+class StopTest(Exception):
+    pass
+
+
+class ModelBench:
+    """Talks to the local model straight from the window: a timed test packet, or a short chat.
+
+    Runs in its own thread, apart from the CLI command lock, so the window can stream the reply
+    while it polls status(). Nothing here is saved.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancel = threading.Event()
+        self.running = False
+        self.history: list[dict] = []
+        self.chat_target = ("", "")
+        self.live = ""
+        self.results: list[dict] = []
+        self.error = ""
+        self.model = ""
+        self.details: dict = {}
+        self.endpoint = ""
+
+    def start(self, endpoint: str, prompt: str, chat: bool, runs: int, config) -> dict:
+        from ..config import validate_endpoint
+        endpoint = (endpoint or "").strip()
+        prompt = (prompt or "").strip()[:20_000]
+        if not endpoint:
+            return {"ok": False, "message": "Enter the model server's address first."}
+        if chat and not prompt:
+            return {"ok": False, "message": "Type a message to send."}
+        try:
+            validate_endpoint(endpoint)
+        except NightShiftError as exc:
+            return {"ok": False, "message": str(exc)}
+        runs = max(1, min(int(runs or 1), 5))
+        with self.lock:
+            if self.running:
+                return {"ok": False, "message": "Wait for the model to finish, or stop it."}
+            self.running, self.error, self.live, self.results = True, "", "", []
+            self.cancel.clear()
+        saved = ""
+        if config is not None and config.executor.provider == "aider" and \
+                config.executor.base_url.rstrip("/") == endpoint.rstrip("/"):
+            saved = config.executor.model
+        threading.Thread(target=self.work, args=(endpoint, prompt, chat, runs, saved), daemon=True).start()
+        return {"ok": True}
+
+    def work(self, endpoint: str, prompt: str, chat: bool, runs: int, saved: str) -> None:
+        from ..inference.lmstudio import PROBE_PROMPT, detect_loaded_model, model_details, stream_chat
+        api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
+
+        def on_text(text: str) -> None:
+            if self.cancel.is_set():
+                raise StopTest
+            with self.lock:
+                self.live += text
+
+        try:
+            if endpoint != self.endpoint or not self.model:
+                model = saved or detect_loaded_model(endpoint, api_key)
+                details = model_details(endpoint, model, api_key)
+                with self.lock:
+                    self.endpoint, self.model, self.details = endpoint, model, details
+            if chat:
+                if self.chat_target != (self.endpoint, self.model):
+                    self.history, self.chat_target = [], (self.endpoint, self.model)
+                self.history.append({"role": "user", "content": prompt})
+                messages, limit = list(self.history), 1024
+            else:
+                messages, limit = [{"role": "user", "content": prompt or PROBE_PROMPT}], 400
+            for _ in range(1 if chat else runs):
+                with self.lock:
+                    self.live = ""
+                result = stream_chat(endpoint, self.model, messages, api_key, limit, on_text=on_text)
+                if self.cancel.is_set():
+                    raise StopTest
+                with self.lock:
+                    self.results.append(result.as_dict() | {"reasoning": "", "reply": ""})
+            if chat:
+                self.history.append({"role": "assistant", "content": result.reply})
+        except StopTest:
+            with self.lock:
+                self.error = "Stopped."
+            if chat and self.history and self.history[-1]["role"] == "user":
+                self.history.pop()
+        except NightShiftError as exc:
+            with self.lock:
+                self.error = redact(str(exc))
+            if chat and self.history and self.history[-1]["role"] == "user":
+                self.history.pop()
+        finally:
+            with self.lock:
+                self.running = False
+
+    def status(self) -> dict:
+        with self.lock:
+            speeds = [item["tokens_per_second"] for item in self.results if item["tokens_per_second"] is not None]
+            return {"running": self.running, "live": self.live, "results": list(self.results),
+                    "average_tokens_per_second": round(sum(speeds) / len(speeds), 1) if speeds else None,
+                    "error": self.error, "model": self.model, "details": self.details,
+                    "endpoint": self.endpoint, "history": [dict(item) for item in self.history]}
+
+    def stop(self) -> dict:
+        self.cancel.set()
+        return {"ok": True}
+
+    def clear(self) -> dict:
+        with self.lock:
+            if self.running:
+                return {"ok": False, "message": "Stop the model first."}
+            self.history, self.live, self.results, self.error = [], "", [], ""
+        return {"ok": True}
+
+
 class Api:
     def __init__(self, home: Path):
         self.home = home
@@ -81,6 +197,7 @@ class Api:
         self.login = None
         self.process = None
         self.stopping = False
+        self.bench = ModelBench()
 
     # ---- workspace and state -------------------------------------------------------
 
@@ -476,6 +593,23 @@ class Api:
                 last["endpoint"] = url
                 return last
         return last
+
+    def model_test(self, endpoint: str, prompt: str = "", chat: bool = False, runs: int = 1) -> dict:
+        """Send a speed-test packet or a chat message to the model at this address, in the background."""
+        try:
+            config = load(self.config_path)
+        except (NightShiftError, OSError):
+            config = None
+        return self.bench.start(endpoint, prompt, chat, runs, config)
+
+    def model_test_status(self) -> dict:
+        return self.bench.status()
+
+    def model_test_stop(self) -> dict:
+        return self.bench.stop()
+
+    def model_test_clear(self) -> dict:
+        return self.bench.clear()
 
     # ---- readiness ---------------------------------------------------------------------
 

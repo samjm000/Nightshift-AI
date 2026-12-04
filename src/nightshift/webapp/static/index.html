@@ -207,6 +207,23 @@
               <button class="btn" id="detectBtn">Test address</button>
             </div>
             <div class="setting"><div class="label">Status</div><div id="modelStatus" class="hint">Set up the coder for real tasks.</div></div>
+            <div class="setting bench">
+              <div class="bench-head">
+                <div><div class="label">Test the model</div><div class="hint">Check that the model at this address answers, and how fast it writes. Nothing is saved.</div></div>
+                <div class="row">
+                  <button class="btn ghost" id="benchSpeedBtn" title="Send a short coding prompt three times and measure tokens per second">Speed test</button>
+                  <button class="btn ghost" id="benchClearBtn" title="Start a new conversation">Clear</button>
+                </div>
+              </div>
+              <div id="benchModel" class="hint mono" hidden></div>
+              <div id="benchLog" class="bench-log" hidden></div>
+              <div id="benchStats" class="bench-stats" hidden></div>
+              <div class="row">
+                <textarea id="benchPrompt" class="field" rows="2" placeholder="Message the model… (Enter to send, Shift+Enter for a new line)" spellcheck="false"></textarea>
+                <button class="btn" id="benchSendBtn">Send</button>
+                <button class="btn ghost" id="benchStopBtn" hidden>Stop</button>
+              </div>
+            </div>
           </div>
 
           <div class="group">

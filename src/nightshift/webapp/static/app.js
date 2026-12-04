@@ -827,7 +827,98 @@ async function importFile(file) {
 
 /* ---------- wiring ---------- */
 
+
+/* ---------- model test bench (Setup → Coder) ---------- */
+
+let benchPoll = null;
+let benchMode = "chat";
+
+function benchNumber(value, digits = 1, unit = "") {
+  return value === null || value === undefined ? "—" : `${Number(value).toFixed(digits)}${unit}`;
+}
+
+function renderBench(status) {
+  const log = $("#benchLog");
+  const messages = [];
+  if (benchMode === "chat") {
+    for (const item of status.history) messages.push({who: item.role === "user" ? "You" : "Model", text: item.content, cls: item.role});
+    if (status.running) messages.push({who: "Model", text: status.live, cls: "assistant live"});
+  } else if (status.live || status.running) {
+    const run = Math.min(status.results.length + (status.running ? 1 : 0), 3);
+    messages.push({who: `Speed test · run ${run} of 3`, text: status.live, cls: "assistant" + (status.running ? " live" : "")});
+  }
+  log.hidden = !messages.length;
+  log.innerHTML = messages.map(m => `<div class="bench-msg ${m.cls}"><span class="who">${escapeHtml(m.who)}</span>${escapeHtml(m.text)}</div>`).join("");
+  log.scrollTop = log.scrollHeight;
+
+  const facts = status.details ? Object.entries(status.details)
+    .filter(([key, value]) => value !== null && key !== "server")
+    .map(([key, value]) => `${key.replace("_", " ")} ${value}`) : [];
+  $("#benchModel").hidden = !status.model;
+  $("#benchModel").textContent = status.model
+    ? `${status.model} · ${status.details?.server || "server"}${facts.length ? " · " + facts.join(" · ") : ""}` : "";
+
+  const stats = [];
+  const last = status.results[status.results.length - 1];
+  if (status.error) stats.push(`<div class="stat bad"><b>Problem</b>${escapeHtml(status.error)}</div>`);
+  if (last) {
+    const approx = last.counted_by === "server" ? "" : "~";
+    const average = benchMode === "speed" && status.results.length > 1;
+    const speed = average ? status.average_tokens_per_second : last.tokens_per_second;
+    stats.push(`<div class="stat"><b>${speed === null ? "too short" : approx + benchNumber(speed)}</b>${average ? `tokens/s · average of ${status.results.length}` : "tokens/s"}</div>`);
+    stats.push(`<div class="stat"><b>${benchNumber(last.first_token_seconds, 2, "s")}</b>first token</div>`);
+    stats.push(`<div class="stat"><b>${approx}${last.completion_tokens}</b>tokens written</div>`);
+    if (last.prompt_tokens !== null) stats.push(`<div class="stat"><b>${last.prompt_tokens}</b>prompt tokens</div>`);
+    stats.push(`<div class="stat"><b>${benchNumber(last.total_seconds, 2, "s")}</b>total</div>`);
+  } else if (status.running) {
+    stats.push(`<div class="stat"><b>…</b>${status.model ? "waiting for the first token" : "finding the loaded model"}</div>`);
+  }
+  $("#benchStats").hidden = !stats.length;
+  $("#benchStats").innerHTML = stats.join("");
+
+  $("#benchSendBtn").hidden = status.running;
+  $("#benchStopBtn").hidden = !status.running;
+  $("#benchSpeedBtn").disabled = status.running;
+  $("#benchClearBtn").disabled = status.running;
+}
+
+async function pollBench() {
+  clearInterval(benchPoll);
+  const tick = async () => {
+    const status = await api("model_test_status");
+    renderBench(status);
+    if (!status.running) { clearInterval(benchPoll); benchPoll = null; }
+  };
+  await tick();
+  if (benchPoll === null || benchPoll === undefined) benchPoll = setInterval(tick, 150);
+}
+
+async function benchStart(chat) {
+  const prompt = $("#benchPrompt");
+  const result = await api("model_test", $("#endpoint").value, chat ? prompt.value : "", chat, chat ? 1 : 3);
+  if (result.ok === false) { say(result.message, true); return; }
+  benchMode = chat ? "chat" : "speed";
+  if (chat) prompt.value = "";
+  benchPoll = null;
+  pollBench();
+}
+
+function wireBench() {
+  $("#benchSendBtn").addEventListener("click", () => benchStart(true));
+  $("#benchSpeedBtn").addEventListener("click", () => benchStart(false));
+  $("#benchStopBtn").addEventListener("click", () => api("model_test_stop"));
+  $("#benchClearBtn").addEventListener("click", async () => {
+    await api("model_test_clear");
+    benchMode = "chat";
+    renderBench(await api("model_test_status"));
+  });
+  $("#benchPrompt").addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); benchStart(true); }
+  });
+}
+
 function wire() {
+  wireBench();
   $$(".tab").forEach(tab => tab.addEventListener("click", () => showTab(tab.dataset.tab)));
   $("#connectBtn").addEventListener("click", projectDialog);
   $("#projectChip").addEventListener("click", projectDialog);

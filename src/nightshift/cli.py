@@ -19,7 +19,8 @@ from .errors import NightShiftError
 from .executors.aider import AiderExecutor
 from .git_manager import Git
 from .github_auth import check_github_account
-from .inference.lmstudio import detect_loaded_model, list_models, server_kind, test_model
+from .inference.lmstudio import (PROBE_PROMPT, ChatResult, detect_loaded_model, discover, list_models,
+                                 model_details, server_kind, stream_chat, test_model)
 from .managed_tools import install_github_cli
 from .process import Runner, redact
 from .publishing import CHOICES as PUBLISH_CHOICES, publish
@@ -83,6 +84,17 @@ def parser() -> argparse.ArgumentParser:
     model = sub.add_parser("local").add_subparsers(dest="action", required=True)
     model.add_parser("models", help="List model IDs from the local endpoint").add_argument("--url")
     model.add_parser("detect", help="Detect and test the one chat model loaded in LM Studio").add_argument("--url", required=True)
+    for name, text in (("probe", "Send a test packet to the local model and measure its token speed"),
+                       ("chat", "Chat with the local model in the terminal, with speed after each reply")):
+        command = model.add_parser(name, help=text)
+        command.add_argument("--url", help="OpenAI-compatible endpoint; defaults to the saved one, then autodetect")
+        command.add_argument("--model", help="Model ID; defaults to the saved or the one loaded model")
+        command.add_argument("--max-tokens", type=positive, default=256 if name == "probe" else 1024)
+        command.add_argument("--system", help="System prompt")
+        if name == "probe":
+            command.add_argument("--prompt", help="Prompt to send instead of the built-in coding test")
+            command.add_argument("--runs", type=positive, default=1, help="Repeat and average (first run warms up)")
+            command.add_argument("--json", action="store_true", help="Print results as JSON")
     configure = model.add_parser("configure", help="Save local inference and validation settings")
     configure.add_argument("--provider", choices=("mock", "aider"), required=True)
     configure.add_argument("--url", required=True)
@@ -298,6 +310,8 @@ def execute(args: argparse.Namespace) -> int:
             db.init()
         print(f"NightShift initialized at {home}")
         return 0
+    if args.command == "local" and args.action in {"probe", "chat"}:
+        return local_session(args, load(config_path) if config_path.exists() else Config())
     if not config_path.exists() or not db.path.is_file():
         raise NightShiftError("Run nightshift init first.", "configuration")
     if args.command == "task":
@@ -695,6 +709,99 @@ def end_of_night(home: Path, db: Database, config, supervisor: Supervisor, outpu
         atomic_write(output / "shifts" / f"{shift['id']}.json", json.dumps(redact(record), indent=2) + "\n")
         atomic_write(output / "benchmarks.csv", morning.history_csv(db.shifts()))
     return write_handover(output, content, finished)
+
+
+def describe_speed(result: ChatResult) -> str:
+    approx = "" if result.counted_by == "server" else "~"
+    first = f"{result.first_token_seconds:.2f}s" if result.first_token_seconds is not None else "n/a"
+    prompt = f", {result.prompt_tokens} prompt tokens" if result.prompt_tokens is not None else ""
+    speed = result.tokens_per_second
+    rate = f"{approx}{speed:.1f} tokens/s" if speed is not None else "too short to time"
+    return (f"{approx}{result.completion_tokens} tokens in {result.total_seconds:.2f}s{prompt} · "
+            f"first token {first} · {rate}")
+
+
+def local_session(args: argparse.Namespace, config: Config) -> int:
+    """nightshift local probe / chat: reach the local model directly, without touching the queue."""
+    api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
+    url = (args.url or "").strip()
+    if not url:
+        saved = config.executor.base_url if config.executor.provider == "aider" else ""
+        found = [saved] if saved else discover(api_key)
+        if not found:
+            raise NightShiftError("No local model server answered on 127.0.0.1:1234 (LM Studio) or :11434 "
+                                  "(Ollama). Start one, or pass --url.", "inference")
+        url = found[0]
+    validate_endpoint(url)
+    model = (args.model or "").strip()
+    if not model:
+        same = url.rstrip("/") == config.executor.base_url.rstrip("/") and config.executor.provider == "aider"
+        model = config.executor.model if same and config.executor.model else detect_loaded_model(url, api_key)
+    details = model_details(url, model, api_key)
+    facts = ", ".join(f"{key.replace('_', ' ')} {value}" for key, value in details.items()
+                      if value is not None and key != "server")
+    banner = f"{model} on {details['server'] or 'server'} at {url}" + (f" ({facts})" if facts else "")
+    system = [{"role": "system", "content": args.system}] if args.system else []
+    if args.action == "probe":
+        prompt = args.prompt or PROBE_PROMPT
+        if not args.json:
+            print(banner)
+            print(f"Prompt: {prompt}\n")
+        results = []
+        for run in range(args.runs):
+            stream = None if args.json or run else (lambda text: print(text, end="", flush=True))
+            result = stream_chat(url, model, system + [{"role": "user", "content": prompt}], api_key,
+                                 args.max_tokens, on_text=stream)
+            results.append(result)
+            if not args.json:
+                if stream:
+                    print("\n")
+                if not result.reply.strip() and result.reasoning:
+                    print("(The model only produced reasoning before the token limit.)")
+                print(f"Run {run + 1}: {describe_speed(result)}")
+        timed = [result.tokens_per_second for result in results if result.tokens_per_second is not None]
+        average = sum(timed) / len(timed) if timed else None
+        first = [result.first_token_seconds for result in results if result.first_token_seconds is not None]
+        summary = {"ok": True, "url": url, "model": model, "details": details,
+                   "runs": [result.as_dict() for result in results],
+                   "average_tokens_per_second": None if average is None else round(average, 2),
+                   "average_first_token_seconds": round(sum(first) / len(first), 3) if first else None}
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        elif len(results) > 1 and average is not None:
+            print(f"Average: {average:.1f} tokens/s, first token "
+                  f"{summary['average_first_token_seconds']:.2f}s over {len(results)} runs")
+        return 0
+    print(banner)
+    print("Type a message and press Enter. /reset clears the conversation; /quit or Ctrl+D leaves.\n")
+    history = list(system)
+    while True:
+        try:
+            line = input("you> ").strip()
+        except EOFError:
+            print()
+            return 0
+        if not line:
+            continue
+        if line in {"/quit", "/exit"}:
+            return 0
+        if line == "/reset":
+            history = list(system)
+            print("(conversation cleared)\n")
+            continue
+        history.append({"role": "user", "content": line})
+        print("model> ", end="", flush=True)
+        try:
+            result = stream_chat(url, model, history, api_key, args.max_tokens,
+                                 on_text=lambda text: print(text, end="", flush=True))
+        except NightShiftError as exc:
+            history.pop()
+            print(f"\n[{exc}]\n")
+            continue
+        if not result.reply.strip() and result.reasoning:
+            print("(only reasoning before the token limit; raise --max-tokens)", end="")
+        history.append({"role": "assistant", "content": result.reply})
+        print(f"\n  [{describe_speed(result)}]\n")
 
 
 def main(argv: list[str] | None = None) -> int:
