@@ -23,6 +23,7 @@ from ..briefs import MAX_BRIEF_BYTES, branch_label, night_branch, validate_brief
 from ..cli import report_directory
 from ..config import ARCHITECT_LABELS, load
 from ..database import Database
+from .. import attachments
 from ..errors import NightShiftError
 from ..github_auth import DEVICE_URL, GitHubDeviceLogin, open_device_page, open_github_page, require_github_cli
 from ..launching import worker_command
@@ -120,6 +121,7 @@ class Api:
             "done": sum(bool(step.get("completed_at")) for step in task.report.get("steps", [])),
             "light": (light := task_light(task, pushing)), "light_label": LIGHTS[light],
             "editable": self.db.editable(task),
+            "attachments": len(task.report.get("attachments", [])),
             "step_lights": [{**step, "description": redact(step["description"]), "label": LIGHTS[step["light"]]}
                             for step in step_lights(task, pushing)],
         } for task in tasks]
@@ -403,14 +405,46 @@ class Api:
 
     # ---- tasks -----------------------------------------------------------------------
 
-    def add_task(self, description: str) -> dict:
+    def add_task(self, description: str, files: list[str] | None = None) -> dict:
+        """files: paths picked with choose_attachments, copied into the task when it's added."""
         if not description.strip():
             return {"ok": False, "message": "Describe the task first."}
-        return self.with_source(["task", "add", "--", description.strip()], "Adding task")
+        attach = [f"--attach={path}" for path in files or []]
+        return self.with_source(["task", "add", *attach, "--", description.strip()],
+                                "Adding task" + (" and attachments" if attach else ""))
+
+    def choose_attachments(self) -> dict:
+        """The file picker for task attachments. Nothing is copied until the task is added or saved."""
+        if self.window is None:
+            return {"ok": False, "message": "No window to open the file picker in."}
+        import webview
+        patterns = ";".join(f"*{suffix}" for suffix in attachments.ACCEPTED)
+        picked = self.window.create_file_dialog(webview.FileDialog.OPEN, directory=str(Path.home()),
+                                                allow_multiple=True,
+                                                file_types=(f"Pictures, videos and text ({patterns})",))
+        files, problems = [], []
+        for path in picked or []:
+            try:
+                files.append({"path": path, "name": Path(path).name, "kind": attachments.kind_of(path)})
+            except NightShiftError as exc:
+                problems.append(str(exc))
+        return {"ok": True, "files": files, "message": " ".join(problems)}
+
+    def attach_files(self, task_id: str, files: list[str]) -> dict:
+        if not files:
+            return {"ok": True, "message": ""}
+        return self.command(["task", "attach", "--", task_id, *files], "Attaching files")
+
+    def detach_file(self, task_id: str, name: str) -> dict:
+        return self.command(["task", "detach", "--", task_id, name], "Removing attachment")
 
     def add_note(self, filename: str, content: str) -> dict:
         """A note dropped on, or picked in, the window. Its checklist becomes the task's steps."""
         if Path(filename).suffix.lower() not in NOTE_SUFFIXES:
+            if Path(filename).suffix.lower() in {*attachments.IMAGE_TYPES, *attachments.VIDEO_TYPES,
+                                                 *attachments.ARCHIVE_TYPES}:
+                return {"ok": False, "message": "To give a task pictures, videos or a zip, use the paperclip "
+                                                "next to Add. This upload is for task notes."}
             return {"ok": False, "message": "Drop a Markdown (.md) or text (.txt) note."}
         try:
             if len(content.encode("utf-8")) > MAX_BRIEF_BYTES:
@@ -447,6 +481,19 @@ class Api:
 
     def check_architect(self, key: str) -> dict:
         return self.command(["architect", "check", key], f"Testing {ARCHITECT_LABELS.get(key, key)}")
+
+    def antigravity_rules(self, profile: str = "") -> dict:
+        """With no profile, which NightShift rule set Antigravity has ('' for none); otherwise add
+        that set to Antigravity's settings."""
+        from ..providers import antigravity
+        if not profile:
+            return {"ok": True, "profile": antigravity.settings_profile()}
+        try:
+            result = antigravity.apply_rules(profile)
+        except (NightShiftError, ValueError, OSError) as exc:
+            return {"ok": False, "message": str(exc)}
+        return {"ok": True, "profile": result,
+                "message": "Rules added. Now select Test and add."}
 
     def architect_sign_in(self, key: str) -> dict:
         format_command = subprocess.list2cmdline if sys.platform == "win32" else shlex.join
@@ -516,7 +563,9 @@ class Api:
         except NightShiftError as exc:
             return {"ok": False, "message": str(exc)}
         return {"ok": True, "description": task.description, "editable": self.db.editable(task),
-                "steps": [step["description"] for step in task.report.get("steps", [])]}
+                "steps": [step["description"] for step in task.report.get("steps", [])],
+                "attachments": [{"name": entry["name"], "kind": entry["kind"]}
+                                for entry in task.report.get("attachments", [])]}
 
     def edit_task(self, task_id: str, description: str, steps: str) -> dict:
         """Steps arrive one per line, bullets and numbers optional; blank lines are ignored."""

@@ -8,6 +8,7 @@ from time import monotonic
 from .briefs import night_branch
 from .config import Config
 from .database import Database, timestamp
+from . import attachments
 from .errors import NightShiftError
 from .executors.aider import AiderExecutor
 from .executors.architect import editor_for
@@ -477,9 +478,13 @@ class Supervisor:
                 feedback: dict) -> ArchitectRequest:
         step = task.next_step
         description = task.report["steps"][step - 1]["description"] if step is not None else task.description
+        # The task's attachments go with every plan and review for it, each step included.
+        attached_text, images = attachments.for_prompt(self.home, task.id, task.report.get("attachments", []))
+        brief = "\n\n".join(part for part in (task.report.get("brief", ""), attached_text) if part)
+        images = [(label, str(path)) for label, path in images]
         if all(isinstance(connection.adapter, MockArchitect) for connection in self.architects.values()):
             return ArchitectRequest(description, number, [], {}, previous, feedback, step=step,
-                                    brief=task.report.get("brief", ""))
+                                    brief=brief, images=images)
         tracked = [name for name in self.git.tracked(root) if shareable(name)]
         needles = set(description.lower().split())
         tracked.sort(key=lambda name: (
@@ -506,7 +511,7 @@ class Supervisor:
             except (NightShiftError, OSError, UnicodeError):
                 continue
         return ArchitectRequest(redact(description), number, tracked[:600], redact(excerpts),
-                                previous, redact(feedback), step=step, brief=redact(task.report.get("brief", "")))
+                                previous, redact(feedback), step=step, brief=redact(brief), images=images)
 
     @staticmethod
     def feedback(attempt: dict) -> dict:

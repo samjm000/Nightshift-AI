@@ -23,6 +23,9 @@ class ArchitectRequest:
     ledger: str = ""
     step: int | None = None
     brief: str = ""
+    # Pictures attached to the task, video frames included: (label, local path). Adapters that can
+    # show images send them; the prompt names them either way.
+    images: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

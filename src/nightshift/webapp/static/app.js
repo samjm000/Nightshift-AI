@@ -238,9 +238,31 @@ async function taskDialog(taskId) {
   description.value = details.description;
   steps.value = details.steps.join("\n");
   setTimeout(() => description.focus(), 30);
+  const files = $('[data-part="attachments"]', modal);
+  const showFiles = list => {
+    files.innerHTML = list.length ? list.map(file =>
+      `<span class="chip-file ${file.kind}">${escapeHtml(file.name)}<button title="Remove attachment" data-detach="${escapeHtml(file.name)}">×</button></span>`).join("")
+      : '<span class="hint">None yet. Screenshots, mock-ups, a screen recording of a bug, or notes all help.</span>';
+  };
+  showFiles(details.attachments);
+  const reload = async () => showFiles((await api("task_details", taskId)).attachments || []);
   modal.addEventListener("click", async event => {
+    const name = event.target.closest("[data-detach]")?.dataset.detach;
+    if (name) {
+      const result = await api("detach_file", taskId, name);
+      if (result.ok) { reload(); refresh(); } else notice(modal, result.message, "error");
+      return;
+    }
     const action = event.target.closest("[data-act]")?.dataset.act;
     if (action === "close") closeModal();
+    if (action === "attach") {
+      const picked = await api("choose_attachments");
+      if (picked.message) notice(modal, picked.message, "error");
+      if (!picked.files?.length) return;
+      notice(modal, picked.files.some(file => file.kind === "video") ? "Attaching… videos take a moment to turn into frames." : "Attaching…");
+      const result = await api("attach_files", taskId, picked.files.map(file => file.path));
+      if (result.ok) { notice(modal, ""); reload(); refresh(); } else notice(modal, result.message, "error");
+    }
     if (action === "save" || action === "remove") {
       const result = await (action === "save" ? api("edit_task", taskId, description.value, steps.value) : api("remove_task", taskId));
       if (result.ok) { closeModal(); say(action === "save" ? "Task saved." : "Task removed."); refresh(); }
@@ -307,6 +329,7 @@ function renderTasks() {
         ${stepDots(task)}
         ${task.steps ? `<span>${task.done}/${task.steps}</span>` : ""}
         ${task.commit ? `<span title="Commit">${task.commit}</span>` : ""}
+        ${task.attachments ? `<span class="clip" title="${task.attachments} attachment${task.attachments > 1 ? "s" : ""}"><svg><use href="#i-clip"/></svg>${task.attachments}</span>` : ""}
         <span class="light ${task.light}">${escapeHtml(task.light_label)}</span>
         ${task.editable ? `<button class="icon-btn edit-task" data-edit="${task.id}" title="Edit or remove this task"><svg><use href="#i-edit"/></svg></button>` : ""}
       </span>
@@ -691,9 +714,21 @@ function architectDialog() {
   const copy = $('[data-act="copylogin"]', modal);
   const label = () => provider.selectedOptions[0].textContent;
   const named = () => { add.textContent = `Test and add ${label()}`; };
+  // Antigravity only works with NightShift's rules in its own settings: show the choice.
+  const rules = $('[data-part="agy"]', modal);
+  const showRules = async () => {
+    rules.hidden = provider.value !== "agy";
+    if (rules.hidden) return;
+    const status = await api("antigravity_rules");
+    $('[data-part="agy-state"]', modal).textContent = status.profile === "editing"
+      ? "✓ Plan-and-take-over rules are in place." : status.profile === "planning"
+      ? "✓ Plan-only rules are in place." : "Not set up yet: choose one before Test and add.";
+  };
   named();
+  showRules();
   provider.addEventListener("change", () => {
     named();
+    showRules();
     cmd.hidden = copy.hidden = true;
     notice(modal, "");
   });
@@ -707,6 +742,12 @@ function architectDialog() {
       } catch {
         notice(modal, "Select the sign-in command and copy it into your terminal.");
       }
+    }
+    if (action === "agy-editing" || action === "agy-planning") {
+      const result = await api("antigravity_rules", action === "agy-editing" ? "editing" : "planning");
+      notice(modal, result.message, result.ok ? "ok" : "error");
+      showRules();
+      return;
     }
     if (!["signin", "add"].includes(action)) return;
     const buttons = [provider, add, $('[data-act="signin"]', modal)];
@@ -726,7 +767,9 @@ function architectDialog() {
         notice(modal, `Testing ${label()}… this can take up to a minute.`);
         const checked = await api("check_architect", key);
         if (!checked.ok) {
-          notice(modal, `${checked.message} Sign in (step 2), then try again.`, "error");
+          notice(modal, key === "agy" && /deny rules/.test(checked.message)
+            ? "Antigravity is signed in but needs NightShift's safety rules: choose one in step 2, then try again."
+            : `${checked.message} Sign in (step 2), then try again.`, "error");
           return;
         }
         const keys = [...state.architects.map(a => a.key).filter(k => k !== "mock"), key];
@@ -959,7 +1002,11 @@ async function shareDialog(shiftId) {
 
 async function importFile(file) {
   if (!file) return;
-  if (file.size > 24000) { say("Task notes must be 24 KB or smaller.", true); return; }
+  if (/\.(png|jpe?g|gif|webp|mp4|mov|m4v|webm|zip)$/i.test(file.name)) {
+    say("To give a task pictures, videos or a zip, use the paperclip next to Add. This upload is for task notes.", true);
+    return;
+  }
+  if (file.size > 24000) { say("Task notes must be 24 KB or smaller. For bigger files, use the paperclip next to Add.", true); return; }
   const text = await file.text();
   await act(api("add_note", file.name, text), {onOk: result => { selectedId = result.task_id || selectedId; }});
 }
@@ -1023,10 +1070,36 @@ function wire() {
   });
   $("#endpoint").addEventListener("input", () => state && render());
 
+  // Files picked with the paperclip wait here and go with the next task added.
+  let staged = [];
+  const showStaged = () => {
+    const box = $("#staged");
+    box.hidden = !staged.length;
+    box.innerHTML = staged.length ? `<span class="hint">Attached to this task:</span>` + staged.map((file, index) =>
+      `<span class="chip-file ${file.kind}">${escapeHtml(file.name)}<button title="Don't attach" data-unstage="${index}">×</button></span>`).join("") : "";
+  };
+  $("#attachBtn").addEventListener("click", async () => {
+    const result = await api("choose_attachments");
+    if (result.message) say(result.message);
+    const names = new Set(staged.map(file => file.path));
+    staged = [...staged, ...(result.files || []).filter(file => !names.has(file.path))];
+    showStaged();
+    $("#newTask").focus();
+  });
+  $("#staged").addEventListener("click", event => {
+    const index = event.target.closest("[data-unstage]")?.dataset.unstage;
+    if (index !== undefined) { staged.splice(Number(index), 1); showStaged(); }
+  });
   const addTask = () => {
     const input = $("#newTask");
-    if (!input.value.trim()) { input.focus(); return; }
-    act(api("add_task", input.value), {onOk: result => { input.value = ""; readyToAdd(); selectedId = result.task_id || selectedId; }});
+    if (!input.value.trim()) {
+      input.focus();
+      if (staged.length) say("Describe the task, then add it: the attachments go with it.");
+      return;
+    }
+    act(api("add_task", input.value, staged.map(file => file.path)), {onOk: result => {
+      input.value = ""; staged = []; showStaged(); readyToAdd(); selectedId = result.task_id || selectedId;
+    }});
   };
   // Pasting several lines queues one task per line, in order: a list of features and fixes.
   $("#newTask").addEventListener("paste", event => {

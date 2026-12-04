@@ -10,7 +10,8 @@ from .base import Architect, ArchitectRequest, Decision
 from .contract import SCHEMA, build_prompt, parse_decision
 
 FLAGS = ["--sandbox", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-         "--skip-git-repo-check", "--disable", "--config", "--output-schema", "--output-last-message", "--color"]
+         "--skip-git-repo-check", "--disable", "--config", "--output-schema", "--output-last-message", "--color",
+         "--image"]
 DISABLED = ("shell_tool", "shell_snapshot", "hooks", "apps", "plugins", "multi_agent", "multi_agent_v2",
             "remote_plugin", "image_generation")
 
@@ -49,8 +50,9 @@ class CodexArchitect(Architect):
                 "--config", f"log_dir={json.dumps(str(runtime))}",
                 *(value for feature in DISABLED for value in ("--disable", feature)),
                 "--output-schema", str(schema), "--output-last-message", str(output),
-                *self.settings.args, "-",
-            ], cwd, self.settings.timeout_seconds, input_text=build_prompt(request), env=self.environment())
+                *self.settings.args, *(f"--image={path}" for _, path in request.images), "-",
+            ], cwd, self.settings.timeout_seconds, input_text=build_prompt(request, images_shown=bool(request.images)),
+                env=self.environment())
             if not result.ok:
                 raise adapter_failure(result, "Codex")
             try:

@@ -30,6 +30,7 @@ from .database import timestamp
 from .reporting import (record_overnight, render_handover, render_ledger, render_overnight, write_handover,
                         write_ledger, write_reports)
 from . import benchmarks, hardware, morning, readiness
+from . import attachments
 from .keepawake import keep_awake
 from .scheduler import run_lock
 from .supervisor import Supervisor
@@ -93,6 +94,8 @@ def parser() -> argparse.ArgumentParser:
     add_task.add_argument("description")
     add_task.add_argument("--step", action="append", help="Add a checklist item; repeat in execution order")
     add_task.add_argument("--base-ref", help="Start from a local or remote-tracking branch ref")
+    add_task.add_argument("--attach", action="append", default=[], type=Path, metavar="FILE",
+                          help="Attach a picture, video or text file for the architect; repeat for more")
     brief = add_task.add_mutually_exclusive_group()
     brief.add_argument("--brief", help="Task requirements or free-form prompt")
     brief.add_argument("--note", type=Path, help="Read a Markdown or plain-text task brief")
@@ -101,6 +104,12 @@ def parser() -> argparse.ArgumentParser:
     task.add_parser("ledger", help="Read the live task ledger").add_argument("id")
     task.add_parser("retry", help="Requeue blocked or interrupted work").add_argument("id")
     task.add_parser("remove", help="Remove a task that isn't running").add_argument("id")
+    attach = task.add_parser("attach", help="Attach pictures, videos or text files to a task that hasn't started")
+    attach.add_argument("id")
+    attach.add_argument("files", nargs="+", type=Path)
+    detach = task.add_parser("detach", help="Remove one attachment from a task that hasn't started")
+    detach.add_argument("id")
+    detach.add_argument("name")
     edit_task = task.add_parser("edit", help="Reword a task that hasn't started; its steps are replaced")
     edit_task.add_argument("id")
     edit_task.add_argument("description")
@@ -250,6 +259,22 @@ def delete_reports(home: Path, reports: Path, kept: set[str]) -> None:
                     remove(path)
             if not any(folder.iterdir()):
                 folder.rmdir()
+
+
+def attach_files(db: Database, home: Path, task, files: list[Path]):
+    entries = list(task.report.get("attachments", []))
+    if not db.editable(task):
+        raise NightShiftError("Attachments can only change before a task starts.", "configuration")
+    before = len(entries)
+    try:
+        for file in files:
+            entries.append(attachments.attach(home, task.id, entries, file))
+        return db.set_attachments(task.id, entries)
+    except NightShiftError:
+        # All or nothing: drop the copies made before the file that failed.
+        for entry in entries[before:]:
+            attachments.detach(home, task.id, entries, entry["name"])
+        raise
 
 
 def ensure_identity(git: Git, repo: Path, home: Path) -> None:
@@ -529,7 +554,24 @@ def execute(args: argparse.Namespace) -> int:
                 steps = args.step if args.step is not None else note_steps(note)
                 task = db.add(args.description, config.project.repository, config.project.protected_branch,
                               steps, base_ref=source, brief=note)
+                if args.attach:
+                    try:
+                        task = attach_files(db, home, task, args.attach)
+                    except NightShiftError:
+                        # All or nothing: a task never waits in the queue missing a file it was given.
+                        db.remove(task.id)
+                        attachments.remove_all(home, task.id)
+                        raise
                 write_ledger(home, task)
+                print(task.id)
+            elif args.action == "attach":
+                task = attach_files(db, home, db.get(args.id), args.files)
+                write_ledger(home, task)
+                print(task.id)
+            elif args.action == "detach":
+                task = db.get(args.id)
+                remaining = attachments.detach(home, task.id, task.report.get("attachments", []), args.name)
+                write_ledger(home, db.set_attachments(task.id, remaining))
                 print(task.id)
             elif args.action == "edit":
                 task = db.edit(args.id, args.description, args.step)
@@ -538,6 +580,7 @@ def execute(args: argparse.Namespace) -> int:
             elif args.action == "remove":
                 db.remove(args.id)
                 (home / "ledgers" / f"{args.id}.md").unlink(missing_ok=True)
+                attachments.remove_all(home, args.id)
                 print(f"Removed {args.id}")
             elif args.action == "retry":
                 supervisor = Supervisor(db, config, home)

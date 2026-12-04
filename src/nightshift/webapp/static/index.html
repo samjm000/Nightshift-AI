@@ -17,6 +17,7 @@
     <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11.5 7.5"/></symbol>
     <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><path d="m20 11.5-8.2 8.2a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/></symbol>
     <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13 7 4 4"/></symbol>
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5v14l11-7Z"/></symbol>
@@ -82,8 +83,10 @@
             </div>
             <div class="composer">
               <input id="newTask" placeholder="Describe a feature or fix… (or paste a list)" spellcheck="true">
+              <button class="icon-btn attach-btn" id="attachBtn" title="Attach pictures, videos, text files or a zip to this task"><svg><use href="#i-clip"/></svg></button>
               <button class="btn small add-task" id="addTaskBtn" title="Add to tonight's list (or press Return)"><svg><use href="#i-plus"/></svg>Add</button>
             </div>
+            <div class="staged" id="staged" hidden></div>
             <div class="tasklist" id="tasklist"></div>
           </div>
 
@@ -292,6 +295,9 @@
     <textarea class="field area" name="description" rows="4" spellcheck="true"></textarea>
     <label class="lbl">Steps <span class="muted">· optional, one per line, done in order</span></label>
     <textarea class="field area" name="steps" rows="4" spellcheck="true" placeholder="Leave empty to do it as one step"></textarea>
+    <label class="lbl">Attachments <span class="muted">· pictures, videos, text or zips the architect sees with this task</span></label>
+    <div class="attachments" data-part="attachments"></div>
+    <button class="btn small" data-act="attach"><svg><use href="#i-clip"/></svg>Attach files…</button>
     <div class="notice" data-part="notice"></div>
     <div class="actions">
       <button class="btn danger-ghost" data-act="remove">Remove task</button>
@@ -330,6 +336,19 @@
         <button class="btn small" data-act="signin">Sign in</button>
         <div class="cmd mono" data-part="cmd" hidden></div>
         <button class="btn small" data-act="copylogin" hidden>Copy sign-in command</button>
+        <div class="rules" data-part="agy" hidden>
+          <b>Antigravity also needs NightShift's safety rules.</b>
+          They go in Antigravity's own settings, so they apply when you use Antigravity yourself too.
+          <div class="rule-choice">
+            <button class="btn small primary" data-act="agy-editing">Plan and take over steps (recommended)</button>
+            <span class="hint">Blocks running commands, the web and MCP tools. Files in the project stay allowed.</span>
+          </div>
+          <div class="rule-choice">
+            <button class="btn small" data-act="agy-planning">Plan only</button>
+            <span class="hint">Also blocks reading and writing files. Strictest, but limits your own use of Antigravity most.</span>
+          </div>
+          <div class="hint" data-part="agy-state"></div>
+        </div>
       </li>
       <li>
         <div class="step-title">Test and add</div>

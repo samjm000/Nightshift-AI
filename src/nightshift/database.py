@@ -233,6 +233,23 @@ class Database:
             raise NightShiftError("The task changed while you were editing it; try again.", "configuration")
         return self.get(task.id)
 
+    def set_attachments(self, task_id: str, entries: list[dict]) -> Task:
+        task = self.get(task_id)
+        if not self.editable(task):
+            raise NightShiftError("Attachments can only change before a task starts.", "configuration")
+        report = dict(task.report)
+        report.pop("attachments", None)
+        if entries:
+            report["attachments"] = entries
+        with self.connection() as connection:
+            changed = connection.execute(
+                "UPDATE tasks SET report = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+                (json.dumps(report), timestamp(), task.id, task.updated_at),
+            ).rowcount
+        if not changed:
+            raise NightShiftError("The task changed while attaching; try again.", "configuration")
+        return self.get(task.id)
+
     def remove(self, task_id: str) -> None:
         task = self.get(task_id)
         if task.status in ACTIVE or task.checkpoint:

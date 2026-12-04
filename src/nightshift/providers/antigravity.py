@@ -45,6 +45,37 @@ def settings_profile(home: Path | None = None) -> str:
     return "editing" if EDIT_DENY.issubset(deny) and not opened else ""
 
 
+def apply_rules(profile: str, home: Path | None = None) -> str:
+    """Merge NightShift's deny rules for 'planning' or 'editing' into Antigravity's settings,
+    keeping every other setting, and return the profile that results. The rules also apply
+    when the person uses Antigravity themselves, so this only runs when they ask for it."""
+    if profile not in {"planning", "editing"}:
+        raise ValueError(profile)
+    path = (home or Path.home()) / ".gemini" / "antigravity-cli" / "settings.json"
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        permissions = settings.setdefault("permissions", {})
+        deny = permissions.setdefault("deny", [])
+        if not isinstance(deny, list):
+            raise TypeError
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise NightShiftError(f"Antigravity's {path} isn't in the expected format; fix or remove it first.",
+                              "configuration") from exc
+    rules = DENY if profile == "planning" else EDIT_DENY
+    permissions["deny"] = [*deny, *sorted(rules - set(deny))]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = path.with_name("settings.json.nightshift")
+    staged.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    staged.chmod(0o600)
+    staged.replace(path)
+    result = settings_profile(home)
+    if not result:
+        raise NightShiftError("NightShift's rules were added, but Antigravity still allows more than an unattended "
+                              "night permits (global hooks in ~/.gemini/config/hooks.json, or allow rules for "
+                              "commands, the web or files outside the project).", "configuration")
+    return result
+
+
 def version_at_least(text: str, minimum: tuple[int, ...]) -> bool:
     import re
     found = re.search(r"(\d+)\.(\d+)\.(\d+)", text)

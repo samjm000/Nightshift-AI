@@ -412,3 +412,26 @@ select.field.compact { width: auto; min-width: 270px; }
 .task .edit-task svg { width: 13px; height: 13px; }
 textarea.field.area { height: auto; padding: 8px 11px; resize: vertical; line-height: 1.45; font: inherit; }
 .legend .light::before { animation: none; }
+
+/* Task attachments: the paperclip, files waiting for the next task, and file chips */
+.composer .attach-btn { width: 27px; height: 27px; flex: none; }
+.composer .attach-btn svg { width: 15px; height: 15px; }
+.composer .attach-btn:hover { color: var(--text); background: var(--raised); }
+.staged { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: -2px 12px 8px; }
+.attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.chip-file { display: inline-flex; align-items: center; gap: 4px; max-width: 220px; height: 24px; padding: 0 4px 0 9px; border-radius: 6px; background: var(--raised); border: 1px solid var(--border); font-size: 12px; color: var(--text); }
+.chip-file::before { content: "▣"; color: var(--faint); font-size: 10px; }
+.chip-file.video::before { content: "▶"; }
+.chip-file.text::before { content: "≡"; }
+.chip-file.archive::before { content: "▤"; }
+.chip-file { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chip-file button { border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px; border-radius: 4px; }
+.chip-file button:hover { color: var(--text); background: var(--hover); }
+.task .clip { display: inline-flex; align-items: center; gap: 2px; }
+.task .clip svg { width: 12px; height: 12px; }
+
+/* Antigravity's safety rules, chosen in the Add architect dialog */
+.rules { margin-top: 10px; padding: 12px 14px; border-radius: 10px; background: var(--accent-soft); border: 1px solid rgba(139,124,246,.35); color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.rules b { color: var(--text); display: block; margin-bottom: 2px; }
+.rule-choice { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 10px; }
+.rules [data-part="agy-state"] { margin-top: 10px; color: var(--text); }
