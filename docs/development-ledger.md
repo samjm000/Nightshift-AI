@@ -15,7 +15,7 @@ app's own engine, the way the window does).
 **Verified**: both apps built on GitHub's runners and passed the smoke test (a mock night
 through the packaged app's own engine): the Windows installer and portable zip, and the
 macOS app and DMG on Apple Silicon after re-signing ad hoc once Info.plist is edited
-(release run 47262456579). 93 tests pass on Linux and macOS. **Not verified**: the Windows
+(release run 47262456579). 93 tests pass on Linux. **Not verified**: the unit tests on macOS (the GitHub macOS test job failed on 8aee247; logs need sign-in), the Windows
 unit-test job (still uses POSIX stand-ins), a real GUI session on either machine, unsigned
 first-launch prompts (Gatekeeper, SmartScreen).
 
