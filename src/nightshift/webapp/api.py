@@ -70,6 +70,9 @@ def task_lines(text: str) -> list[str]:
     # Headings ("# Tonight", "Bugs:") label the list; they aren't tasks.
     return [line[:500] for line in lines if line and not line.startswith("#") and not line.endswith(":")]
 
+# pywebview allows only letters, digits and spaces before the pattern list.
+ATTACHMENT_FILTER = f"Pictures videos text and zips ({';'.join(f'*{suffix}' for suffix in attachments.ACCEPTED)})"
+
 class Api:
     def __init__(self, home: Path):
         self.home = home
@@ -418,10 +421,11 @@ class Api:
         if self.window is None:
             return {"ok": False, "message": "No window to open the file picker in."}
         import webview
-        patterns = ";".join(f"*{suffix}" for suffix in attachments.ACCEPTED)
-        picked = self.window.create_file_dialog(webview.FileDialog.OPEN, directory=str(Path.home()),
-                                                allow_multiple=True,
-                                                file_types=(f"Pictures, videos and text ({patterns})",))
+        try:
+            picked = self.window.create_file_dialog(webview.FileDialog.OPEN, directory=str(Path.home()),
+                                                    allow_multiple=True, file_types=(ATTACHMENT_FILTER,))
+        except Exception as exc:  # The dialog is the window toolkit's; say what went wrong rather than nothing.
+            return {"ok": False, "files": [], "message": f"Couldn't open the file picker: {exc}"}
         files, problems = [], []
         for path in picked or []:
             try:

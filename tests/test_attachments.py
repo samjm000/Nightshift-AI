@@ -137,6 +137,13 @@ class AttachmentRules(unittest.TestCase):
             attachments.attach(self.root, "t", [], bundle)
         self.assertEqual(list(attachments.folder(self.root, "t").iterdir()), [])
 
+    def test_file_picker_filter_is_one_pywebview_accepts(self):
+        from webview.util import parse_file_type
+        from nightshift.webapp.api import ATTACHMENT_FILTER
+        _, patterns = parse_file_type(ATTACHMENT_FILTER)
+        self.assertIn("*.zip", patterns.split(";"))
+        self.assertIn("*.png", patterns.split(";"))
+
     def test_antigravity_rules_are_merged_into_its_settings(self):
         settings = self.root / ".gemini" / "antigravity-cli" / "settings.json"
         settings.parent.mkdir(parents=True)

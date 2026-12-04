@@ -256,7 +256,9 @@ async function taskDialog(taskId) {
     const action = event.target.closest("[data-act]")?.dataset.act;
     if (action === "close") closeModal();
     if (action === "attach") {
-      const picked = await api("choose_attachments");
+      let picked;
+      try { picked = await api("choose_attachments"); }
+      catch (error) { notice(modal, `Couldn't open the file picker: ${error}`, "error"); return; }
       if (picked.message) notice(modal, picked.message, "error");
       if (!picked.files?.length) return;
       notice(modal, picked.files.some(file => file.kind === "video") ? "Attaching… videos take a moment to turn into frames." : "Attaching…");
@@ -1079,8 +1081,10 @@ function wire() {
       `<span class="chip-file ${file.kind}">${escapeHtml(file.name)}<button title="Don't attach" data-unstage="${index}">×</button></span>`).join("") : "";
   };
   $("#attachBtn").addEventListener("click", async () => {
-    const result = await api("choose_attachments");
-    if (result.message) say(result.message);
+    let result;
+    try { result = await api("choose_attachments"); }
+    catch (error) { say(`Couldn't open the file picker: ${error}`, true); return; }
+    if (result.message) say(result.message, !result.ok);
     const names = new Set(staged.map(file => file.path));
     staged = [...staged, ...(result.files || []).filter(file => !names.has(file.path))];
     showStaged();
