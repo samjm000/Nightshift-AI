@@ -129,8 +129,10 @@ async function act(promise, {onOk} = {}) {
 function render() {
   const s = state;
   $("#demoBadge").hidden = !s.demo;
-  $("#projectName").textContent = s.project.connected ? s.project.name : "Connect a project";
-  $("#projectSource").textContent = s.project.connected ? s.project.source : "—";
+  // Top bar chips show short names; the tooltip has the full ones.
+  $("#projectName").textContent = s.project.connected ? s.project.name.split("/").pop() : "Connect a project";
+  $("#projectSource").textContent = s.project.connected ? s.project.source.replace(/^origin\//, "") : "—";
+  $("#projectChip").title = s.project.connected ? `${s.project.name}, starting from ${s.project.source}` : "Project and starting branch";
   $("#setupProject").textContent = s.project.connected ? s.project.name : "No project connected";
   $("#setupSource").textContent = s.project.connected ? `starts from ${s.project.source}` : "";
   const validation = $("#setupValidation");
@@ -144,7 +146,8 @@ function render() {
   if (document.activeElement !== $("#attempts")) $("#attempts").value = s.retries.attempts;
   if (document.activeElement !== $("#takeover")) $("#takeover").value = s.retries.takeover;
   $("#connectBtn").textContent = s.project.connected && !s.demo ? "Change project" : "Connect GitHub";
-  $("#modelName").textContent = s.local.model || (s.demo ? "Demo coder" : "Set up coder");
+  $("#modelName").textContent = s.local.model ? s.local.model.split("/").pop() : (s.demo ? "Demo coder" : "Set up coder");
+  $("#modelChip").title = s.local.model ? `Local model: ${s.local.model}` : "Local model";
   $("#modelLed").classList.toggle("on", Boolean(s.local.model));
   $("#demoBtn").textContent = s.demo ? "Leave the demo" : "Try the demo";
   $("#demoBtn").hidden = s.project.connected && !s.demo;
@@ -208,17 +211,79 @@ function renderPill() {
 
 function renderArchitects() {
   const keys = [state.demo, ...state.architects.map(a => a.key)].join(",");
-  const list = $("#architects");
-  if (list.dataset.keys === keys) return;
-  list.dataset.keys = keys;
   const architects = state.architects.filter(a => state.demo || a.key !== "mock");
-  list.innerHTML = architects.length ? architects.map((a, index) => `
-    <li draggable="true" data-key="${a.key}">
-      <svg class="grip"><use href="#i-grip"/></svg>
-      <span class="rank">${index + 1}</span><span class="name">${escapeHtml(a.label)}</span>
-      ${index === 0 ? '<span class="primary-tag">first choice</span>' : ""}
-      ${a.key === "mock" ? "" : `<button class="x" title="Remove" data-remove="${a.key}"><svg><use href="#i-x"/></svg></button>`}
-    </li>`).join("") : '<li>Add an architect to plan and review real tasks.</li>';
+  $("#architectNames").textContent = architects.length ? architects.map(a => a.label).join(" → ") : "Add architect";
+  $("#architectChip").title = architects.length ? `Asked in this order: ${architects.map(a => a.label).join(", then ")}` : "Add an architect";
+  $("#architectLed").classList.toggle("on", architects.length > 0);
+  // The Setup list and the top bar's Architects dialog show the same order.
+  $$("[data-architects]").forEach(list => {
+    if (list.dataset.keys === keys) return;
+    list.dataset.keys = keys;
+    list.innerHTML = architects.length ? architects.map((a, index) => `
+      <li draggable="true" data-key="${a.key}">
+        <svg class="grip"><use href="#i-grip"/></svg>
+        <span class="rank">${index + 1}</span><span class="name">${escapeHtml(a.label)}</span>
+        ${index === 0 ? '<span class="primary-tag">first choice</span>' : ""}
+        ${a.key === "mock" ? "" : `<button class="x" title="Remove" data-remove="${a.key}"><svg><use href="#i-x"/></svg></button>`}
+      </li>`).join("") : '<li>Add an architect to plan and review real tasks.</li>';
+  });
+}
+
+async function taskDialog(taskId) {
+  const details = await api("task_details", taskId);
+  if (!details.ok || !details.editable) { say(details.message || "This task has started, so it can't be edited."); return; }
+  const modal = openModal("tpl-task");
+  const description = $('[name="description"]', modal);
+  const steps = $('[name="steps"]', modal);
+  description.value = details.description;
+  steps.value = details.steps.join("\n");
+  setTimeout(() => description.focus(), 30);
+  modal.addEventListener("click", async event => {
+    const action = event.target.closest("[data-act]")?.dataset.act;
+    if (action === "close") closeModal();
+    if (action === "save" || action === "remove") {
+      const result = await (action === "save" ? api("edit_task", taskId, description.value, steps.value) : api("remove_task", taskId));
+      if (result.ok) { closeModal(); say(action === "save" ? "Task saved." : "Task removed."); refresh(); }
+      else notice(modal, result.message, "error");
+    }
+  });
+}
+
+function architectsDialog() {
+  const modal = openModal("tpl-architects");
+  wireArchitectList($("[data-architects]", modal));
+  renderArchitects();
+  modal.addEventListener("click", event => {
+    const action = event.target.closest("[data-act]")?.dataset.act;
+    if (action === "close") closeModal();
+    if (action === "add") architectDialog();
+  });
+}
+
+// Architect order: drag to reorder, × to remove.
+function wireArchitectList(list) {
+  let dragged = null;
+  list.addEventListener("dragstart", event => { dragged = event.target.closest("li"); dragged?.classList.add("dragging"); });
+  list.addEventListener("dragend", () => { dragged?.classList.remove("dragging"); $$("li", list).forEach(li => li.classList.remove("over")); });
+  list.addEventListener("dragover", event => {
+    event.preventDefault();
+    const target = event.target.closest("li");
+    $$("li", list).forEach(li => li.classList.toggle("over", li === target && li !== dragged));
+  });
+  list.addEventListener("drop", event => {
+    event.preventDefault();
+    const target = event.target.closest("li");
+    if (!dragged || !target || target === dragged) return;
+    const keys = $$("li", list).map(li => li.dataset.key);
+    const from = keys.indexOf(dragged.dataset.key);
+    keys.splice(from, 1);
+    keys.splice(keys.indexOf(target.dataset.key) + (from <= keys.indexOf(target.dataset.key) ? 1 : 0), 0, dragged.dataset.key);
+    act(api("save_architects", keys));
+  });
+  list.addEventListener("click", event => {
+    const key = event.target.closest("[data-remove]")?.dataset.remove;
+    if (key) act(api("save_architects", state.architects.map(a => a.key).filter(k => k !== key)));
+  });
 }
 
 function renderTasks() {
@@ -243,10 +308,12 @@ function renderTasks() {
         ${task.steps ? `<span>${task.done}/${task.steps}</span>` : ""}
         ${task.commit ? `<span title="Commit">${task.commit}</span>` : ""}
         <span class="light ${task.light}">${escapeHtml(task.light_label)}</span>
+        ${task.editable ? `<button class="icon-btn edit-task" data-edit="${task.id}" title="Edit or remove this task"><svg><use href="#i-edit"/></svg></button>` : ""}
       </span>
     </div>${steps(task)}`).join("")
-    + `<div class="legend">${Object.entries(state.lights).map(([key, label]) =>
-        `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}</div>`
+    // The colour key only matters once a night has started on the list.
+    + (tasks.some(task => !task.editable) ? `<div class="legend">${Object.entries(state.lights).map(([key, label]) =>
+        `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}</div>` : "")
     : `<div class="empty"><svg><use href="#i-list"/></svg><strong>No tasks yet</strong>
        Type one above, or drop a Markdown note anywhere.<br>
        ${state.project.connected ? "" : "Connect a project first, or try the demo in Setup."}</div>`;
@@ -428,45 +495,68 @@ function notice(modal, message, kind = "") {
 function projectDialog() {
   const modal = openModal("tpl-project");
   const repo = $('[name="repo"]', modal);
+  const list = $('[data-part="repos"]', modal);
   const branch = $('[name="branch"]', modal);
   const validation = $('[name="validation"]', modal);
+  const publish = $('[name="publish"]', modal);
   const connect = $('[data-act="connect"]', modal);
   let found = null;
   let polling = null;
-  let retryAfterSignIn = false;
+  let account = null;
+  let repositories = null;
+  // A repository to open again once sign-in finishes: probably private.
+  let pendingRepo = "";
+  let autoSignIn = true;
   validation.value = state.project.validation;
   if (state.project.connected && !state.demo && state.project.name.includes("/")) repo.value = state.project.name;
-  setTimeout(() => repo.focus(), 30);
-  const publish = $('[name="publish"]', modal);
   publish.checked = state.publishing !== "off" || !state.project.connected || state.demo;
-  const suggest = () => api("github_repositories").then(result => {
-    $("#repoSuggestions").innerHTML = (result.repositories || []).map(r =>
-      `<option value="${escapeHtml(r.name)}">${r.private ? "private" : "public"}</option>`).join("");
-  });
-  suggest();
-  let autoSignIn = true;
+  setTimeout(() => repo.focus(), 30);
 
-  const listed = result => {
-    if (!result.ok) {
-      if (result.cancelled) return;
-      const auth = /access failed|sign in|authentication|not found/i.test(result.message);
-      if (auth && autoSignIn) {
-        // Probably private: start GitHub sign-in straight away, then retry the lookup when it's done.
-        autoSignIn = false;
-        retryAfterSignIn = true;
-        $('[data-act="signin"]', modal).click();
-        return;
-      }
-      notice(modal, auth ? "Couldn't read that repository. Check the name, and that this GitHub account can see it." : result.message, "error");
-      return;
+  const typedRepo = text => /^[\w.-]+\/[\w.-]+$/.test(text) || /^(https:\/\/|git@)\S+$/.test(text);
+  const row = (name, title, detail, tag) =>
+    `<button class="repo" data-repo="${escapeHtml(name)}" role="option"><svg><use href="#i-repo"/></svg>` +
+    `<span class="text"><div class="name">${escapeHtml(title)}</div>${detail ? `<div class="desc">${escapeHtml(detail)}</div>` : ""}</span>` +
+    `${tag ? `<span class="tag">${tag}</span>` : ""}</button>`;
+
+  const render = () => {
+    if (repositories === null) { list.innerHTML = '<div class="empty-row">Loading your repositories…</div>'; return; }
+    const query = repo.value.trim();
+    const lower = query.toLowerCase();
+    const matches = repositories.filter(r =>
+      r.name.toLowerCase().includes(lower) || (r.description || "").toLowerCase().includes(lower));
+    let rows = matches.slice(0, 60).map(r => row(r.name, r.name, r.description, r.private ? "Private" : "Public")).join("");
+    if (typedRepo(query) && !repositories.some(r => r.name.toLowerCase() === lower)) {
+      rows = row(query, `Use ${query}`, "Any public repository, or a private one your GitHub account can see") + rows;
     }
-    found = result;
-    branch.innerHTML = result.branches.map(b =>
-      `<option value="${escapeHtml(b.ref)}"${b.ref === result.selected ? " selected" : ""}>${escapeHtml(b.label)}</option>`).join("");
-    branch.disabled = false;
-    connect.disabled = false;
-    notice(modal, "Choose the branch NightShift should start from.", "ok");
+    list.innerHTML = rows || `<div class="empty-row">${
+      !account ? "Type owner/name or paste a GitHub link to use a public repository."
+      : query ? "None of your repositories match. Paste owner/name or a link to use another one."
+      : "This GitHub account has no repositories it can push to."}</div>`;
   };
+
+  const showAccount = () => {
+    $('[data-part="led"]', modal).classList.toggle("on", !!account);
+    $('[data-part="who"]', modal).innerHTML = account
+      ? `Signed in to GitHub as <b>@${escapeHtml(account)}</b>`
+      : "Sign in to GitHub to pick from your repositories, including private ones.";
+    $('[data-act="signin"]', modal).hidden = !!account;
+  };
+
+  const load = async (tries = 3) => {
+    repositories = null;
+    render();
+    const result = await api("github_repositories");
+    if (result.ok === false && tries > 1) {
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      return load(tries - 1);
+    }
+    account = result.account || null;
+    repositories = result.repositories || [];
+    showAccount();
+    if (result.ok === false) $('[data-part="who"]', modal).textContent = "Couldn't reach GitHub. Check the connection, or sign in again.";
+    render();
+  };
+
   const busy = async (message, promise) => {
     notice(modal, message);
     $$("button", modal).forEach(b => b.disabled = true);
@@ -475,8 +565,48 @@ function projectDialog() {
       connect.disabled = !found;
     }
   };
+
+  const showChosen = (title, hint) => {
+    $('[data-part="chosen-name"]', modal).textContent = title;
+    $('[data-part="chosen-hint"]', modal).textContent = hint;
+    $('[data-part="pick"]', modal).hidden = true;
+    $('[data-part="chosen"]', modal).hidden = false;
+    $('[data-part="details"]', modal).hidden = false;
+  };
+
+  const opened = (result, title) => {
+    if (!result.ok) {
+      if (result.cancelled) return;
+      const auth = /access failed|sign in|authentication|not found/i.test(result.message);
+      if (auth && autoSignIn && !account) {
+        autoSignIn = false;
+        pendingRepo = title;
+        notice(modal, "That repository looks private. Sign in to GitHub to open it.");
+        $('[data-act="signin"]', modal).click();
+        return;
+      }
+      notice(modal, auth ? "Couldn't open that repository. Check the name, and that your GitHub account can see it." : result.message, "error");
+      return;
+    }
+    found = result;
+    branch.innerHTML = result.branches.map(b =>
+      `<option value="${escapeHtml(b.ref)}"${b.ref === result.selected ? " selected" : ""}>${escapeHtml(b.label)}</option>`).join("");
+    connect.disabled = false;
+    showChosen(title || result.repository, title ? `Starts from ${result.protected_branch} unless you choose another branch.`
+      : "A folder on this computer.");
+    notice(modal, "");
+    if (!validation.value) validation.focus();
+  };
+
+  const openRepository = async name => opened(await busy(`Opening ${name}…`, api("inspect_github", name)), name);
+
   const stopPolling = () => { if (polling) clearInterval(polling); polling = null; };
   $(".scrim").onclose = () => { stopPolling(); api("cancel_github_sign_in"); };
+
+  const signedIn = async () => {
+    await load();
+    if (pendingRepo) { const name = pendingRepo; pendingRepo = ""; await openRepository(name); }
+  };
 
   const pollSignIn = () => {
     polling = setInterval(async () => {
@@ -492,30 +622,37 @@ function projectDialog() {
       stopPolling();
       $('[data-part="device"]', modal).hidden = true;
       notice(modal, status.message || "", status.ok === false ? "error" : "ok");
-      if (status.ok !== false) {
-        suggest();
-        if (retryAfterSignIn && repo.value.trim()) { retryAfterSignIn = false; $('[data-act="find"]', modal).click(); }
-      }
+      if (status.ok !== false) signedIn();
     }, 700);
   };
 
-  repo.addEventListener("keydown", event => { if (event.key === "Enter") $('[data-act="find"]', modal).click(); });
+  repo.addEventListener("input", render);
+  repo.addEventListener("keydown", event => {
+    if (event.key === "Enter") $("[data-repo]", list)?.click();
+  });
   modal.addEventListener("click", async event => {
-    const action = event.target.dataset.act;
+    const picked = event.target.closest("[data-repo]");
+    if (picked) return openRepository(picked.dataset.repo);
+    const action = event.target.closest("[data-act]")?.dataset.act;
     if (!action) return;
     if (action === "close") closeModal();
-    if (action === "find") listed(await busy("Loading branches…", api("inspect_github", repo.value)));
-    if (action === "local") listed(await busy("Loading branches…", api("inspect_local")));
+    if (action === "local") opened(await busy("Opening folder…", api("inspect_local")));
+    if (action === "change") {
+      found = null;
+      connect.disabled = true;
+      $('[data-part="pick"]', modal).hidden = false;
+      $('[data-part="chosen"]', modal).hidden = true;
+      $('[data-part="details"]', modal).hidden = true;
+      notice(modal, "");
+      repo.focus();
+    }
     if (action === "signin" || action === "install") {
       const result = await busy(action === "install" ? "Downloading GitHub CLI…" : "Checking GitHub sign-in…",
         action === "install" ? api("install_github_cli").then(r => r.ok ? api("github_sign_in") : r) : api("github_sign_in"));
       $('[data-part="install"]', modal).hidden = !result.needs_install;
       notice(modal, result.message, result.ok === false ? "error" : result.account ? "ok" : "");
       if (result.pending) pollSignIn();
-      if (result.account) {
-        suggest();
-        if (retryAfterSignIn && repo.value.trim()) { retryAfterSignIn = false; listed(await busy("Loading branches…", api("inspect_github", repo.value))); }
-      }
+      if (result.account) signedIn();
     }
     if (action === "copycode") {
       navigator.clipboard?.writeText($('[data-part="code"]', modal).textContent);
@@ -526,6 +663,7 @@ function projectDialog() {
     }
     if (action === "cancelsignin") {
       stopPolling(); await api("cancel_github_sign_in");
+      pendingRepo = "";
       $('[data-part="device"]', modal).hidden = true; notice(modal, "Sign-in cancelled.");
     }
     if (action === "connect" && found) {
@@ -540,6 +678,7 @@ function projectDialog() {
       else notice(modal, result.message, "error");
     }
   });
+  load();
 }
 
 function architectDialog() {
@@ -547,58 +686,58 @@ function architectDialog() {
   const modal = openModal("tpl-architect");
   const provider = $('[name="provider"]', modal);
   const add = $('[data-act="add"]', modal);
-  let tested = null;
   provider.innerHTML = state.available_architects.map(a => `<option value="${a.key}">${escapeHtml(a.label)}</option>`).join("");
   const cmd = $('[data-part="cmd"]', modal);
   const copy = $('[data-act="copylogin"]', modal);
+  const label = () => provider.selectedOptions[0].textContent;
+  const named = () => { add.textContent = `Test and add ${label()}`; };
+  named();
   provider.addEventListener("change", () => {
-    tested = null;
-    add.disabled = true;
+    named();
     cmd.hidden = copy.hidden = true;
-    notice(modal, "If you’re already signed in, test the connection.");
+    notice(modal, "");
   });
   modal.addEventListener("click", async event => {
-    const action = event.target.dataset.act;
+    const action = event.target.closest("[data-act]")?.dataset.act;
     if (action === "close") closeModal();
     if (action === "copylogin") {
       try {
         await navigator.clipboard.writeText(cmd.textContent);
-        notice(modal, "Sign-in command copied.");
+        notice(modal, "Sign-in command copied. Paste it into Terminal, finish signing in, then come back and select Test and add.");
       } catch {
         notice(modal, "Select the sign-in command and copy it into your terminal.");
       }
     }
-    if (!["signin", "test", "add"].includes(action)) return;
-    const buttons = [provider, ...$$('[data-act="signin"], [data-act="test"]', modal)];
+    if (!["signin", "add"].includes(action)) return;
+    const buttons = [provider, add, $('[data-act="signin"]', modal)];
     buttons.forEach(button => button.disabled = true);
-    add.disabled = true;
     try {
       if (action === "signin") {
         const result = await api("architect_sign_in", provider.value);
-        notice(modal, result.message, result.ok ? "" : "error");
+        notice(modal, result.ok ? `${result.message} When you’re signed in, select Test and add.` : result.message, result.ok ? "" : "error");
         if (result.command) {
           cmd.hidden = copy.hidden = false;
           cmd.textContent = result.command;
         }
       }
-      if (action === "test") {
-        notice(modal, "Testing…");
+      if (action === "add") {
+        // Only an architect that answers a test request joins the list.
         const key = provider.value;
-        const result = await api("check_architect", key);
-        notice(modal, result.message, result.ok ? "ok" : "error");
-        tested = result.ok ? key : null;
-      }
-      if (action === "add" && tested === provider.value) {
-        const keys = [...state.architects.map(a => a.key).filter(k => k !== "mock"), tested];
+        notice(modal, `Testing ${label()}… this can take up to a minute.`);
+        const checked = await api("check_architect", key);
+        if (!checked.ok) {
+          notice(modal, `${checked.message} Sign in (step 2), then try again.`, "error");
+          return;
+        }
+        const keys = [...state.architects.map(a => a.key).filter(k => k !== "mock"), key];
         const result = await api("save_architects", keys);
-        if (result.ok) { closeModal(); say(`${provider.selectedOptions[0].textContent} added.`); refresh(); }
+        if (result.ok) { closeModal(); say(`${label()} works and was added.`); refresh(); }
         else notice(modal, result.message, "error");
       }
     } catch (error) {
       notice(modal, String(error), "error");
     } finally {
       buttons.forEach(button => button.disabled = false);
-      add.disabled = tested !== provider.value;
     }
   });
 }
@@ -832,6 +971,7 @@ function wire() {
   $("#connectBtn").addEventListener("click", projectDialog);
   $("#projectChip").addEventListener("click", projectDialog);
   $("#modelChip").addEventListener("click", () => showTab("setup"));
+  $("#architectChip").addEventListener("click", architectsDialog);
   $("#addArchitectBtn").addEventListener("click", architectDialog);
   $("#demoBtn").addEventListener("click", () => act(api(state?.demo ? "leave_demo" : "start_demo"),
     {onOk: result => { selectedId = result.task_id || ""; rendered = {}; lastHandover = null; }}));
@@ -886,7 +1026,7 @@ function wire() {
   const addTask = () => {
     const input = $("#newTask");
     if (!input.value.trim()) { input.focus(); return; }
-    act(api("add_task", input.value), {onOk: result => { input.value = ""; selectedId = result.task_id || selectedId; }});
+    act(api("add_task", input.value), {onOk: result => { input.value = ""; readyToAdd(); selectedId = result.task_id || selectedId; }});
   };
   // Pasting several lines queues one task per line, in order: a list of features and fixes.
   $("#newTask").addEventListener("paste", event => {
@@ -896,7 +1036,19 @@ function wire() {
     act(api("add_tasks", text), {onOk: result => { selectedId = result.task_id || selectedId; }});
   });
   $("#addTaskBtn").addEventListener("click", addTask);
+  // Edit a queued task: its pencil, or double-click the row.
+  $("#tasklist").addEventListener("click", event => {
+    const id = event.target.closest("[data-edit]")?.dataset.edit;
+    if (id) { event.stopPropagation(); taskDialog(id); }
+  }, true);
+  $("#tasklist").addEventListener("dblclick", event => {
+    const row = event.target.closest(".task");
+    if (row && state.tasks.find(task => task.id === row.dataset.id)?.editable) taskDialog(row.dataset.id);
+  });
   $("#newTask").addEventListener("keydown", event => { if (event.key === "Enter") addTask(); });
+  // The Add button lights up once there's something to add.
+  const readyToAdd = () => $("#addTaskBtn").classList.toggle("primary", Boolean($("#newTask").value.trim()));
+  $("#newTask").addEventListener("input", readyToAdd);
   $("#noteBtn").addEventListener("click", () => $("#noteInput").click());
   $("#noteInput").addEventListener("change", event => { importFile(event.target.files[0]); event.target.value = ""; });
 
@@ -940,30 +1092,7 @@ function wire() {
     if (id) shareDialog(id);
   });
 
-  // Architect order: drag to reorder, × to remove.
-  const list = $("#architects");
-  let dragged = null;
-  list.addEventListener("dragstart", event => { dragged = event.target.closest("li"); dragged?.classList.add("dragging"); });
-  list.addEventListener("dragend", () => { dragged?.classList.remove("dragging"); $$("li", list).forEach(li => li.classList.remove("over")); });
-  list.addEventListener("dragover", event => {
-    event.preventDefault();
-    const target = event.target.closest("li");
-    $$("li", list).forEach(li => li.classList.toggle("over", li === target && li !== dragged));
-  });
-  list.addEventListener("drop", event => {
-    event.preventDefault();
-    const target = event.target.closest("li");
-    if (!dragged || !target || target === dragged) return;
-    const keys = $$("li", list).map(li => li.dataset.key);
-    const from = keys.indexOf(dragged.dataset.key);
-    keys.splice(from, 1);
-    keys.splice(keys.indexOf(target.dataset.key) + (from <= keys.indexOf(target.dataset.key) ? 1 : 0), 0, dragged.dataset.key);
-    act(api("save_architects", keys));
-  });
-  list.addEventListener("click", event => {
-    const key = event.target.closest("[data-remove]")?.dataset.remove;
-    if (key) act(api("save_architects", state.architects.map(a => a.key).filter(k => k !== key)));
-  });
+  wireArchitectList($("#architects"));
 
   // Drop a note anywhere in the window.
   let depth = 0;

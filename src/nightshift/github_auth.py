@@ -140,7 +140,7 @@ def list_repositories(runner: Runner, cwd: Path) -> list[dict]:
     environment = credential_environment() | {"GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"}
     result = runner.run([gh, "api", "--hostname", HOST, "--paginate",
                          "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member",
-                         "--jq", "[.[] | select(.permissions.push) | {name: .full_name, private: .private}]"],
+                         "--jq", "[.[] | select(.permissions.push) | {name: .full_name, private: .private, description: .description}]"],
                         cwd, 30, env=environment)
     if not result.ok:
         raise adapter_failure(result, "GitHub CLI")

@@ -207,6 +207,32 @@ class Database:
             connection.execute("DELETE FROM tasks WHERE status IN ('completed', 'failed', 'blocked')")
         return shifts
 
+    @staticmethod
+    def editable(task: Task) -> bool:
+        """Only work that hasn't started can be reworded: a run's record stays as it ran."""
+        return task.status == State.PENDING and not task.attempts and not task.checkpoint and not task.worktree
+
+    def edit(self, task_id: str, description: str, steps: list[str]) -> Task:
+        task = self.get(task_id)
+        if not self.editable(task):
+            raise NightShiftError("Only tasks that haven't started yet can be edited.", "configuration")
+        if not description.strip():
+            raise NightShiftError("Task description is empty.", "configuration")
+        if len(steps) > 24 or any(not step.strip() or len(step) > 1000 for step in steps):
+            raise NightShiftError("Use up to 24 nonempty steps with at most 1,000 characters each.", "configuration")
+        report = dict(task.report)
+        report.pop("steps", None)
+        if steps:
+            report["steps"] = [{"description": step.strip()} for step in steps]
+        with self.connection() as connection:
+            changed = connection.execute(
+                "UPDATE tasks SET description = ?, report = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+                (description.strip(), json.dumps(report), timestamp(), task.id, task.updated_at),
+            ).rowcount
+        if not changed:
+            raise NightShiftError("The task changed while you were editing it; try again.", "configuration")
+        return self.get(task.id)
+
     def remove(self, task_id: str) -> None:
         task = self.get(task_id)
         if task.status in ACTIVE or task.checkpoint:

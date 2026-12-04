@@ -17,6 +17,7 @@
     <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11.5 7.5"/></symbol>
     <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13 7 4 4"/></symbol>
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5v14l11-7Z"/></symbol>
     <symbol id="i-step" viewBox="0 0 24 24"><path d="M6 5v14l9-7ZM18 5v14"/></symbol>
@@ -39,11 +40,14 @@
       <span class="wordmark">NightShift</span>
     </div>
     <button class="chip-btn" id="projectChip" title="Project and starting branch">
-      <svg><use href="#i-repo"/></svg><span id="projectName">No project</span>
+      <span class="cap">Repo</span><span id="projectName">No project</span>
       <span class="sep">/</span><svg><use href="#i-branch"/></svg><span id="projectSource" class="mono">—</span>
     </button>
     <button class="chip-btn" id="modelChip" title="Local model">
-      <i class="led" id="modelLed"></i><svg><use href="#i-chip"/></svg><span id="modelName">No model</span>
+      <span class="cap">Local LLM</span><i class="led" id="modelLed"></i><span id="modelName">No model</span>
+    </button>
+    <button class="chip-btn" id="architectChip" title="Architects, in the order NightShift asks them">
+      <span class="cap">Architect</span><i class="led" id="architectLed"></i><span id="architectNames">Add architect</span>
     </button>
     <span id="demoBadge" class="tag info" hidden>Demo workspace</span>
     <div class="grow pywebview-drag-region window-drag"></div>
@@ -77,10 +81,8 @@
               <input type="file" id="noteInput" accept=".md,.markdown,.txt" hidden>
             </div>
             <div class="composer">
-              <svg class="lead-icon"><use href="#i-plus"/></svg>
-              <input id="newTask" placeholder="Add a feature or fix… (or paste a list)" spellcheck="true">
-              <kbd>↵</kbd>
-              <button id="addTaskBtn" hidden></button>
+              <input id="newTask" placeholder="Describe a feature or fix… (or paste a list)" spellcheck="true">
+              <button class="btn small add-task" id="addTaskBtn" title="Add to tonight's list (or press Return)"><svg><use href="#i-plus"/></svg>Add</button>
             </div>
             <div class="tasklist" id="tasklist"></div>
           </div>
@@ -195,7 +197,7 @@
 
           <div class="group">
             <div class="group-head"><svg><use href="#i-flask"/></svg><div><h3>Architect</h3><p>Plans each change and reviews the result. Add a second architect for quota fallback.</p></div></div>
-            <ol id="architects" class="architects"></ol>
+            <ol id="architects" class="architects" data-architects></ol>
             <div class="setting end"><button class="btn" id="addArchitectBtn"><svg><use href="#i-plus"/></svg>Add architect</button></div>
           </div>
 
@@ -229,18 +231,26 @@
 <template id="tpl-project">
   <div class="modal">
     <h2>Connect a project</h2>
-    <p class="lead">Pick the repository and the branch NightShift starts from. Your branch is never changed.</p>
-    <label class="lbl">GitHub repository</label>
-    <div class="row">
-      <input class="field" name="repo" placeholder="owner/repository or https://github.com/…" spellcheck="false" list="repoSuggestions" autocomplete="off">
-      <datalist id="repoSuggestions"></datalist>
-      <button class="btn" data-act="find">Find branches</button>
+    <p class="lead">Choose the repository NightShift works on overnight. Your own branches are never changed.</p>
+    <div data-part="pick">
+      <div class="account" data-part="account">
+        <span class="led" data-part="led"></span>
+        <span class="grow" data-part="who">Checking GitHub…</span>
+        <button class="btn small" data-act="signin" hidden>Sign in to GitHub</button>
+      </div>
+      <div class="composer search">
+        <svg class="lead-icon"><use href="#i-repo"/></svg>
+        <input name="repo" placeholder="Find a repository, or paste owner/name or a GitHub link" spellcheck="false" autocomplete="off">
+      </div>
+      <div class="repo-list" data-part="repos" role="listbox"></div>
+      <div class="row links">
+        <button class="link" data-act="local">Use a folder on this computer instead…</button>
+      </div>
     </div>
-    <div class="hint" style="margin-top:6px">Git can read public repositories without signing in. Pushing requires write access.</div>
-    <div class="row links">
-      <button class="link" data-act="signin">Private repository? Sign in to GitHub</button>
-      <span class="dotsep">·</span>
-      <button class="link" data-act="local">Use a folder on this computer…</button>
+    <div class="chosen" data-part="chosen" hidden>
+      <svg><use href="#i-repo"/></svg>
+      <div class="grow"><div class="name" data-part="chosen-name"></div><div class="hint" data-part="chosen-hint"></div></div>
+      <button class="btn small ghost" data-act="change">Change</button>
     </div>
     <div class="device" data-part="device" hidden>
       <div class="hint">Enter this code on GitHub to sign in</div>
@@ -256,13 +266,16 @@
       NightShift can fetch it for you: about 15 MB, checksum-verified, kept in NightShift's own folder.</div>
       <button class="btn primary small" data-act="install">Install and sign in</button>
     </div>
-    <label class="lbl">Start from branch</label>
-    <select class="field" name="branch" disabled><option>Find branches first</option></select>
-    <div class="hint">NightShift creates its own branch when a run begins. Name it in Tonight.</div>
-    <label class="lbl">Validation command <span class="muted">· optional for the demo</span></label>
-    <input class="field mono" name="validation" placeholder="e.g. python -m pytest -q or npm test" spellcheck="false">
-    <label class="approve" data-part="publish"><input type="checkbox" name="publish" checked>
-      Push each finished step to GitHub and keep one draft pull request for the night (never merged automatically)</label>
+    <div data-part="details" hidden>
+      <label class="lbl">Start each night from</label>
+      <select class="field" name="branch"></select>
+      <div class="hint">NightShift works on its own nightshift/… branch made from this one.</div>
+      <label class="lbl">Check each change with</label>
+      <input class="field mono" name="validation" placeholder="e.g. python -m pytest -q or npm test" spellcheck="false">
+      <div class="hint">The command that passes when the code is good, usually your tests. A step is only committed once it passes. Needed for real nights; the demo works without.</div>
+      <label class="approve" data-part="publish"><input type="checkbox" name="publish" checked>
+        Push each finished step to GitHub and keep one draft pull request for the night (never merged automatically)</label>
+    </div>
     <div class="notice" data-part="notice"></div>
     <div class="actions">
       <button class="btn ghost" data-act="close">Cancel</button>
@@ -271,22 +284,62 @@
   </div>
 </template>
 
+<template id="tpl-task">
+  <div class="modal">
+    <h2>Edit task</h2>
+    <p class="lead">Change it any time before the night reaches it.</p>
+    <label class="lbl">What should be done</label>
+    <textarea class="field area" name="description" rows="4" spellcheck="true"></textarea>
+    <label class="lbl">Steps <span class="muted">· optional, one per line, done in order</span></label>
+    <textarea class="field area" name="steps" rows="4" spellcheck="true" placeholder="Leave empty to do it as one step"></textarea>
+    <div class="notice" data-part="notice"></div>
+    <div class="actions">
+      <button class="btn danger-ghost" data-act="remove">Remove task</button>
+      <span class="grow"></span>
+      <button class="btn ghost" data-act="close">Cancel</button>
+      <button class="btn primary" data-act="save">Save</button>
+    </div>
+  </div>
+</template>
+
+<template id="tpl-architects">
+  <div class="modal">
+    <h2>Architects</h2>
+    <p class="lead">NightShift asks the first one. If it runs out of quota, is signed out or times out, the next one takes over the task with everything done so far. Drag to change the order.</p>
+    <ol class="architects" data-architects></ol>
+    <div class="actions">
+      <button class="btn" data-act="add"><svg><use href="#i-plus"/></svg>Add architect</button>
+      <span class="grow"></span>
+      <button class="btn primary" data-act="close">Done</button>
+    </div>
+  </div>
+</template>
+
 <template id="tpl-architect">
   <div class="modal">
     <h2>Add an architect</h2>
-    <p class="lead">Sign in to the provider, test the connection, then add it.</p>
-    <label class="lbl">Provider</label>
-    <select class="field" name="provider"></select>
-    <div class="row" style="margin-top:10px">
-      <button class="btn small" data-act="signin">Sign in</button>
-      <button class="btn small" data-act="test">Test connection</button>
-    </div>
-    <div class="cmd mono" data-part="cmd" hidden></div>
-    <button class="btn small" data-act="copylogin" hidden>Copy sign-in command</button>
-    <div class="notice" data-part="notice">Sign in to the provider, then test the connection.</div>
+    <p class="lead">An architect plans each change and reviews the result, using your own subscription.</p>
+    <ol class="steps">
+      <li>
+        <div class="step-title">Choose the provider</div>
+        <select class="field" name="provider"></select>
+      </li>
+      <li>
+        <div class="step-title">Sign in to it</div>
+        <div class="hint">Already signed in on this Mac? Skip to step 3.</div>
+        <button class="btn small" data-act="signin">Sign in</button>
+        <div class="cmd mono" data-part="cmd" hidden></div>
+        <button class="btn small" data-act="copylogin" hidden>Copy sign-in command</button>
+      </li>
+      <li>
+        <div class="step-title">Test and add</div>
+        <div class="hint">NightShift sends one tiny planning request to check the sign-in works, then adds it to the end of your list.</div>
+      </li>
+    </ol>
+    <div class="notice" data-part="notice"></div>
     <div class="actions">
       <button class="btn ghost" data-act="close">Cancel</button>
-      <button class="btn primary" data-act="add" disabled>Add architect</button>
+      <button class="btn primary" data-act="add">Test and add</button>
     </div>
   </div>
 </template>

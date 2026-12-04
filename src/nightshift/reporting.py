@@ -339,7 +339,7 @@ def write_handover(output: Path, content: str, finished: str) -> Path:
     return path
 
 
-LIGHTS = {"grey": "Queued", "red": "Working", "amber": "Done, not yet on GitHub",
+LIGHTS = {"grey": "Queued", "red": "Working", "amber": "Completed",
           "green": "On GitHub", "blocked": "Failed or blocked"}
 
 

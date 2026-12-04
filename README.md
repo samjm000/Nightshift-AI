@@ -244,9 +244,9 @@ no Git name and email, uses your GitHub name with GitHub's private noreply addre
 |---|---|
 | Grey | Queued |
 | Red | Being worked on |
-| Amber | Done and committed, not yet on GitHub (or publishing is off) |
+| Amber | Completed: done and committed (not yet on GitHub, or publishing is off) |
 | Green | Verified, committed and confirmed pushed to GitHub |
-| Flashing red | Failed or blocked (a steady ring when the system asks for reduced motion) |
+| Flashing purple | Failed or blocked (a steady ring when the system asks for reduced motion) |
 
 Every light has a text label. Green comes only from a successful push, never from a model
 saying it is finished. Above the task list: the current architect, local model, active

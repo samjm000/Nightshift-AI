@@ -119,6 +119,7 @@ class Api:
             "steps": len(task.report.get("steps", [])),
             "done": sum(bool(step.get("completed_at")) for step in task.report.get("steps", [])),
             "light": (light := task_light(task, pushing)), "light_label": LIGHTS[light],
+            "editable": self.db.editable(task),
             "step_lights": [{**step, "description": redact(step["description"]), "label": LIGHTS[step["light"]]}
                             for step in step_lights(task, pushing)],
         } for task in tasks]
@@ -341,16 +342,28 @@ class Api:
             login.cancel()
 
     def github_repositories(self) -> dict:
-        """For the connect dialog's suggestions; empty when signed out, never an error."""
+        """The connect dialog's account and repository list; empty when signed out, never an error.
+        Checking the account never starts a sign-in."""
         try:
             require_github_cli(self.home)
         except NightShiftError:
-            return {"ok": True, "repositories": []}
+            return {"ok": True, "account": None, "repositories": []}
+        checked = self.command(["project", "github-auth"], "Checking GitHub sign-in")
+        if not checked["ok"]:
+            # Busy with another command, or GitHub unreachable: the dialog retries.
+            return {"ok": False, "account": None, "repositories": [], "message": checked["message"]}
+        try:
+            account = json.loads(checked["message"])["account"]
+        except (ValueError, KeyError):
+            account = None
+        if not account:
+            return {"ok": True, "account": None, "repositories": []}
         result = self.command(["project", "github-repos"], "Loading your repositories")
         try:
-            return {"ok": True, "repositories": json.loads(result["message"]) if result["ok"] else []}
+            return {"ok": True, "account": account,
+                    "repositories": json.loads(result["message"]) if result["ok"] else []}
         except ValueError:
-            return {"ok": True, "repositories": []}
+            return {"ok": True, "account": account, "repositories": []}
 
     def set_retries(self, attempts: int, takeover: int) -> dict:
         try:
@@ -495,6 +508,24 @@ class Api:
 
     def remove_task(self, task_id: str) -> dict:
         return self.command(["task", "remove", task_id], "Removing task")
+
+    def task_details(self, task_id: str) -> dict:
+        """The full wording of a queued task, for the Edit dialog."""
+        try:
+            task = self.db.get(task_id)
+        except NightShiftError as exc:
+            return {"ok": False, "message": str(exc)}
+        return {"ok": True, "description": task.description, "editable": self.db.editable(task),
+                "steps": [step["description"] for step in task.report.get("steps", [])]}
+
+    def edit_task(self, task_id: str, description: str, steps: str) -> dict:
+        """Steps arrive one per line, bullets and numbers optional; blank lines are ignored."""
+        if not description.strip():
+            return {"ok": False, "message": "Describe the task first."}
+        lines = [re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line.strip()) for line in steps.splitlines() if line.strip()]
+        # --step=… keeps a step that starts with "-" from reading as an option.
+        return self.command(["task", "edit", *(f"--step={line}" for line in lines), "--", task_id, description.strip()],
+                            "Saving task")
 
     # ---- history and sharing -------------------------------------------------------------
 

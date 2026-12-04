@@ -101,6 +101,10 @@ def parser() -> argparse.ArgumentParser:
     task.add_parser("ledger", help="Read the live task ledger").add_argument("id")
     task.add_parser("retry", help="Requeue blocked or interrupted work").add_argument("id")
     task.add_parser("remove", help="Remove a task that isn't running").add_argument("id")
+    edit_task = task.add_parser("edit", help="Reword a task that hasn't started; its steps are replaced")
+    edit_task.add_argument("id")
+    edit_task.add_argument("description")
+    edit_task.add_argument("--step", action="append", default=[], help="Checklist item; repeat in execution order")
     run = sub.add_parser("run", help="Process pending tasks")
     bounds = run.add_mutually_exclusive_group()
     bounds.add_argument("--once", action="store_true")
@@ -525,6 +529,10 @@ def execute(args: argparse.Namespace) -> int:
                 steps = args.step if args.step is not None else note_steps(note)
                 task = db.add(args.description, config.project.repository, config.project.protected_branch,
                               steps, base_ref=source, brief=note)
+                write_ledger(home, task)
+                print(task.id)
+            elif args.action == "edit":
+                task = db.edit(args.id, args.description, args.step)
                 write_ledger(home, task)
                 print(task.id)
             elif args.action == "remove":
