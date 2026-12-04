@@ -59,9 +59,12 @@ fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$bundle/Contents/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :NSHumanReadableCopyright string 'Doctors that Code · MIT licence'" \
     "$bundle/Contents/Info.plist" 2>/dev/null || true
+# The plist edit invalidates PyInstaller's signature, and Apple Silicon won't run an app with a
+# broken one: sign the finished bundle with the Developer ID (hardened runtime), or ad hoc.
 if [ -n "$identity" ]; then
-    # The plist edit invalidates PyInstaller's signature; sign the finished bundle with the hardened runtime.
     codesign --force --deep --options runtime --timestamp --sign "$identity" "$bundle"
+else
+    codesign --force --deep --sign - "$bundle"
 fi
 codesign --verify --deep --strict "$bundle"
 "$bundle/Contents/MacOS/$name" --help >/dev/null
