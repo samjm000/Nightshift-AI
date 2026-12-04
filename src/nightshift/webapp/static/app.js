@@ -133,12 +133,18 @@ function render() {
   $("#projectSource").textContent = s.project.connected ? s.project.source : "—";
   $("#setupProject").textContent = s.project.connected ? s.project.name : "No project connected";
   $("#setupSource").textContent = s.project.connected ? `starts from ${s.project.source}` : "";
-  $("#setupValidation").textContent = s.project.validation || "none";
+  const validation = $("#setupValidation");
+  if (validation.dataset.saved !== s.project.validation && document.activeElement !== validation) {
+    validation.value = s.project.validation;
+    validation.dataset.saved = s.project.validation;
+  }
+  validation.disabled = !s.project.connected;
+  $("#saveValidationBtn").disabled = !s.project.connected || !validation.value.trim();
   if (document.activeElement !== $("#publishing")) $("#publishing").value = s.publishing;
   if (document.activeElement !== $("#attempts")) $("#attempts").value = s.retries.attempts;
   if (document.activeElement !== $("#takeover")) $("#takeover").value = s.retries.takeover;
   $("#connectBtn").textContent = s.project.connected && !s.demo ? "Change project" : "Connect GitHub";
-  $("#modelName").textContent = s.local.model || (s.local.provider === "mock" ? "Mock executor" : "No model");
+  $("#modelName").textContent = s.local.model || (s.demo ? "Demo coder" : "Set up coder");
   $("#modelLed").classList.toggle("on", Boolean(s.local.model));
   $("#demoBtn").textContent = s.demo ? "Leave the demo" : "Try the demo";
   $("#demoBtn").hidden = s.project.connected && !s.demo;
@@ -151,9 +157,14 @@ function render() {
   }
   $("#modelStatus").textContent = endpoint.value.trim() !== s.local.endpoint
     ? "Test this address before running."
-    : s.local.model ? `Connected · ${s.local.model}` : "Mock demo · no model connected";
+    : s.local.model ? `Aider · ${s.local.model}`
+      : s.demo ? "Demo coder writes sample text without an AI model." : "Install Aider and connect a model to run real tasks.";
 
-  $("#branchName").placeholder = s.default_branch;
+  const branch = $("#branchName");
+  branch.placeholder = s.default_branch;
+  if (!branch.dataset.edited && document.activeElement !== branch) branch.value = s.default_branch;
+  $(".window-controls").hidden = !s.custom_frame;
+  $(".window-resize").hidden = !s.custom_frame || $('[data-window="restore"]') !== null;
   renderTasks();
   renderDash();
   renderLedger();
@@ -196,17 +207,18 @@ function renderPill() {
 }
 
 function renderArchitects() {
-  const keys = state.architects.map(a => a.key).join(",");
+  const keys = [state.demo, ...state.architects.map(a => a.key)].join(",");
   const list = $("#architects");
   if (list.dataset.keys === keys) return;
   list.dataset.keys = keys;
-  list.innerHTML = state.architects.map((a, index) => `
+  const architects = state.architects.filter(a => state.demo || a.key !== "mock");
+  list.innerHTML = architects.length ? architects.map((a, index) => `
     <li draggable="true" data-key="${a.key}">
       <svg class="grip"><use href="#i-grip"/></svg>
       <span class="rank">${index + 1}</span><span class="name">${escapeHtml(a.label)}</span>
       ${index === 0 ? '<span class="primary-tag">first choice</span>' : ""}
       ${a.key === "mock" ? "" : `<button class="x" title="Remove" data-remove="${a.key}"><svg><use href="#i-x"/></svg></button>`}
-    </li>`).join("");
+    </li>`).join("") : '<li>Add an architect to plan and review real tasks.</li>';
 }
 
 function renderTasks() {
@@ -537,32 +549,56 @@ function architectDialog() {
   const add = $('[data-act="add"]', modal);
   let tested = null;
   provider.innerHTML = state.available_architects.map(a => `<option value="${a.key}">${escapeHtml(a.label)}</option>`).join("");
-  provider.addEventListener("change", () => { tested = null; add.disabled = true; notice(modal, "Sign in to the provider, then test the connection."); });
+  const cmd = $('[data-part="cmd"]', modal);
+  const copy = $('[data-act="copylogin"]', modal);
+  provider.addEventListener("change", () => {
+    tested = null;
+    add.disabled = true;
+    cmd.hidden = copy.hidden = true;
+    notice(modal, "If you’re already signed in, test the connection.");
+  });
   modal.addEventListener("click", async event => {
     const action = event.target.dataset.act;
     if (action === "close") closeModal();
-    if (action === "signin") {
-      const result = await api("architect_sign_in", provider.value);
-      notice(modal, result.message, result.ok ? "" : "error");
-      if (result.command) {
-        const cmd = $('[data-part="cmd"]', modal);
-        cmd.hidden = false; cmd.textContent = result.command;
-        navigator.clipboard?.writeText(result.command);
+    if (action === "copylogin") {
+      try {
+        await navigator.clipboard.writeText(cmd.textContent);
+        notice(modal, "Sign-in command copied.");
+      } catch {
+        notice(modal, "Select the sign-in command and copy it into your terminal.");
       }
     }
-    if (action === "test") {
-      notice(modal, "Testing…");
-      const key = provider.value;
-      const result = await api("check_architect", key);
-      notice(modal, result.message, result.ok ? "ok" : "error");
-      tested = result.ok ? key : null;
-      add.disabled = !result.ok;
-    }
-    if (action === "add" && tested === provider.value) {
-      const keys = [...state.architects.map(a => a.key).filter(k => k !== "mock"), tested];
-      const result = await api("save_architects", keys);
-      if (result.ok) { closeModal(); say(`${provider.selectedOptions[0].textContent} added.`); refresh(); }
-      else notice(modal, result.message, "error");
+    if (!["signin", "test", "add"].includes(action)) return;
+    const buttons = [provider, ...$$('[data-act="signin"], [data-act="test"]', modal)];
+    buttons.forEach(button => button.disabled = true);
+    add.disabled = true;
+    try {
+      if (action === "signin") {
+        const result = await api("architect_sign_in", provider.value);
+        notice(modal, result.message, result.ok ? "" : "error");
+        if (result.command) {
+          cmd.hidden = copy.hidden = false;
+          cmd.textContent = result.command;
+        }
+      }
+      if (action === "test") {
+        notice(modal, "Testing…");
+        const key = provider.value;
+        const result = await api("check_architect", key);
+        notice(modal, result.message, result.ok ? "ok" : "error");
+        tested = result.ok ? key : null;
+      }
+      if (action === "add" && tested === provider.value) {
+        const keys = [...state.architects.map(a => a.key).filter(k => k !== "mock"), tested];
+        const result = await api("save_architects", keys);
+        if (result.ok) { closeModal(); say(`${provider.selectedOptions[0].textContent} added.`); refresh(); }
+        else notice(modal, result.message, "error");
+      }
+    } catch (error) {
+      notice(modal, String(error), "error");
+    } finally {
+      buttons.forEach(button => button.disabled = false);
+      add.disabled = tested !== provider.value;
     }
   });
 }
@@ -800,6 +836,39 @@ function wire() {
   $("#demoBtn").addEventListener("click", () => act(api(state?.demo ? "leave_demo" : "start_demo"),
     {onOk: result => { selectedId = result.task_id || ""; rendered = {}; lastHandover = null; }}));
   $("#detectBtn").addEventListener("click", () => act(api("detect_model", $("#endpoint").value)));
+  const validation = $("#setupValidation");
+  validation.addEventListener("input", () => {
+    $("#saveValidationBtn").disabled = !validation.value.trim();
+    $("#validationStatus").hidden = true;
+  });
+  $("#saveValidationBtn").addEventListener("click", async () => {
+    const result = await act(api("set_validation", validation.value));
+    const status = $("#validationStatus");
+    status.textContent = result?.message || "Could not save validation.";
+    status.className = `notice setting ${result?.ok ? "ok" : "error"}`;
+    status.hidden = false;
+  });
+  $(".window-controls").addEventListener("click", event => {
+    const button = event.target.closest("[data-window]");
+    if (!button) return;
+    const action = button.dataset.window;
+    api("window_action", action);
+    if (action === "maximize" || action === "restore") {
+      const maximized = action === "maximize";
+      button.dataset.window = maximized ? "restore" : "maximize";
+      button.setAttribute("aria-label", maximized ? "Restore" : "Maximize");
+      button.textContent = maximized ? "❐" : "□";
+      $(".window-resize").hidden = maximized;
+    }
+  });
+  $(".window-resize").addEventListener("pointerdown", event => {
+    const grip = event.currentTarget;
+    const {screenX, screenY, pointerId} = event;
+    grip.setPointerCapture(pointerId);
+    grip.onpointerup = end => {
+      api("resize_window", window.innerWidth + end.screenX - screenX, window.innerHeight + end.screenY - screenY);
+    };
+  });
   $("#publishing").addEventListener("change", event => act(api("set_publishing", event.target.value)));
   const saveRetries = () => {
     const attempts = Math.min(20, Math.max(1, parseInt($("#attempts").value, 10) || 5));
@@ -841,8 +910,10 @@ function wire() {
   branchInput.addEventListener("input", () => {
     const slug = branchInput.value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-/, "").slice(0, 48);
     if (slug !== branchInput.value) branchInput.value = slug;
+    branchInput.dataset.edited = "true";
   });
-  const start = onlyNext => act(api("start_night", branchInput.value.replace(/-$/, ""), onlyNext),
+  const start = onlyNext => act(api("start_night",
+    branchInput.dataset.edited ? branchInput.value.replace(/-$/, "") : "", onlyNext),
     {onOk: () => { sawRun = true; overDismissed = true; }});
   startNight = start;
   $("#startBtn").addEventListener("click", () => readyDialog({thenStart: true}));

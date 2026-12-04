@@ -1,0 +1,42 @@
+name: Build Intel Mac and WSL packages
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/packages.yml'
+      - 'packaging/**'
+      - 'pyproject.toml'
+      - 'src/**'
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[bundle]'
+      - run: sh packaging/build-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NightShift-macOS-Intel
+          path: |
+            dist/macos/*.dmg
+            dist/macos/*.zip
+          if-no-files-found: error
+
+  windows-wsl:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 packaging/build-windows.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NightShift-Windows-WSL
+          path: dist/windows/*.zip
+          if-no-files-found: error

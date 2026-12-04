@@ -34,7 +34,7 @@
 
 <div class="app">
   <header class="topbar">
-    <div class="brand" title="NightShift AI">
+    <div class="brand pywebview-drag-region" title="NightShift AI">
       <div class="logo"><svg viewBox="0 0 32 32"><path class="z1" d="M4.5 11.5h13l-13 14h13"/><path class="z2" d="M20 4.5h7l-7 7.5h7"/></svg></div>
       <span class="wordmark">NightShift</span>
     </div>
@@ -46,8 +46,13 @@
       <i class="led" id="modelLed"></i><svg><use href="#i-chip"/></svg><span id="modelName">No model</span>
     </button>
     <span id="demoBadge" class="tag info" hidden>Demo workspace</span>
-    <div class="grow"></div>
+    <div class="grow pywebview-drag-region window-drag"></div>
     <div id="pill" class="pill"><i class="led"></i><span id="pillText">Idle</span></div>
+    <div class="window-controls" hidden>
+      <button class="icon-btn" data-window="minimize" aria-label="Minimize">−</button>
+      <button class="icon-btn" data-window="maximize" aria-label="Maximize">□</button>
+      <button class="icon-btn" data-window="destroy" aria-label="Close">×</button>
+    </div>
   </header>
 
   <nav class="rail">
@@ -94,7 +99,7 @@
 
         <div class="runbar">
           <label class="branch" title="All of tonight's tasks commit to this one branch">
-            <svg><use href="#i-branch"/></svg><span>nightshift/</span><input id="branchName" spellcheck="false">
+            <svg><use href="#i-branch"/></svg><span>nightshift/</span><input id="branchName" aria-label="NightShift branch name" spellcheck="false">
           </label>
           <div id="status" class="status" role="status">Ready</div>
           <button class="btn ghost" id="readyBtn" title="Check sign-ins, GitHub, the model and sleep settings now"><svg><use href="#i-check"/></svg>Ready check</button>
@@ -169,9 +174,13 @@
               <input type="number" class="field compact num" id="takeover" min="0" max="5" step="1">
             </div>
             <div class="setting">
-              <div><div class="label">Validation command</div><div class="hint">Runs after every change. Required for real overnight runs.</div></div>
-              <code class="value" id="setupValidation">none</code>
+              <div><label class="label" for="setupValidation">Validation command</label><div class="hint">Runs in the task worktree after each change. A failed check blocks the commit.</div></div>
+              <div class="row">
+                <input class="field compact mono" id="setupValidation" placeholder="e.g. python -m pytest -q" spellcheck="false">
+                <button class="btn small" id="saveValidationBtn">Save</button>
+              </div>
             </div>
+            <div class="notice setting" id="validationStatus" role="status" hidden></div>
           </div>
 
           <div class="group">
@@ -185,19 +194,19 @@
           </div>
 
           <div class="group">
-            <div class="group-head"><svg><use href="#i-flask"/></svg><div><h3>Architects</h3><p>Plan each change and review the result. If one runs out of quota, NightShift hands over to the next.</p></div></div>
+            <div class="group-head"><svg><use href="#i-flask"/></svg><div><h3>Architect</h3><p>Plans each change and reviews the result. Add a second architect for quota fallback.</p></div></div>
             <ol id="architects" class="architects"></ol>
             <div class="setting end"><button class="btn" id="addArchitectBtn"><svg><use href="#i-plus"/></svg>Add architect</button></div>
           </div>
 
           <div class="group">
-            <div class="group-head"><svg><use href="#i-chip"/></svg><div><h3>Local model</h3><p>LM Studio or Ollama writes the code. Start it and load one chat model.</p></div></div>
+            <div class="group-head"><svg><use href="#i-chip"/></svg><div><h3>Coder</h3><p>Aider implements the architect’s plan using the model you load in LM Studio or Ollama.</p></div></div>
             <div class="setting">
               <div class="grow"><div class="label">Server address</div><input id="endpoint" class="field mono" placeholder="http://127.0.0.1:1234/v1" spellcheck="false"></div>
               <button class="btn ghost" id="findBtn" title="Look for LM Studio and Ollama on this computer">Find automatically</button>
               <button class="btn" id="detectBtn">Test address</button>
             </div>
-            <div class="setting"><div class="label">Status</div><div id="modelStatus" class="hint">Mock demo · no model connected</div></div>
+            <div class="setting"><div class="label">Status</div><div id="modelStatus" class="hint">Set up the coder for real tasks.</div></div>
           </div>
 
           <div class="group">
@@ -212,6 +221,7 @@
       </section>
     </main>
   </div>
+  <div class="window-resize" hidden></div>
 </div>
 
 <div class="drop" id="drop"><svg><use href="#i-upload"/></svg><b>Drop your note</b><span>Markdown or text. Its checklist becomes the task's steps.</span></div>
@@ -226,7 +236,7 @@
       <datalist id="repoSuggestions"></datalist>
       <button class="btn" data-act="find">Find branches</button>
     </div>
-    <div class="hint" style="margin-top:6px">Public repositories need no sign-in.</div>
+    <div class="hint" style="margin-top:6px">Git can read public repositories without signing in. Pushing requires write access.</div>
     <div class="row links">
       <button class="link" data-act="signin">Private repository? Sign in to GitHub</button>
       <span class="dotsep">·</span>
@@ -248,8 +258,9 @@
     </div>
     <label class="lbl">Start from branch</label>
     <select class="field" name="branch" disabled><option>Find branches first</option></select>
+    <div class="hint">NightShift creates its own branch when a run begins. Name it in Tonight.</div>
     <label class="lbl">Validation command <span class="muted">· optional for the demo</span></label>
-    <input class="field mono" name="validation" placeholder="e.g. pytest -q" spellcheck="false">
+    <input class="field mono" name="validation" placeholder="e.g. python -m pytest -q or npm test" spellcheck="false">
     <label class="approve" data-part="publish"><input type="checkbox" name="publish" checked>
       Push each finished step to GitHub and keep one draft pull request for the night (never merged automatically)</label>
     <div class="notice" data-part="notice"></div>
@@ -270,7 +281,8 @@
       <button class="btn small" data-act="signin">Sign in</button>
       <button class="btn small" data-act="test">Test connection</button>
     </div>
-    <div class="cmd" data-part="cmd" hidden></div>
+    <div class="cmd mono" data-part="cmd" hidden></div>
+    <button class="btn small" data-act="copylogin" hidden>Copy sign-in command</button>
     <div class="notice" data-part="notice">Sign in to the provider, then test the connection.</div>
     <div class="actions">
       <button class="btn ghost" data-act="close">Cancel</button>

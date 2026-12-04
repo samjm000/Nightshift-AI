@@ -97,7 +97,7 @@ class Workspace(unittest.TestCase):
         self.assertEqual(Path(task.worktree, "nightshift-demo.txt").read_text(), "Demo task\n")
         self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
         self.assertEqual(git(self.repo, "rev-parse", task.branch), task.commit_sha)
-        self.assertRegex(task.branch, r"^nightshift/\d{4}-\d{2}-\d{2}$")
+        self.assertRegex(task.branch, r"^nightshift/\d{2}-\d{2}-\d{4}$")
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s", task.branch), "Demo task")
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         out = self.home / "reports"

@@ -39,12 +39,19 @@ def open_login_terminal(command: str) -> bool:
         # A new console window that stays open after sign-in so any message can be read.
         args = ["cmd.exe", "/c", "start", "NightShift sign-in", "cmd.exe", "/k", command]
     elif (distribution := os.environ.get("WSL_DISTRO_NAME")) and shutil.which("wt.exe"):
-        args = ["wt.exe", "wsl.exe", "--distribution", distribution, "--exec", "sh", "-lc", command]
+        # Windows Terminal treats semicolons as separators in its command line.
+        # Pass the shell command in a separate argument and keep terminal errors visible.
+        script = 'if ! sh -c "$1"\nthen\n  printf "\\nSign-in failed. Press Enter to close. "\n  read -r reply\nfi'
+        args = ["wt.exe", "new-tab", "wsl.exe", "--distribution", distribution, "--cd", "~",
+                "--exec", "sh", "-c", script, "nightshift-login", command]
     elif terminal := shutil.which("x-terminal-emulator"):
         args = [terminal, "-e", "sh", "-lc", command]
     else:
         return False
     from .process import own_group
-    subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, **own_group())
+    try:
+        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, **own_group())
+    except OSError:
+        return False
     return True

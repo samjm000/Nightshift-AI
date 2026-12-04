@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -141,7 +142,8 @@ class Api:
             "local": {"endpoint": config.executor.base_url,
                       "model": config.executor.model if config.executor.provider == "aider" else "",
                       "provider": config.executor.provider},
-            "default_branch": date.today().isoformat(),
+            "default_branch": night_branch().removeprefix("nightshift/"),
+            "custom_frame": sys.platform.startswith("linux"),
             "retries": {"attempts": config.execution.max_attempts, "takeover": config.execution.architect_takeover},
             "finale": None if self.process else self.finale(),
             "publishing": ("pull-request" if config.execution.pull_request
@@ -360,6 +362,17 @@ class Api:
     def set_publishing(self, mode: str) -> dict:
         return self.command(["project", "publishing", mode], "Saving")
 
+    def set_validation(self, command: str) -> dict:
+        return self.command(["project", "validation", "--", command], "Saving validation")
+
+    def window_action(self, action: str) -> None:
+        if self.window is not None and action in {"minimize", "maximize", "restore", "destroy"}:
+            getattr(self.window, action)()
+
+    def resize_window(self, width: int, height: int) -> None:
+        if self.window is not None:
+            self.window.resize(max(900, width), max(640, height))
+
     def open_link(self, url: str) -> bool:
         try:
             return open_github_page(url)
@@ -423,9 +436,16 @@ class Api:
         return self.command(["architect", "check", key], f"Testing {ARCHITECT_LABELS.get(key, key)}")
 
     def architect_sign_in(self, key: str) -> dict:
+        format_command = subprocess.list2cmdline if sys.platform == "win32" else shlex.join
         try:
             provider = load(self.config_path).architect.for_provider(key)
-            command = shlex.join(architect_login(provider, self.home))
+            args = architect_login(provider, self.home)
+            executable = shutil.which(provider.executable)
+            if not executable:
+                return {"ok": False, "message": f"Install {ARCHITECT_LABELS[key]} in this environment first.",
+                        "command": format_command(args)}
+            args[2 if key == "grok" else 0] = str(Path(executable).absolute())
+            command = format_command(args)
             opened = open_login_terminal(command)
         except (NightShiftError, OSError) as exc:
             return {"ok": False, "message": str(exc)}

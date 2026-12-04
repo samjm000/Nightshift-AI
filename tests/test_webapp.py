@@ -53,8 +53,14 @@ class WindowBridge(unittest.TestCase):
         self.assertFalse(state["project"]["connected"])
         self.assertEqual(state["tasks"], [])
         self.assertIsNone(state["handover"])
-        self.assertEqual(state["default_branch"], date.today().isoformat())
+        self.assertEqual(state["default_branch"], date.today().strftime("%d-%m-%Y"))
         self.assertFalse(self.api.add_task("Anything")["ok"])
+
+    def test_validation_can_be_edited_without_reconnecting_project(self):
+        self.connect()
+        self.assertTrue(self.api.set_validation("git status --short")["ok"])
+        self.assertFalse(self.api.set_validation("git status && git diff")["ok"])
+        self.assertEqual(self.api.state()["project"]["validation"], "git status --short")
 
     def test_tasks_notes_and_a_night_end_with_a_handover(self):
         self.connect()

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build "Night Shift AI.app" and a drag-to-Applications DMG on an Apple Silicon Mac.
+# Build "Night Shift AI.app" and a drag-to-Applications DMG on an Apple Silicon or Intel Mac.
 #
 #   NIGHTSHIFT_BUILD_PYTHON      Python 3.12+ with pywebview and PyInstaller (default python3)
 #   NIGHTSHIFT_CODESIGN_IDENTITY "Developer ID Application: …" to sign (optional)
@@ -9,8 +9,8 @@
 # separate installs; none of them is bundled.
 set -eu
 
-if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
-    printf 'Build the NightShift application on an Apple Silicon Mac.\n' >&2
+if [ "$(uname -s)" != Darwin ]; then
+    printf 'Build the NightShift application on a Mac.\n' >&2
     exit 1
 fi
 
@@ -18,21 +18,25 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT HUP INT TERM
 python_bin=${NIGHTSHIFT_BUILD_PYTHON:-python3}
+arch=$("$python_bin" -c 'import platform, webview; print(platform.machine())')
+case "$arch" in
+    arm64|x86_64) ;;
+    *) printf 'Unsupported Mac architecture: %s\n' "$arch" >&2; exit 1 ;;
+esac
 identity=${NIGHTSHIFT_CODESIGN_IDENTITY:-}
 profile=${NIGHTSHIFT_NOTARY_PROFILE:-}
 version=$("$python_bin" -c 'import tomllib; print(tomllib.load(open("'"$root"'/pyproject.toml", "rb"))["project"]["version"])')
 name="Night Shift AI"
 output="$root/dist/macos"
 bundle="$output/$name.app"
-archive="$output/NightShift-AI-$version-macOS-arm64.zip"
-dmg="$output/NightShift-AI-$version-macOS-arm64.dmg"
+archive="$output/NightShift-AI-$version-macOS-$arch.zip"
+dmg="$output/NightShift-AI-$version-macOS-$arch.dmg"
 
 if [ -n "$profile" ] && [ -z "$identity" ]; then
     printf 'Notarization requires NIGHTSHIFT_CODESIGN_IDENTITY.\n' >&2
     exit 2
 fi
 
-"$python_bin" -c 'import platform, webview; assert platform.machine() == "arm64"'
 mkdir -p "$output"
 rm -rf "$bundle" "$archive" "$dmg"
 
@@ -46,7 +50,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$build/NightShift.icns"
 
-set -- --noconfirm --onedir --windowed --target-arch arm64 --name "$name" \
+set -- --noconfirm --onedir --windowed --target-arch "$arch" --name "$name" \
     --icon "$build/NightShift.icns" \
     --osx-bundle-identifier io.github.samjm000.nightshift \
     --add-data "$root/LICENSE:." \

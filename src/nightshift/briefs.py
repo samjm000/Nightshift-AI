@@ -61,4 +61,5 @@ def branch_label(value: str) -> str:
 
 def night_branch(name: str = "", today: date | None = None) -> str:
     """One branch per overnight run: nightshift/<name>, or nightshift/<local date>."""
-    return f"nightshift/{branch_label(name) or (today or date.today()).isoformat()}"
+    label = branch_label(name) or (today or date.today()).strftime("%d-%m-%Y")
+    return f"nightshift/{label}"

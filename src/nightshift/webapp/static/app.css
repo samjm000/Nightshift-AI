@@ -37,6 +37,11 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .row { display: flex; gap: 8px; align-items: center; }
 
 .app { display: grid; grid-template-columns: 68px 1fr; grid-template-rows: 54px 1fr; height: 100vh; }
+.app::after { content: ""; position: fixed; inset: 0; border: 1px solid #5d469d; pointer-events: none; z-index: 10; }
+.window-drag { align-self: stretch; min-width: 20px; }
+.window-controls { display: flex; gap: 2px; }
+.window-controls button { font-size: 18px; line-height: 1; }
+.window-resize { position: fixed; right: 0; bottom: 0; width: 12px; height: 12px; z-index: 11; cursor: nwse-resize; touch-action: none; }
 
 /* Rail */
 .rail { background: var(--rail); border-right: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; padding: 12px 0; gap: 4px; }

@@ -16,7 +16,8 @@ def launch(home: Path) -> int:
     api = Api(home)
     window = webview.create_window(
         "NightShift AI", str(STATIC / "index.html"), js_api=api,
-        width=1220, height=820, min_size=(900, 640), background_color="#060c09", text_select=True,
+        width=1220, height=820, min_size=(900, 640), background_color="#211745", text_select=True,
+        frameless=sys.platform.startswith("linux"), easy_drag=False,
     )
     api.window = window
     try:

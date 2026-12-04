@@ -70,6 +70,7 @@ def parser() -> argparse.ArgumentParser:
         help="off: keep it local · push: push the branch · pull-request: push and open a draft pull request")
     project.add_parser("github-install", help="Install GitHub CLI privately for NightShift")
     project.add_parser("github-repos", help="Repositories the signed-in GitHub account can push to, as JSON")
+    project.add_parser("validation", help="Set the project's validation command").add_argument("test")
     branches = project.add_parser("branches", help="List branches in the registered clone as JSON")
     branches.add_argument("--fetch", action="store_true", help="Refresh origin's remote-tracking branches first")
     architect = sub.add_parser("architect").add_subparsers(dest="action", required=True)
@@ -426,6 +427,13 @@ def execute(args: argparse.Namespace) -> int:
             print(f"Deleted local history ({removed} shift records). Queued tasks were kept.")
             return 0
         if args.command == "project":
+            if args.action == "validation":
+                if not config.project.repository:
+                    raise NightShiftError("Connect a project before setting validation.", "configuration")
+                config.validation.commands = [command_args(args.test)]
+                save(config_path, config)
+                print("Validation command saved.")
+                return 0
             if args.action == "publishing":
                 config.execution.auto_push = args.mode != "off"
                 config.execution.pull_request = args.mode == "pull-request"

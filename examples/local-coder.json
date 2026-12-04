@@ -1,0 +1,7 @@
+{
+  "base_url": "http://192.168.4.53:1234",
+  "model": "google/gemma-4-12b",
+  "reasoning": "off",
+  "max_output_tokens": 3072,
+  "timeout_seconds": 120
+}

@@ -58,22 +58,23 @@ disposable project with two checklist items queued for the mock adapters.
    in your browser. Once NightShift confirms the account,
    select **Find branches**. You can also choose a local clone. Set the trusted validation
    command for real runs in the same dialog. [Pinned GitHub CLI release](https://github.com/cli/cli/releases/tag/v2.106.0)
-2. Under **Architects**, select **Add architect**, sign in and test the provider
-   in the dialog, then add it to your list. Drag entries to change their order.
+2. Under **Architect**, select **Add architect**. If your provider CLI is
+   already signed in, select **Test connection**, then **Add architect**.
+   Drag entries to change their order.
 3. Start the local server in LM Studio 0.4 or newer, or Ollama, and load one chat model.
-   Under **Local model**, use **Find automatically**, or **Test address** with the default endpoint
+   Under **Coder**, use **Find automatically**, or **Test address** with the default endpoint
    `http://127.0.0.1:1234/v1`, or LM Studio's private network address (for example
    `http://192.168.1.20:1234/v1`) when it runs on another machine or on Windows
    while NightShift runs in WSL. Public internet addresses are refused. NightShift
-   detects the loaded model and runs a short chat test. A fresh profile uses
-   **Mock** so the demo runs without a model or account. [LM Studio loaded model API](https://lmstudio.ai/docs/developer/rest/list)
+   detects the loaded model and runs a short chat test. **Try the demo** uses
+   simulated agents and needs no model or account. [LM Studio loaded model API](https://lmstudio.ai/docs/developer/rest/list)
 4. In **Tonight's tasks**, type a task and press Enter, or upload or drop a
    UTF-8 `.md`, `.markdown`, or `.txt` note up to 24 KB anywhere on the
    window. Each note creates a task. Top-level bullets, numbered
    items, and unchecked boxes become steps. Checked items stay in the brief
    as context. Prose goes to the architect as a task brief. Select the task to
    see its progress in the live ledger.
-5. Name tonight's branch in the footer, or leave it as today's date, and
+5. Edit tonight's branch name in the footer or use the prefilled local date, and
    click **Start NightShift**. It preflights and works through the list in
    order on that one branch, stopping at the first task that does not
    complete. **Run next task** runs just one. When the run ends, the
@@ -81,7 +82,7 @@ disposable project with two checklist items queued for the mock adapters.
    problems, and where the time went. The **Log** tab shows timings, retries,
    architect handovers, and errors.
 
-All tasks in a run share one overnight branch, `nightshift/<YYYY-MM-DD>` by
+All tasks in a run share one overnight branch, `nightshift/<DD-MM-YYYY>` by
 default or `nightshift/<name>` with `nightshift run --branch-name NAME`. The
 first task starts from the branch selected during setup, and each later task
 starts from the previous task's commit, so fixes can build on each other. Every
@@ -308,6 +309,28 @@ mock executor.
 See [architecture and operational limits](docs/architecture.md),
 [privacy](docs/privacy.md), the [roadmap](docs/roadmap.md) and
 [release notes](docs/release-notes.md).
+
+## Local coder for interactive coding agents
+
+Codex, Claude Code, and Antigravity can call the same Python helper from a
+terminal. The helper uses LM Studio's native chat endpoint and sets reasoning
+to off on each request. It returns code or a suggested patch for the architect
+to review, apply, and test.
+
+Edit `examples/local-coder.json` to use your LM Studio base URL and model ID.
+From the repository root, pass a short coding brief containing the relevant
+code and acceptance criteria:
+
+```sh
+python3 examples/local-coder.py < /path/to/brief.txt
+```
+
+On Windows PowerShell, use `Get-Content -Raw .\brief.txt | python .\examples\local-coder.py`.
+Copy the Python and JSON files together to use them in another checkout, or
+pass `--config /path/to/local-coder.json`. In your agent's project instructions,
+you can ask it to delegate small code edits to this command, then review the
+output and run the project's checks. Under WSL the helper uses Windows
+`curl.exe` when available so the request can follow the Windows LAN route.
 
 ## Benchmarks and history
 
