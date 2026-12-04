@@ -12,10 +12,12 @@ rule set. Release workflow builds and smoke-tests both apps on every push to mai
 `nightshift-*` branch (`packaging/smoke_test.py` runs a mock night through the packaged
 app's own engine, the way the window does).
 
-**Verified**: the Windows app built with PyInstaller and Inno Setup on GitHub's Windows
-runner and passed the smoke test. 93 tests pass on Linux. **Not verified**: the macOS
-build (runner label fixed; rerunning), the Windows unit-test job (still uses POSIX
-stand-ins), a real GUI session on either machine.
+**Verified**: both apps built on GitHub's runners and passed the smoke test (a mock night
+through the packaged app's own engine): the Windows installer and portable zip, and the
+macOS app and DMG on Apple Silicon after re-signing ad hoc once Info.plist is edited
+(release run 47262456579). 93 tests pass on Linux and macOS. **Not verified**: the Windows
+unit-test job (still uses POSIX stand-ins), a real GUI session on either machine, unsigned
+first-launch prompts (Gatekeeper, SmartScreen).
 
 ## 2026-12-03 · Architect takeover
 
