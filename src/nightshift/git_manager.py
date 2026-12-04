@@ -59,7 +59,9 @@ class Git:
         self.home = home
 
     def run(self, cwd: Path, *args: str, output_limit: int = 256_000) -> str:
-        command = ["git", "-c", "core.hooksPath=/dev/null"]
+        # useConfigOnly: macOS Git otherwise invents user@host.local, so identity checks pass and
+        # unattended commits are pushed under an address that isn't the user's.
+        command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "user.useConfigOnly=true"]
         if args[0] in {"clone", "fetch", "push", "remote"} and (gh := find_github_cli(self.home)):
             command.extend(["-c", f"credential.https://github.com.helper=!{shlex.quote(gh)} auth git-credential"])
         result = self.runner.run(

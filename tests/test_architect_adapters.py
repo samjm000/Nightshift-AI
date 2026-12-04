@@ -73,7 +73,7 @@ class NewArchitectAdapters(unittest.TestCase):
     def test_grok_uses_owned_prompt_and_structured_result(self):
         runner = Runner()
         with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory) / "profile"
+            home = Path(directory).resolve() / "profile"
             adapter = GrokArchitect(ArchitectSettings("grok", executable="grok"), runner, home)
             adapter.checked = True
 
@@ -114,7 +114,7 @@ class NewArchitectAdapters(unittest.TestCase):
     def test_provider_error_envelope_is_classified_and_no_plan_accepted(self):
         runner = Runner()
         with tempfile.TemporaryDirectory() as directory:
-            adapter = GrokArchitect(ArchitectSettings("grok", executable="grok"), runner, Path(directory))
+            adapter = GrokArchitect(ArchitectSettings("grok", executable="grok"), runner, Path(directory).resolve())
             adapter.checked = True
             result = ok(["grok"], json.dumps({
                 "type": "result", "subtype": "error", "is_error": True, "errors": ["429 rate limit"],
