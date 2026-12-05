@@ -110,6 +110,7 @@ def parser() -> argparse.ArgumentParser:
     task.add_parser("ledger", help="Read the live task ledger").add_argument("id")
     task.add_parser("retry", help="Requeue blocked or interrupted work").add_argument("id")
     task.add_parser("remove", help="Remove a task that isn't running").add_argument("id")
+    task.add_parser("order", help="Run these waiting tasks in this order").add_argument("ids", nargs="+")
     attach = task.add_parser("attach", help="Attach pictures, videos or text files to a task that hasn't started")
     attach.add_argument("id")
     attach.add_argument("files", nargs="+", type=Path)
@@ -612,8 +613,16 @@ def execute(args: argparse.Namespace) -> int:
                 task = db.edit(args.id, args.description, args.step)
                 write_ledger(home, task)
                 print(task.id)
+            elif args.action == "order":
+                db.reorder(args.ids)
+                print("Queue reordered.")
             elif args.action == "remove":
+                task = db.get(args.id)
                 db.remove(args.id)
+                worktree = home / "worktrees" / task.id
+                if task.worktree and Path(task.worktree) == worktree and worktree.is_dir() and not worktree.is_symlink():
+                    # Its commits stay on the night branch; only the working copy goes.
+                    Git(Runner()).run(Path(task.repository), "worktree", "remove", "--force", "--", str(worktree))
                 (home / "ledgers" / f"{args.id}.md").unlink(missing_ok=True)
                 attachments.remove_all(home, args.id)
                 print(f"Removed {args.id}")

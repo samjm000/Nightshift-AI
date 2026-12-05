@@ -116,11 +116,17 @@ class Supervisor:
         # A requeued task resumes the night it belongs to unless this run names a branch.
         if pending and not self.named_branch and (branch := pending[0].report.get("branch")):
             self.night_branch = branch
-        for task in pending[:limit]:
+        ran = set()
+        while len(completed) < limit:
+            # Read the queue afresh each time, so tasks moved or removed during the night count.
+            task = next((item for item in self.db.list(State.PENDING) if item.id not in ran), None)
+            if task is None:
+                break
             try:
                 self.runner.remaining(60)
             except NightShiftError:
                 break
+            ran.add(task.id)
             completed.append(self.run_task(task))
             if self.stops_night(completed):
                 break

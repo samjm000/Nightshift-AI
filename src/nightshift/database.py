@@ -259,6 +259,19 @@ class Database:
             raise NightShiftError("The task changed while attaching; try again.", "configuration")
         return self.get(task.id)
 
+    def reorder(self, task_ids: list[str]) -> None:
+        """Put waiting tasks in this order. They swap their places in the queue between them, so
+        tasks that have run keep theirs."""
+        with self.connection() as connection:
+            rows = connection.execute(
+                f"SELECT id, created_at FROM tasks WHERE status = ? AND id IN ({','.join('?' * len(task_ids))})",
+                (State.PENDING, *task_ids)).fetchall()
+            if len(rows) != len(set(task_ids)) or len(task_ids) != len(set(task_ids)):
+                raise NightShiftError("Only waiting tasks can be moved; refresh and try again.", "configuration")
+            slots = sorted(row[1] for row in rows)
+            for task_id, created in zip(task_ids, slots):
+                connection.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (created, task_id))
+
     def remove(self, task_id: str) -> None:
         task = self.get(task_id)
         if task.status in ACTIVE or task.checkpoint:

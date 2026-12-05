@@ -591,6 +591,9 @@ class Api:
     def remove_task(self, task_id: str) -> dict:
         return self.command(["task", "remove", task_id], "Removing task")
 
+    def reorder_tasks(self, task_ids: list[str]) -> dict:
+        return self.command(["task", "order", "--", *task_ids], "Reordering tasks") if task_ids else {"ok": True}
+
     def task_details(self, task_id: str) -> dict:
         """The full wording of a queued task, for the Edit dialog."""
         try:

@@ -126,6 +126,23 @@ class WindowBridge(unittest.TestCase):
         self.assertFalse(self.api.edit_task(task_id, "Something else", "")["ok"])
         self.assertTrue(self.api.remove_task(task_id)["ok"])
 
+    def test_waiting_tasks_can_be_reordered_and_any_idle_task_deleted(self):
+        self.connect()
+        ids = [self.api.add_task(title)["message"].strip() for title in ("One", "Two", "Three")]
+        self.assertTrue(self.api.reorder_tasks([ids[2], ids[0], ids[1]])["ok"])
+        self.assertEqual([task["title"] for task in self.api.state()["tasks"]], ["Three", "One", "Two"])
+        self.assertFalse(self.api.reorder_tasks([ids[0], "nope"])["ok"])
+        self.api.start_night("tue")
+        self.wait_for_run()
+        # Ran in the new order, and a task that ran (with its worktree) can still be deleted.
+        self.assertEqual(git(self.repo, "log", "--format=%s", "-3", "nightshift/tue").splitlines(), ["Two", "One", "Three"])
+        worktree = self.home / "worktrees" / ids[0]
+        self.assertTrue(worktree.is_dir())
+        self.assertTrue(self.api.remove_task(ids[0])["ok"])
+        self.assertFalse(worktree.exists())
+        self.assertEqual([task["title"] for task in self.api.state()["tasks"]], ["Three", "Two"])
+        self.assertIn("One", git(self.repo, "log", "--format=%s", "nightshift/tue"))
+
     def test_one_command_at_a_time(self):
         self.connect()
         self.api.lock.acquire()

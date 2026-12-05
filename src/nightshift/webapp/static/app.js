@@ -3,11 +3,13 @@
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const api = (name, ...args) => window.pywebview.api[name](...args);
+const RUNNING = ["planning", "implementing", "validating"];
 
 let state = null;
 let selectedId = "";
 let rendered = {};
 let lastHandover = null;
+let draggedTask = null;
 let sawRun = false;
 let overDismissed = true;
 
@@ -312,6 +314,8 @@ function wireArchitectList(list) {
 }
 
 function renderTasks() {
+  // Redrawing mid-drag would drop the row being dragged; the next refresh catches up.
+  if (draggedTask) return;
   const tasks = state.tasks;
   $("#taskCount").textContent = tasks.length ? String(tasks.length) : "";
   if (!state.selected || !tasks.some(t => t.id === selectedId)) selectedId = state.selected?.id || "";
@@ -325,7 +329,8 @@ function renderTasks() {
         <span class="desc">${escapeHtml(step.description)}</span>${step.commit ? `<code>${step.commit}</code>` : ""}</li>`).join("")}</ul>`
     : "";
   const html = tasks.length ? tasks.map((task, index) => `
-    <div class="task ${task.status}${task.id === selectedId ? " selected" : ""}" data-id="${task.id}">
+    <div class="task ${task.status}${task.id === selectedId ? " selected" : ""}" data-id="${task.id}"${
+      task.status === "pending" ? ' draggable="true" title="Drag to change the order"' : ""}>
       <span class="num">${index + 1}</span>
       <span class="title">${escapeHtml(task.title)}</span>
       <span class="meta">
@@ -334,7 +339,8 @@ function renderTasks() {
         ${task.commit ? `<span title="Commit">${task.commit}</span>` : ""}
         ${task.attachments ? `<span class="clip" title="${task.attachments} attachment${task.attachments > 1 ? "s" : ""}"><svg><use href="#i-clip"/></svg>${task.attachments}</span>` : ""}
         <span class="light ${task.light}">${escapeHtml(task.light_label)}</span>
-        ${task.editable ? `<button class="icon-btn edit-task" data-edit="${task.id}" title="Edit or remove this task"><svg><use href="#i-edit"/></svg></button>` : ""}
+        ${task.editable ? `<button class="icon-btn edit-task" data-edit="${task.id}" title="Edit this task"><svg><use href="#i-edit"/></svg></button>` : ""}
+        ${RUNNING.includes(task.status) ? "" : `<button class="icon-btn remove-task" data-remove-task="${task.id}" title="Delete this task"><svg><use href="#i-trash"/></svg></button>`}
       </span>
     </div>${steps(task)}`).join("")
     // The colour key only matters once a night has started on the list.
@@ -1182,6 +1188,55 @@ function wire() {
     const id = event.target.closest("[data-edit]")?.dataset.edit;
     if (id) { event.stopPropagation(); taskDialog(id); }
   }, true);
+  // Delete any task that isn't running. What it committed stays on the night branch.
+  $("#tasklist").addEventListener("click", event => {
+    const id = event.target.closest("[data-remove-task]")?.dataset.removeTask;
+    if (!id) return;
+    event.stopPropagation();
+    const task = state.tasks.find(item => item.id === id);
+    const kept = task?.commit || task?.done ? " What it already committed stays on the night branch." : "";
+    if (confirm(`Delete “${task?.title || "this task"}”?${kept}`)) act(api("remove_task", id));
+  }, true);
+  // Drag waiting tasks to change the order they run in, even during a night.
+  const list = $("#tasklist");
+  const dropSpot = event => {
+    const target = event.target.closest(".task[draggable=true]");
+    if (!target || target === draggedTask) return null;
+    const box = target.getBoundingClientRect();
+    return {target, after: event.clientY > box.top + box.height / 2};
+  };
+  const clearMarks = () => $$(".task", list).forEach(row => row.classList.remove("over-before", "over-after"));
+  list.addEventListener("dragstart", event => {
+    draggedTask = event.target.closest?.(".task[draggable=true]") || null;
+    if (!draggedTask) return;
+    draggedTask.classList.add("dragging");
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", draggedTask.dataset.id);
+  });
+  list.addEventListener("dragend", () => {
+    draggedTask?.classList.remove("dragging");
+    draggedTask = null;
+    clearMarks();
+    refresh();
+  });
+  list.addEventListener("dragover", event => {
+    if (!draggedTask) return;
+    event.preventDefault();
+    const spot = dropSpot(event);
+    clearMarks();
+    spot?.target.classList.add(spot.after ? "over-after" : "over-before");
+  });
+  list.addEventListener("drop", event => {
+    if (!draggedTask) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const spot = dropSpot(event);
+    const moved = draggedTask.dataset.id;
+    if (!spot) return;
+    const ids = state.tasks.filter(task => task.status === "pending").map(task => task.id).filter(id => id !== moved);
+    ids.splice(ids.indexOf(spot.target.dataset.id) + (spot.after ? 1 : 0), 0, moved);
+    act(api("reorder_tasks", ids));
+  });
   $("#tasklist").addEventListener("dblclick", event => {
     const row = event.target.closest(".task");
     if (row && state.tasks.find(task => task.id === row.dataset.id)?.editable) taskDialog(row.dataset.id);
