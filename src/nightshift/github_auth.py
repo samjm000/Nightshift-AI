@@ -2,6 +2,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import webbrowser
 from pathlib import Path
@@ -120,6 +121,11 @@ def open_github_page(url: str) -> bool:
             **own_group(),
         )
         return True
+    if sys.platform == "darwin":
+        # macOS's own opener: webbrowser goes through an AppleScript, which a packaged app can't
+        # always run, so the button did nothing.
+        return subprocess.run(["/usr/bin/open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30, check=False).returncode == 0
     return webbrowser.open(url)
 
 
