@@ -347,8 +347,10 @@ mock executor.
 - Authentication, usage limits, timeouts and transient service failures hand the
   task, with its ledger, to the next architect in your order. When none is left the
   task is blocked and the batch stops. After resolving a blocker, run
-  `nightshift task retry TASK_ID` to requeue the task with its remaining
-  attempt budget. Use the same command for interrupted work.
+  `nightshift task retry TASK_ID` (or **Retry** in the app) to requeue the task.
+  The stopped run, with its error, moves to the task's **Previous runs**, and the
+  retry starts with a full attempt budget; the architect still sees the earlier
+  attempts in its handover. Use the same command for interrupted work.
 - The next run marks unfinished execution as interrupted and reconciles any
   persisted validated commit checkpoint. Inspect interrupted or failed
   worktrees before continuing. Worktrees are retained for review.

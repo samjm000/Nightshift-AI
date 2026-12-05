@@ -256,7 +256,8 @@ class Supervisor:
         kept = [item["kept_tree"] for item in previous if item.get("kept_tree")]
         if kept:
             untouched = kept[-1]
-        for attempt_number in range(len(previous) + 1, limit + 1):
+        # Earlier runs' attempts stay in the handover, but a retry gets the full number again.
+        for attempt_number in range(len(task.run_attempts) + 1, limit + 1):
             # The local model gets the first attempts; after that the architect writes the change itself.
             takeover = attempt_number > local_limit
             writer = self.takeover_by(task.architect) if takeover else None
@@ -300,13 +301,14 @@ class Supervisor:
                     raise NightShiftError(f"{skipped} None of tonight's architects can take over (only Claude "
                                           f"Code and Codex can edit files).", "attempt_limit")
                 takeover = True
-            used = sum(item.get("by", "").startswith("architect:") for item in task.step_attempts)
+            used = sum(item.get("by", "").startswith("architect:") for item in task.run_attempts)
             if takeover and used >= takeovers:
                 raise NightShiftError(f"{skipped or 'The local model used all its attempts.'} The architect has "
                                       f"already written {used} attempts on this step.", "attempt_limit")
             report = task.report
             attempts = report.setdefault("attempts", [])
-            attempt = {"number": number, "step": task.next_step, "started_at": timestamp(), "plan": asdict(plan),
+            attempt = {"number": number, "step": task.next_step, "run": task.run, "started_at": timestamp(),
+                       "plan": asdict(plan),
                        "by": f"architect:{writer}" if takeover else "local"}
             if skipped:
                 attempt["skipped_local"] = skipped
@@ -423,7 +425,7 @@ class Supervisor:
         task = self.record_assumptions(task, review)
         report = task.report
         left = (self.config.execution.max_attempts + self.config.execution.architect_takeover
-                - len(task.step_attempts))
+                - len(task.run_attempts))
         if review.status in {"implement", "failed"} and left > 0:
             # Passing but unfinished or not right yet: keep the work and plan what's left, rather than
             # throwing away a change that passed its checks.

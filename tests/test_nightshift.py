@@ -818,6 +818,31 @@ class Workspace(unittest.TestCase):
             self.assertEqual(main(["--home", str(self.home), "task", "retry", item.id]), 0)
         self.assertEqual(self.run_one(architect=Unplanned()).status, State.COMPLETED)
 
+    def test_retry_moves_the_last_run_to_history_and_starts_afresh(self):
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["aider"], 1, "", "boom", False, 0)
+
+        self.config.execution.max_attempts, self.config.execution.architect_takeover = 2, 0
+        item = self.add()
+        failed = self.run_one(executor=Broken())
+        self.assertEqual(failed.status, State.FAILED)
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "task", "retry", item.id]), 0)
+        from nightshift.reporting import render_ledger
+        retried = self.db.get(item.id)
+        self.assertNotIn("error", retried.report)
+        self.assertEqual(retried.run_attempts, [])
+        ledger = render_ledger(retried)
+        self.assertNotIn("## Latest attempt", ledger)
+        self.assertIn("## Previous runs", ledger)
+        self.assertIn("Run 1: failed", ledger)
+        # The full number of attempts again, even though the first run used them all.
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual([attempt["run"] for attempt in task.report["attempts"]], [0, 0, 1])
+
     def test_planning_only_lead_hands_the_takeover_to_an_editing_architect(self):
         class Broken(MockExecutor):
             def implement(self, plan, worktree):

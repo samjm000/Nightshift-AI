@@ -68,3 +68,13 @@ class Task:
         step = self.next_step
         return [attempt for attempt in self.report.get("attempts", [])
                 if attempt.get("step") == step]
+
+    @property
+    def run(self) -> int:
+        """How many times the user has retried the task: each retry starts a fresh run."""
+        return len(self.report.get("previous_runs", []))
+
+    @property
+    def run_attempts(self) -> list[dict]:
+        """This run's attempts on the current step; these are what its attempt limits count."""
+        return [attempt for attempt in self.step_attempts if attempt.get("run", 0) == self.run]

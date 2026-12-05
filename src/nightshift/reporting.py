@@ -130,7 +130,7 @@ def render_ledger(task: Task) -> str:
     if guesses := assumption_lines(task):
         lines.extend(["", "## Assumptions made for you", "",
                       "The task was unclear here, so the architect went with its best guess:", "", *guesses])
-    attempts = task.report.get("attempts", [])
+    attempts = [attempt for attempt in task.report.get("attempts", []) if attempt.get("run", 0) == task.run]
     if attempts:
         lines.extend(["", "## Latest attempt", ""])
         attempt = attempts[-1]
@@ -148,6 +148,15 @@ def render_ledger(task: Task) -> str:
             lines.append(f"- {event['time']}: {event['from']} → {event['to']} ({event['reason']})")
     if error := task.report.get("error"):
         lines.extend(["", f"Blocked or interrupted work: {error['kind']} · {error['message'][:1000]}"])
+    if runs := task.report.get("previous_runs"):
+        lines.extend(["", "## Previous runs", "",
+                      "Retried by you. Their attempts are kept for the architect, and this run starts afresh.", ""])
+        for index, run in enumerate(runs, 1):
+            outcomes = ", ".join(run["outcomes"]) or "no attempts"
+            lines.append(f"- Run {index}: {run['status']} at {run['ended_at']} · {run['attempts']} "
+                         f"attempt{'s' * (run['attempts'] != 1)} ({outcomes})")
+            if error := run.get("error"):
+                lines.append(f"  - {error['kind']}: {' '.join(error['message'].split())[:600]}")
     return redact("\n".join(lines)) + "\n"
 
 

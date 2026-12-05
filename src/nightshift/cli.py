@@ -621,13 +621,16 @@ def execute(args: argparse.Namespace) -> int:
                 supervisor.allow(task)
                 if task.status not in {State.BLOCKED, State.FAILED, State.INTERRUPTED} or task.checkpoint:
                     raise NightShiftError(f"Task {task.id} cannot be requeued in state {task.status}.")
-                attempts = task.step_attempts
-                can_resume_review = attempts and attempts[-1].get("validated_tree")
-                if (len(attempts) >= config.execution.max_attempts + config.execution.architect_takeover
-                        and not can_resume_review):
-                    raise NightShiftError("This task used all its attempts. Remove it and add it again as "
-                                          "smaller tasks, or with steps.")
                 report = task.report
+                # The stopped run moves to the task's history, so the retry starts clean with its
+                # full number of attempts; the architect still sees the earlier ones in the handover.
+                ran = [attempt for attempt in report.get("attempts", []) if attempt.get("run", 0) == task.run]
+                report.setdefault("previous_runs", []).append({
+                    "ended_at": task.updated_at, "status": task.status.value, "error": report.get("error"),
+                    "attempts": len(ran), "outcomes": [attempt.get("outcome", "unfinished") for attempt in ran],
+                })
+                for key in ("diff_stat", "patch", "review"):
+                    report.pop(key, None)
                 if error := report.pop("error", None):
                     # Tell the architect the stop was dealt with, so it tries again instead of
                     # re-reading the old failure and blocking on it.
