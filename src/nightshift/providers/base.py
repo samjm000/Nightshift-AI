@@ -39,6 +39,8 @@ class Decision:
     plan: Plan | None = None
     # Smaller steps the architect split the task into; its plan is then for the first.
     steps: list[str] = field(default_factory=list)
+    # Guesses the architect made where the task was unclear, for the user to check in the morning.
+    assumptions: list[str] = field(default_factory=list)
 
 
 class Architect(ABC):

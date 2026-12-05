@@ -87,6 +87,15 @@ def render_overnight(home: Path, tasks: list[Task]) -> str:
     return f"OVERNIGHT BATCHES\n{runs}\n\nTASK ACTIVITY\n{render_activity(tasks)}"
 
 
+def assumption_lines(task: Task, indent: str = "") -> list[str]:
+    """The guesses the architect made where the task was unclear, by step."""
+    lines = []
+    for item in task.report.get("assumptions", []):
+        where = f"Step {item['step']}: " if item.get("step") else ""
+        lines.append(f"{indent}- {where}{' '.join(item['text'].split())}")
+    return lines
+
+
 def render_ledger(task: Task) -> str:
     lines = [
         f"# NightShift ledger · {task.id}",
@@ -118,6 +127,9 @@ def render_ledger(task: Task) -> str:
                 lines.append(f"  - Reviewed by {step['architect']} at {step['completed_at']} ({verification}).")
                 lines.append(f"  - Files: {', '.join(step['files'])}")
                 lines.append(f"  - Review: {' '.join(step['review'].split())[:500]}")
+    if guesses := assumption_lines(task):
+        lines.extend(["", "## Assumptions made for you", "",
+                      "The task was unclear here, so the architect went with its best guess:", "", *guesses])
     attempts = task.report.get("attempts", [])
     if attempts:
         lines.extend(["", "## Latest attempt", ""])
@@ -309,6 +321,12 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
         problems.append(f"- Not started, because the night stopped at the task above: "
                         + "; ".join(" ".join(task.description.split()) for task in waiting[:10]))
     lines.extend(["", "## Problems", "", *(problems or ["None."])])
+    guessed = [(task, lines_) for task in run if (lines_ := assumption_lines(task, "  "))]
+    if guessed:
+        lines.extend(["", "## Assumptions to check", "",
+                      "Where a task was unclear, the architect made its best guess instead of stopping:", ""])
+        for task, items in guessed:
+            lines.extend([f"- **{' '.join(task.description.split())}**", *items])
     lines.extend(["", "## Where the time went", "",
                   "| Task | Total | Architect | Executor | Validation | Tokens/s |", "|---|---|---|---|---|---|"])
     measured = []
@@ -393,5 +411,8 @@ def render_progress(tasks: list[Task], branch: str) -> str:
         for step in step_lights(task, True):
             commit = f" `{step['commit']}`" if step["commit"] else ""
             lines.append(f"  - {LIGHTS[step['light']]} · {step['description']}{commit}")
+        if guesses := assumption_lines(task, "  "):
+            lines.append("  - Assumptions to check:")
+            lines.extend("  " + line for line in guesses)
     lines.extend(["", "Opened as a draft by NightShift AI. Nothing is merged automatically."])
     return redact("\n".join(lines)) + "\n"

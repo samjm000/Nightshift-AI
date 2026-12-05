@@ -214,6 +214,16 @@ A task that can't be finished commits nothing, so the night carries on with the 
 it only stops early for a problem every task would hit (signed out, the model server down,
 a missing tool) or after three failed tasks in a row.
 
+### Unclear tasks get a best guess
+
+Nobody can answer questions at 3am, so the architect doesn't stop to ask. Where a task is
+unclear, or mentions something it can't see (a video, a picture, an earlier conversation), it
+picks the most reasonable reading that fits the project, carries on, and writes down each
+guess. If it blocks anyway, it's asked once more for its best guess. It still stops for things
+a guess can't settle safely: secrets, credentials, payments, deleting data, or anything
+outside the project. Every guess is listed under **Assumptions to check** in the morning
+handover, in the task's ledger and in the pull request.
+
 ### Working with a small local model
 
 NightShift plans around what the local model can handle. Each plan request tells the

@@ -268,6 +268,13 @@ class Supervisor:
             request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
                                    if takeover else feedback, can_split=can_split)
             task, decision = self.ask_architect(task, request)
+            if decision.status == "blocked" and not takeover:
+                # Nobody can answer overnight: once more, asking for a best guess unless a guess can't help.
+                task = self.record_assumptions(task, decision)
+                task, decision = self.ask_architect(task, replace(request, feedback={
+                    **request.feedback, "outcome": "blocked_once", "detail": decision.summary,
+                }))
+            task = self.record_assumptions(task, decision)
             task = self.take_steps(task, decision, can_split)
             plan = self.plan(decision, root, previous_plan)
             too_large = "" if takeover else self.executor.too_large(plan, root)
@@ -276,6 +283,7 @@ class Supervisor:
                 task, decision = self.ask_architect(task, replace(request, feedback={
                     **request.feedback, "outcome": "too_large", "detail": too_large, "plan": asdict(plan),
                 }))
+                task = self.record_assumptions(task, decision)
                 task = self.take_steps(task, decision, can_split)
                 plan = self.plan(decision, root, previous_plan)
                 too_large = self.executor.too_large(plan, root)
@@ -339,6 +347,17 @@ class Supervisor:
                 task = self.update(task, State.PLANNING)
         raise NightShiftError("Attempt limit exhausted; inspect the attempt results.", "attempt_limit")
 
+    def record_assumptions(self, task: Task, decision: Decision) -> Task:
+        """Keep the architect's guesses about an unclear task, for the morning report."""
+        report = task.report
+        kept = report.setdefault("assumptions", [])
+        new = [{"step": task.next_step, "text": text} for text in decision.assumptions
+               if text not in {item["text"] for item in kept}]
+        if not new:
+            return task
+        kept.extend(new)
+        return self.update(task, report=redact(report))
+
     def take_steps(self, task: Task, decision: Decision, can_split: bool) -> Task:
         """Record the steps an architect split a task into; its plan is for the first of them."""
         steps = decision.steps
@@ -397,6 +416,7 @@ class Supervisor:
             **self.feedback(attempt), "patch": redact(patch),
         })
         task, review = self.ask_architect(task, request)
+        task = self.record_assumptions(task, review)
         report = task.report
         if review.status != "completed":
             raise self.decision_error(review, "Architect declined validation results.")

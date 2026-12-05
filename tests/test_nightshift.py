@@ -673,12 +673,51 @@ class Workspace(unittest.TestCase):
         self.assertEqual(edit_args([]), ["--edit-format", "diff"])
         self.assertEqual(edit_args(["--edit-format", "whole"]), ["--edit-format", "whole"])
 
+    def test_an_unclear_task_gets_a_best_guess_the_user_can_check(self):
+        seen = []
+
+        class Unsure(MockArchitect):
+            def decide(self, request):
+                seen.append(request.feedback.get("outcome"))
+                if request.attempt == 1 and request.feedback.get("outcome") is None:
+                    return Decision("blocked", "Which colour should the button be?")
+                decision = super().decide(request)
+                if decision.status == "implement":
+                    return Decision(decision.status, decision.summary, decision.plan,
+                                    assumptions=["The button is the game's accent purple."])
+                return decision
+
+        self.add()
+        task = self.run_one(architect=Unsure())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(seen[:2], [None, "blocked_once"])
+        self.assertEqual(task.report["assumptions"], [{"step": None, "text": "The button is the game's accent purple."}])
+        from nightshift.reporting import render_handover, render_ledger, render_progress
+        self.assertIn("## Assumptions made for you", render_ledger(task))
+        self.assertIn("accent purple", render_handover([task], [], task.branch, task.created_at, task.updated_at))
+        self.assertIn("Assumptions to check", render_progress([task], task.branch))
+
+    def test_a_task_that_cant_be_guessed_is_still_blocked(self):
+        class NeedsSecret(MockArchitect):
+            def decide(self, request):
+                return Decision("blocked", "This needs the payment provider's API key.")
+
+        self.add()
+        later = self.db.add("Later fix", str(self.repo), "main")
+        done = Supervisor(self.db, self.config, self.home, architect=NeedsSecret()).run(2)
+        self.assertEqual(done[0].status, State.BLOCKED)
+        self.assertIn("API key", done[0].report["error"]["message"])
+        # One task blocking doesn't hold up the next.
+        self.assertEqual(done[1].id, later.id)
+
     def test_decisions_with_and_without_steps_parse(self):
         from nightshift.providers.contract import SCHEMA, parse_decision
         plan = {"status": "implement", "summary": "S", "instructions": "I", "files": ["a.py"]}
         self.assertEqual(parse_decision(plan).steps, [])
         self.assertEqual(parse_decision({**plan, "steps": ["One", " ", "Two"]}).steps, ["One", "Two"])
         self.assertIn("steps", SCHEMA["required"])
+        self.assertIn("assumptions", SCHEMA["required"])
+        self.assertEqual(parse_decision({**plan, "steps": [], "assumptions": ["Blue", ""]}).assumptions, ["Blue"])
         with self.assertRaises(ValueError):
             parse_decision({**plan, "steps": "One"})
 
