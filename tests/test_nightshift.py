@@ -304,7 +304,7 @@ class Workspace(unittest.TestCase):
         self.assertEqual(git(self.repo, "show", "nightshift/tonight:nightshift-demo.txt"), "Second fix")
         self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
 
-    def test_unresolved_task_stops_the_night(self):
+    def test_a_failed_task_doesnt_stop_the_night(self):
         class FailsBroken(MockExecutor):
             def implement(self, plan, worktree):
                 if "Broken" in plan.instructions:
@@ -315,11 +315,60 @@ class Workspace(unittest.TestCase):
         self.config.execution.architect_takeover = 0
         self.db.add("Good fix", str(self.repo), "main")
         self.db.add("Broken fix", str(self.repo), "main")
-        later = self.db.add("Later fix", str(self.repo), "main")
+        self.db.add("Later fix", str(self.repo), "main")
         done = Supervisor(self.db, self.config, self.home, executor=FailsBroken()).run(3)
-        self.assertEqual([task.status for task in done], [State.COMPLETED, State.FAILED])
+        self.assertEqual([task.status for task in done], [State.COMPLETED, State.FAILED, State.COMPLETED])
+        # The failed task left nothing behind: the later one built on the good one.
+        self.assertEqual(git(self.repo, "log", "--format=%s", f"main..{done[0].branch}").splitlines(),
+                         ["Later fix", "Good fix"])
+
+    def test_a_problem_every_task_would_hit_stops_the_night(self):
+        class SignedOut(MockArchitect):
+            def decide(self, request):
+                raise NightShiftError("Claude Code is signed out.", "authentication")
+
+        self.db.add("First", str(self.repo), "main")
+        later = self.db.add("Second", str(self.repo), "main")
+        done = Supervisor(self.db, self.config, self.home, architect=SignedOut()).run(3)
+        self.assertEqual(len(done), 1)
         self.assertEqual(self.db.get(later.id).status, State.PENDING)
-        self.assertEqual(git(self.repo, "log", "--format=%s", f"main..{done[0].branch}").splitlines(), ["Good fix"])
+        from nightshift.reporting import render_handover
+        handover = render_handover(done, [self.db.get(later.id)], "nightshift/x", done[0].created_at,
+                                   done[0].updated_at)
+        self.assertIn('stopped at "First"', handover)
+        self.assertIn("Not started, because the night stopped at the task above: Second", handover)
+
+    def test_three_failures_in_a_row_stop_the_night(self):
+        class AlwaysBroken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["mock"], 9, "", "broken", False, 0)
+
+        self.config.validation.commands = []
+        self.config.execution.architect_takeover = 0
+        self.config.execution.max_attempts = 1
+        for name in ("One", "Two", "Three", "Four"):
+            self.db.add(name, str(self.repo), "main")
+        done = Supervisor(self.db, self.config, self.home, executor=AlwaysBroken()).run(4)
+        self.assertEqual(len(done), 3)
+        self.assertEqual(len(self.db.list(State.PENDING)), 1)
+
+    def test_codex_takeover_sees_the_files_and_can_patch_them(self):
+        from nightshift.executors.architect import CodexEditor
+        runner = Runner()
+        editor = CodexEditor(Config().architect.for_provider("codex"), runner)
+        (self.repo / "app.py").write_text("def answer():\n    return 41\n")
+        seen = {}
+
+        def response(argv, cwd, _timeout, **kwargs):
+            seen.update(argv=argv, prompt=kwargs["input_text"])
+            return Result(argv, 0, "Done.", "", False, 1)
+
+        with patch.object(runner, "run", side_effect=response):
+            self.assertTrue(editor.implement(Plan("Fix", "Return 42", ["app.py", "new.py"]), self.repo).ok)
+        self.assertIn("=== app.py ===\ndef answer():\n    return 41", seen["prompt"])
+        self.assertIn("=== new.py (does not exist yet; create it) ===", seen["prompt"])
+        self.assertIn("include_apply_patch_tool=true", seen["argv"])
+        self.assertEqual(seen["argv"][seen["argv"].index("shell_tool") - 1], "--disable")
 
     def test_requeued_task_resumes_its_night_branch(self):
         class OfflineOnce(MockArchitect):
@@ -356,11 +405,12 @@ class Workspace(unittest.TestCase):
         handover = (self.home / "nightshift-reports" / "handover.md").read_text()
         self.assertTrue(handover.startswith("# NightShift over"))
         self.assertIn("Branch: `nightshift/fri`", handover)
-        self.assertIn("0 of 1 task completed, stopped at \"Demo task\"", handover)
+        # A task failing on its own doesn't stop the night: the next one still ran.
+        self.assertIn("Result: 0 of 2 tasks completed\n", handover)
         self.assertIn("tests broke", handover)
-        self.assertIn("Queued fix", handover)
         self.assertIn("| Demo task |", handover)
-        self.assertEqual(self.db.get(queued.id).status, State.PENDING)
+        self.assertIn("| Queued fix |", handover)
+        self.assertEqual(self.db.get(queued.id).status, State.FAILED)
         self.assertEqual(len(list((self.home / "nightshift-reports" / "handovers").iterdir())), 1)
 
     def test_handover_reports_local_model_token_speed(self):

@@ -426,11 +426,12 @@ function showFinale(f) {
   const all = f.total > 0 && f.done === f.total && !f.stopped;
   modal.classList.toggle("tada", all);
   $('[data-part="title"]', modal).textContent = all ? "Tada!" : f.stopped ? "Stopped" : "NightShift over";
-  const stuck = f.tasks.find(task => !task.done && task.status !== "pending");
+  const unfinished = f.tasks.filter(task => !task.done && task.status !== "pending");
   $('[data-part="lead"]', modal).textContent = all
     ? `Everything on the list is done${f.pushed != null ? " and on GitHub" : ""}.`
     : f.stopped ? "You stopped the night. Progress is saved; Retry carries on."
-    : stuck ? `Stopped at “${stuck.title}” so later tasks don't build on a broken change.`
+    : f.stopped_at ? `Stopped at “${f.stopped_at}”: its problem would have stopped every task after it.`
+    : unfinished.length ? `${unfinished.length} task${unfinished.length === 1 ? "" : "s"} didn't finish; the night carried on with the rest.`
     : "Here's how the night went.";
   $('[data-part="stats"]', modal).innerHTML = [
     [`${f.done}/${f.total}`, "tasks done"],

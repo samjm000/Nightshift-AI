@@ -210,6 +210,10 @@ checkboxes or one per line) and each line becomes its own task, in order. Headin
 as "Bugs:" are skipped. Before each step the architect sees the repository's file list
 and the most relevant files (the README first), plans the change, and the local model
 makes it. Tasks run one after another on the night's branch, each building on the last.
+A task that can't be finished commits nothing, so the night carries on with the next one;
+it only stops early for a problem every task would hit (signed out, the model server down,
+a missing tool) or after three failed tasks in a row. If the files a plan needs won't fit
+in the local model's context, or it twice makes no change, the architect writes that step.
 When the night ends the window shows what got done, with the pull request and any badges;
 when everything on the list is done, it says so with a little celebration.
 

@@ -24,6 +24,12 @@ from .tasks import ACTIVE, State, Task
 from .test_runner import validate
 
 
+# Stops that would hit every task, not just this one.
+STOPS_NIGHT = {"authentication", "rate_limit", "dependency", "inference", "configuration", "transient", "runtime",
+               "interrupted"}
+FAILURES_IN_A_ROW = 3
+
+
 class Supervisor:
     def __init__(self, db: Database, config: Config, home: Path, *,
                  architect: Architect | None = None, executor: Executor | None = None,
@@ -114,10 +120,25 @@ class Supervisor:
             except NightShiftError:
                 break
             completed.append(self.run_task(task))
-            # Later tasks build on this one, so the night stops until it is resolved.
-            if completed[-1].status != State.COMPLETED:
+            if self.stops_night(completed):
                 break
         return completed
+
+    @staticmethod
+    def stops_night(run: list[Task]) -> bool:
+        """A task that fails on its own commits nothing, so the next one starts from the last good
+        commit and the night carries on. A problem every task would hit (signed out, the model
+        server down, a missing tool) ends it, and so do three failures in a row: something
+        is wrong that more tasks won't fix."""
+        last = run[-1]
+        if last.status == State.COMPLETED:
+            return False
+        if last.status == State.INTERRUPTED or last.checkpoint:
+            return True
+        if last.report.get("error", {}).get("kind") in STOPS_NIGHT:
+            return True
+        return len(run) >= FAILURES_IN_A_ROW and all(
+            task.status != State.COMPLETED for task in run[-FAILURES_IN_A_ROW:])
 
     def preflight_overnight(self) -> None:
         project = self.config.project

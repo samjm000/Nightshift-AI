@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..config import ArchitectSettings
+from ..errors import NightShiftError
 from ..git_manager import safe_path
 from ..process import Result, Runner, adapter_failure, require_flags
 from ..providers.base import Plan
@@ -44,6 +45,29 @@ def takeover_prompt(plan: Plan, feedback: dict) -> str:
         lines += ["", "The last attempt's editor failed:", (executor.get("stderr") or executor.get("stdout") or "")[-1500:]]
     lines += ["", "When the files are edited, reply with one short sentence describing the change."]
     return "\n".join(lines)
+
+
+# The most file text pasted into a prompt for an editor with no way to read files itself.
+MAX_INLINE = 600_000
+
+
+def with_files(prompt: str, plan: Plan, worktree: Path) -> str:
+    """The prompt followed by the plan's files as they are now, for an editor that can patch
+    files but not read them (Codex with its shell off)."""
+    parts, budget = [], MAX_INLINE
+    for name in plan.files:
+        path = safe_path(worktree, name)
+        if not path.is_file():
+            parts.append(f"=== {name} (does not exist yet; create it) ===")
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if len(text) > budget:
+            parts.append(f"=== {name} (too long to include; leave it unchanged) ===")
+            continue
+        budget -= len(text)
+        parts.append(f"=== {name} ===\n{text}")
+    return (prompt + "\n\nYou can't read files in this session, so here they are as they are now. Edit them "
+            "with apply_patch.\n\n" + "\n\n".join(parts))
 
 
 class ClaudeEditor(Executor):
@@ -80,7 +104,8 @@ class ClaudeEditor(Executor):
 
 
 class CodexEditor(Executor):
-    """Codex in a workspace-write sandbox with its shell tool disabled, editing through apply_patch."""
+    """Codex in a workspace-write sandbox with its shell tool disabled, editing through apply_patch.
+    Without a shell it has no way to read files, so the prompt carries them."""
 
     def __init__(self, settings: ArchitectSettings, runner: Runner):
         self.settings = settings
@@ -96,11 +121,14 @@ class CodexEditor(Executor):
                 self.settings.executable, "exec", "--sandbox", "workspace-write", "--ephemeral",
                 "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--color", "never",
                 "--config", 'web_search="disabled"', "--config", 'approval_policy="never"',
+                # Its own patch tool: without it, edits go through the shell, which is off, and Codex hangs.
+                "--config", "include_apply_patch_tool=true",
                 "--config", f"sqlite_home={json.dumps(str(runtime))}",
                 "--config", f"log_dir={json.dumps(str(runtime))}",
                 *(value for feature in CODEX_DISABLED for value in ("--disable", feature)),
                 *self.settings.args, "-",
-            ], worktree, self.settings.timeout_seconds, input_text=takeover_prompt(plan, self.feedback),
+            ], worktree, self.settings.timeout_seconds,
+                input_text=with_files(takeover_prompt(plan, self.feedback), plan, worktree),
                 env={name: os.environ[name] for name in ("CODEX_HOME",) if name in os.environ})
         if not result.ok:
             error = adapter_failure(result, "Codex")

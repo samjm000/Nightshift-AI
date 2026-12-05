@@ -253,7 +253,8 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
                     ahead: int | None = None, stopped: str = "", published=None) -> str:
     """The end-of-night handover: what was done, what went wrong, and where the time went."""
     done = [task for task in run if task.status == "completed"]
-    blocker = next((task for task in run if task.status != "completed"), None)
+    # The night stopped early only if the last task failed with others still waiting; otherwise it carried on.
+    blocker = run[-1] if run and run[-1].status != "completed" and waiting else None
     span = (datetime.fromisoformat(finished) - datetime.fromisoformat(started)).total_seconds()
     lines = ["# NightShift over", "",
              f"Branch: `{branch}`" + (f" · {ahead} commit{'s' * (ahead != 1)} to review" if ahead is not None else ""),
@@ -305,7 +306,7 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
     if published is not None and published.problem:
         problems.append(f"- **GitHub**: {published.problem} The branch is still on this computer.")
     if waiting and blocker:
-        problems.append(f"- Not started, waiting on the task above: "
+        problems.append(f"- Not started, because the night stopped at the task above: "
                         + "; ".join(" ".join(task.description.split()) for task in waiting[:10]))
     lines.extend(["", "## Problems", "", *(problems or ["None."])])
     lines.extend(["", "## Where the time went", "",

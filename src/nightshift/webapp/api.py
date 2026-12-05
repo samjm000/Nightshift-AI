@@ -629,8 +629,12 @@ class Api:
                 continue
             tasks.append({"title": task.description, "done": task.status == State.COMPLETED,
                           "status": task.status.value})
+        # The night only stops early at a problem every task would hit; then the rest are still queued.
+        stopped_at = (tasks[-1]["title"] if tasks and not tasks[-1]["done"] and self.db.list(State.PENDING)
+                      else "")
         return {
             "id": shift["id"], "stopped": shift["status"] == "stopped", "finished": shift["finished_at"],
+            "stopped_at": stopped_at,
             "tasks": tasks, "done": sum(task["done"] for task in tasks), "total": len(tasks),
             "steps": metrics.get("subtasks", {}), "duration": morning.duration(metrics.get("duration_seconds")),
             "seconds": metrics.get("duration_seconds"),
