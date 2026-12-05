@@ -20,6 +20,8 @@ TRANSITIONS = {
     State.IMPLEMENTING: {State.VALIDATING},
     State.VALIDATING: {State.PLANNING, State.COMPLETED},
     State.BLOCKED: {State.PENDING},
+    # A failed task can be tried again once you've changed something, like a blocked one.
+    State.FAILED: {State.PENDING},
     State.INTERRUPTED: {State.PENDING, State.COMPLETED},
 }
 for state in ACTIVE:

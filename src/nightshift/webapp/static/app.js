@@ -794,7 +794,7 @@ let startNight = null;
 function checkRows(checks) {
   const marks = {ok: "✓", warn: "!", fail: "✗"};
   const fixes = {connect_project: "Connect", github_sign_in: "Sign in to GitHub", detect_model: "Find model",
-    publishing: "Publishing…", architect_sign_in: "Sign in"};
+    publishing: "Publishing…", architect_sign_in: "Sign in", validation: "Change"};
   return checks.map(check => {
     const [fix, key] = check.fix.split(":");
     const label = fixes[fix];
@@ -811,6 +811,7 @@ async function fixCheck(fix) {
   if (action === "connect_project") projectDialog();
   if (action === "github_sign_in") { projectDialog(); setTimeout(() => $('[data-act="signin"]')?.click(), 60); }
   if (action === "detect_model" || action === "publishing") showTab("setup");
+  if (action === "validation") { showTab("setup"); setTimeout(() => $("#setupValidation")?.focus(), 60); }
   if (action === "architect_sign_in") {
     if (key) {
       const result = await api("architect_sign_in", key);

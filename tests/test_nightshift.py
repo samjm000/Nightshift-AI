@@ -493,6 +493,59 @@ class Workspace(unittest.TestCase):
         self.assertNotIn("autonomous", metrics["badges"])
         self.assertIn("comeback", metrics["badges"])
 
+    def test_plan_too_big_for_the_local_model_goes_straight_to_the_architect(self):
+        class SmallContext(MockExecutor):
+            ran = 0
+
+            def too_large(self, plan, worktree):
+                return "The plan's files need about 40,000 tokens of context and the model has 16,384."
+
+            def implement(self, plan, worktree):
+                SmallContext.ran += 1
+                return super().implement(plan, worktree)
+
+        self.add()
+        task = self.run_one(executor=SmallContext(), editors={"mock": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(SmallContext.ran, 0)
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["architect:mock"])
+        self.assertIn("16,384", task.report["attempts"][0]["skipped_local"])
+
+    def test_local_model_that_changes_nothing_twice_hands_over(self):
+        class Idle(MockExecutor):
+            ran = 0
+
+            def implement(self, plan, worktree):
+                Idle.ran += 1
+                return Result(["aider"], 0, "Please provide the content of the files.", "", False, 0)
+
+        self.add()
+        task = self.run_one(executor=Idle(), editors={"mock": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(Idle.ran, 2)
+        self.assertEqual([attempt.get("outcome") for attempt in task.report["attempts"]],
+                         ["no_changes", "no_changes", "passed"])
+        # Nothing to validate when nothing changed.
+        self.assertNotIn("tests", task.report["attempts"][0])
+        self.assertIn("changed nothing", task.report["attempts"][2]["skipped_local"])
+
+    def test_a_failed_task_can_be_retried(self):
+        class Unplanned(MockArchitect):
+            calls = 0
+
+            def decide(self, request):
+                Unplanned.calls += 1
+                if Unplanned.calls == 1:
+                    return Decision("implement", "No files", Plan("No files", "Do it", []))
+                return super().decide(request)
+
+        item = self.add()
+        self.assertEqual(self.run_one(architect=Unplanned()).status, State.FAILED)
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "task", "retry", item.id]), 0)
+        self.assertEqual(self.run_one(architect=Unplanned()).status, State.COMPLETED)
+
     def test_planning_only_lead_hands_the_takeover_to_an_editing_architect(self):
         class Broken(MockExecutor):
             def implement(self, plan, worktree):
@@ -855,6 +908,34 @@ class Workspace(unittest.TestCase):
             self.config.architect.order = ["claude"]
             checks = readiness.check(self.config, self.home)
         self.assertIn("architects", [item.key for item in readiness.blocking(checks)])
+
+    def test_readiness_runs_the_validation_command_on_the_untouched_project(self):
+        from nightshift import readiness
+        runner = Runner()
+        self.config.validation.commands = [[sys.executable, "-c",
+            "import pathlib, sys; sys.exit(pathlib.Path('README.md').read_text() != 'Example\\n')"]]
+        self.assertEqual(readiness.baseline(self.config, self.home, runner)[0], "ok")
+        # A pass is remembered for that commit and command.
+        with patch("nightshift.readiness.validate", side_effect=AssertionError("ran again")):
+            self.assertEqual(readiness.baseline(self.config, self.home, runner)[0], "ok")
+        self.config.validation.commands = [[sys.executable, "-c", "import sys; print('no tests here'); sys.exit(3)"]]
+        state, detail = readiness.baseline(self.config, self.home, runner)
+        self.assertEqual(state, "fail")
+        self.assertIn("before any change (exit 3)", detail)
+        self.assertIn("no tests here", detail)
+        # The project's own checkout is left alone.
+        self.assertEqual(git(self.repo, "worktree", "list").count("\n"), 0)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_readiness_warns_when_the_biggest_file_wont_fit_the_model(self):
+        from nightshift import readiness
+        (self.repo / "main.gd").write_text("x" * 60_000)
+        git(self.repo, "add", "main.gd")
+        git(self.repo, "commit", "-qm", "Big file")
+        warning = readiness.context_warning(self.repo, self.config.executor, 16_384, Runner(), self.home)
+        self.assertIn("main.gd", warning)
+        self.assertIn("at least 49,152", warning)
+        self.assertEqual(readiness.context_warning(self.repo, self.config.executor, 65_536, Runner(), self.home), "")
 
     def test_readiness_proves_push_access_without_changing_github(self):
         from nightshift import readiness

@@ -157,7 +157,7 @@ class Api:
             "tasks": rows,
             "selected": None if chosen is None else {
                 "id": chosen.id, "status": chosen.status.value, "ledger": render_ledger(chosen),
-                "can_retry": chosen.status in {State.BLOCKED, State.INTERRUPTED} and not chosen.checkpoint,
+                "can_retry": chosen.status in {State.BLOCKED, State.FAILED, State.INTERRUPTED} and not chosen.checkpoint,
             },
             "log": render_overnight(self.home, self.db.recent()) if tasks else "",
             "handover": handover_info,

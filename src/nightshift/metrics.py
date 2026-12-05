@@ -9,6 +9,8 @@ from datetime import datetime
 from .reporting import task_tokens
 from .tasks import Task
 
+# Attempts that ended without passing: tests failed, or the model edited nothing.
+FAILED = {"failed", "no_changes"}
 # Why an attempt or task stopped: the model's doing, or the environment's.
 MODEL_KINDS = {"attempt_limit", "protocol", "architect", "permission"}
 ENVIRONMENT_KINDS = {"inference", "dependency", "transient", "timeout", "rate_limit", "authentication",
@@ -61,7 +63,7 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
     code_errors = sum(1 for attempt in local if (result := attempt.get("executor"))
                       and result["returncode"] != 0 and not result["timed_out"])
     executor_timeouts = sum(1 for attempt in attempts if (attempt.get("executor") or {}).get("timed_out"))
-    failed_tests = sum(1 for attempt in attempts if attempt.get("outcome") == "failed"
+    failed_tests = sum(1 for attempt in attempts if attempt.get("outcome") in FAILED
                        and (attempt.get("executor") or {}).get("returncode") == 0)
     # Each stop is in the timeline once, with the error that caused it.
     errors = [event["error"] for task in tasks for event in task.report.get("timeline", []) if event.get("error")]
@@ -79,7 +81,7 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
     validation_seconds = sum(test.get("duration_seconds", 0) for test in tests)
     architect_seconds = sum(call.get("seconds", 0) for call in calls) + takeover_seconds
     retry_seconds = sum(seconds_between(attempt.get("started_at"), attempt.get("finished_at"))
-                        for attempt in attempts if attempt.get("outcome") == "failed")
+                        for attempt in attempts if attempt.get("outcome") in FAILED)
     working = sum(task.report.get("elapsed_seconds", 0) for task in tasks)
     task_seconds = [{"task": task.id, "seconds": round(task.report.get("elapsed_seconds", 0), 1)} for task in tasks]
 
@@ -103,7 +105,7 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
         if unit["done"] and ((index if task.report.get("steps") else None), task.id) not in corrected_units)
     first_pass = sum(1 for unit in done_units if len(unit["attempts"]) == 1
                      and unit["attempts"][0].get("outcome") == "passed")
-    recovered = sum(1 for unit in done_units if any(a.get("outcome") == "failed" for a in unit["attempts"]))
+    recovered = sum(1 for unit in done_units if any(a.get("outcome") in FAILED for a in unit["attempts"]))
     resumed_after_handover = any(task.status == "completed" and task.report.get("handovers") for task in tasks)
 
     metrics = {

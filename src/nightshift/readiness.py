@@ -24,6 +24,8 @@ from .managed_tools import find_github_cli
 from .process import Runner, redact
 from .providers.base import ArchitectRequest
 from .providers.registry import architect_for
+from .test_runner import validate
+from .executors.aider import CHARS_PER_TOKEN, needed_tokens
 
 MIN_FREE_GB = 2
 
@@ -112,9 +114,12 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
             add("project", "Project", "fail", str(exc), "connect_project")
     if (real_architects or config.executor.provider != "mock") and not config.validation.commands:
         add("validation", "Validation command", "fail",
-            "Set the command that checks each change (for example pytest -q).", "connect_project")
+            "Set the command that checks each change (for example pytest -q).", "validation")
     elif config.validation.commands:
-        add("validation", "Validation command", "ok", " ".join(config.validation.commands[0]))
+        # The demo's check expects the demo's change, so only a real night tries it on the untouched project.
+        state, detail = (baseline(config, home, runner) if config.executor.provider != "mock" and project.repository
+                         else ("ok", " ".join(config.validation.commands[0])))
+        add("validation", "Validation command", state, detail, "validation")
 
     # GitHub: signed in, and allowed to push, so the first push at 1am can't be the first time we find out.
     if config.execution.auto_push and project.repository:
@@ -185,6 +190,9 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
             extra = ", ".join(str(value) for value in (details.get("quantization"),
                               details.get("context_window") and f"{details['context_window']:,} context") if value)
             add("model", "Local model", "ok", f"{executor.model} answered" + (f" ({extra})." if extra else "."))
+            if project.repository and (window := details.get("context_window") or executor.context_window):
+                if warning := context_warning(Path(project.repository), executor, int(window), runner, home):
+                    add("context", "Model context", "warn", warning, "detect_model")
         except NightShiftError as exc:
             add("model", "Local model", "fail", str(exc), "detect_model")
         if not shutil.which(executor.executable):
@@ -216,6 +224,79 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
             "local model can't finish will fail. Antigravity and Grok only plan: add Claude Code or Codex "
             "to take over.", "architect_sign_in")
     return checks
+
+
+def baseline(config: Config, home: Path, runner: Runner) -> tuple[str, str]:
+    """Run the validation command on the untouched project. If it already fails there, every
+    attempt tonight fails however good the change is, so find out now. A pass is remembered
+    for that commit and command, so checking again before the start is instant."""
+    project, commands = config.project, config.validation.commands
+    shown = " ".join(commands[0])
+    try:
+        git = Git(runner, home)
+        repo = Path(project.repository)
+        source = (git.resolve_base(repo, project.source_ref) if project.source_ref
+                  else git.base(repo, project.protected_branch))
+    except NightShiftError as exc:
+        return "fail", f"{shown}: couldn't find the project's starting point ({exc})."
+    record = home / "validation-baseline.json"
+    key = {"commit": source, "commands": commands}
+    try:
+        if json.loads(record.read_text(encoding="utf-8")) == key:
+            return "ok", f"{shown} (passes on {source[:7]})."
+    except (OSError, ValueError):
+        pass
+    with TemporaryDirectory(prefix="nightshift-baseline-") as directory:
+        root = Path(directory) / "project"
+        try:
+            git.run(repo, "worktree", "add", "--detach", "--", str(root), source)
+            results = validate(runner, root, commands, config.validation.timeout_seconds)
+        except NightShiftError as exc:
+            return "fail", f"{shown}: couldn't try it on the project ({exc})."
+        finally:
+            try:
+                git.run(repo, "worktree", "remove", "--force", "--", str(root))
+            except NightShiftError:
+                git.run(repo, "worktree", "prune")
+    failed = next((result for result in results if not result.ok), None)
+    if failed is None:
+        try:
+            record.write_text(json.dumps(key), encoding="utf-8")
+        except OSError:
+            pass
+        return "ok", f"{shown} (passes on {source[:7]})."
+    record.unlink(missing_ok=True)
+    reason = (f"timed out after {config.validation.timeout_seconds}s" if failed.timed_out
+              else f"exit {failed.returncode}")
+    tail = " ".join(f"{failed.stderr}\n{failed.stdout}".split())[-300:]
+    return "fail", (f"Fails on the project before any change ({reason}), so every task would fail. "
+                    f"Change it to the command that runs this project's tests. Output: {tail}")
+
+
+def context_warning(repo: Path, executor, window: int, runner: Runner, home: Path) -> str:
+    """A warning when the project's biggest source files won't fit in the local model's context.
+    Servers cut an oversized prompt without saying so: the model then never sees the files."""
+    from .attachments import CODE_TYPES
+    try:
+        names = Git(runner, home).tracked(repo)
+    except NightShiftError:
+        return ""
+    sizes = []
+    for name in names:
+        path = repo / name
+        if Path(name).suffix.lower() in CODE_TYPES and path.is_file() and not path.is_symlink():
+            sizes.append((path.stat().st_size, name))
+    if not sizes:
+        return ""
+    size, name = max(sizes)
+    needed = needed_tokens(executor.args, size, 0)
+    if needed <= window:
+        return ""
+    suggestion = next(value for value in (16_384, 32_768, 49_152, 65_536, 131_072, 262_144, needed)
+                      if value >= needed)
+    return (f"The model has {window:,} tokens of context, but editing {name} (about {size // CHARS_PER_TOKEN:,} "
+            f"tokens) needs about {needed:,}. Plans that touch it will go straight to the architect. Load the "
+            f"model with at least {suggestion:,} context in LM Studio to let it do that work.")
 
 
 def blocking(checks: list[Check]) -> list[Check]:

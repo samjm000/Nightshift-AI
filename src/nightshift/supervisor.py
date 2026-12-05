@@ -223,7 +223,11 @@ class Supervisor:
         if note := task.report.get("requeued"):
             feedback["requeued"] = note
         local_limit = self.config.execution.max_attempts
-        limit = local_limit + self.config.execution.architect_takeover
+        takeovers = self.config.execution.architect_takeover
+        limit = local_limit + takeovers
+        # Local attempts in a row that changed nothing: the model isn't seeing or following the plan.
+        idle = 0
+        untouched = self.git.run(root, "rev-parse", f"{accepted_tree}^{{tree}}").strip()
         for attempt_number in range(len(previous) + 1, limit + 1):
             # The local model gets the first attempts; after that the architect writes the change itself.
             takeover = attempt_number > local_limit
@@ -238,10 +242,25 @@ class Supervisor:
                                    if takeover else feedback)
             task, decision = self.ask_architect(task, request)
             plan = self.plan(decision, root, previous_plan)
+            skipped = "" if takeover else self.executor.too_large(plan, root) or (
+                "The local model changed nothing in its last two attempts." if idle >= 2 else "")
+            if skipped:
+                # Another local attempt would only spend the attempt, so the architect writes this one.
+                writer = self.takeover_by(task.architect)
+                if writer is None:
+                    raise NightShiftError(f"{skipped} None of tonight's architects can take over (only Claude "
+                                          f"Code and Codex can edit files).", "attempt_limit")
+                takeover = True
+            used = sum(item.get("by", "").startswith("architect:") for item in task.step_attempts)
+            if takeover and used >= takeovers:
+                raise NightShiftError(f"{skipped or 'The local model used all its attempts.'} The architect has "
+                                      f"already written {used} attempts on this step.", "attempt_limit")
             report = task.report
             attempts = report.setdefault("attempts", [])
             attempt = {"number": number, "step": task.next_step, "started_at": timestamp(), "plan": asdict(plan),
                        "by": f"architect:{writer}" if takeover else "local"}
+            if skipped:
+                attempt["skipped_local"] = skipped
             attempts.append(attempt)
             report.pop("requeued", None)
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
@@ -259,8 +278,11 @@ class Supervisor:
             task = self.update(task, State.VALIDATING, report=redact(report))
             self.git.guard(task, root)
             tree = self.stage_step(root, set(plan.files), accepted_tree, accepted_paths)
+            # Nothing to check when the step is still untouched: the reply explains why, for the next plan.
+            changed = tree != untouched
+            idle = idle + 1 if result.ok and not changed and not takeover else 0
             passed = False
-            if result.ok:
+            if result.ok and changed:
                 tests = validate(self.runner, root, self.config.validation.commands, self.config.validation.timeout_seconds)
                 attempt["tests"] = [asdict(test) for test in tests]
                 task = self.update(task, report=redact(report))
@@ -268,7 +290,7 @@ class Supervisor:
                 if self.stage_step(root, set(plan.files), accepted_tree, accepted_paths) != tree:
                     raise NightShiftError("Validation changed the proposed files.", "permission")
                 passed = all(test.ok for test in tests)
-            attempt["outcome"] = "passed" if passed else "failed"
+            attempt["outcome"] = "passed" if passed else "failed" if changed or not result.ok else "no_changes"
             attempt["finished_at"] = timestamp()
             if passed:
                 attempt["validated_tree"] = tree
@@ -435,7 +457,7 @@ class Supervisor:
                     report.setdefault("architect_calls", []).append({
                         "architect": connection.name, "phase": task.status.value, "step": request.step,
                         "attempt": request.attempt, "seconds": round(monotonic() - started, 2),
-                        "corrective": request.feedback.get("outcome") == "failed"
+                        "corrective": request.feedback.get("outcome") in {"failed", "no_changes"}
                         and task.status == State.PLANNING,
                         "time": timestamp(),
                     })

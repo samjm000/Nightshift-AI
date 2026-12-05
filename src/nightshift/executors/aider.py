@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from ..config import ExecutorSettings, invalid
 from ..errors import NightShiftError
 from ..git_manager import safe_path
-from ..inference.lmstudio import list_models, server_root
+from ..inference.lmstudio import list_models, model_details, server_root
 from ..process import Result, Runner, adapter_failure, require_flags
 from ..providers.base import Plan
 from .base import Executor
@@ -20,6 +20,16 @@ FIXED_ARGS = [
 ]
 OPTIONS = {"--edit-format", "--encoding"}
 OLLAMA_CONTEXT = 16_384
+# Characters per token in source code: lower than prose, so estimates err on the large side.
+CHARS_PER_TOKEN = 3
+
+
+def needed_tokens(args: list[str], file_bytes: int, instruction_chars: int) -> int:
+    """The context Aider needs: its own prompt, the instructions, the files, and the reply.
+    In whole-file format (Aider's choice for models it doesn't know) the reply repeats each file."""
+    pairs = dict(zip(args[::2], args[1::2]))
+    reply = 1.0 if pairs.get("--edit-format", "whole") == "whole" else 0.3
+    return int(3_000 + instruction_chars / CHARS_PER_TOKEN + file_bytes / CHARS_PER_TOKEN * (1 + reply))
 
 
 class AiderExecutor(Executor):
@@ -59,6 +69,31 @@ class AiderExecutor(Executor):
                              self.runner.remaining(5))
         if self.settings.model not in models:
             raise NightShiftError("Configured model ID is absent from the inference model list.", "inference")
+
+    def context_window(self) -> int:
+        """The loaded context, asked once per night; the configured size where the server won't say."""
+        if not hasattr(self, "_context_window"):
+            details = model_details(self.settings.base_url, self.settings.model,
+                                    os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY"))
+            window = details.get("context_window")
+            self._context_window = int(window) if isinstance(window, (int, float)) and window > 0 else 0
+        return self._context_window or self.settings.context_window or (
+            OLLAMA_CONTEXT if self.settings.server == "ollama" else 0)
+
+    def too_large(self, plan: Plan, worktree: Path) -> str:
+        window = self.context_window()
+        if not window:
+            return ""
+        size = 0
+        for name in plan.files:
+            path = safe_path(worktree, name)
+            if path.is_file():
+                size += path.stat().st_size
+        needed = needed_tokens(self.settings.args, size, len(plan.instructions))
+        if needed <= window:
+            return ""
+        return (f"The plan's {len(plan.files)} files need about {needed:,} tokens of context and "
+                f"{self.settings.model} has {window:,}, so it wouldn't see them.")
 
     def implement(self, plan: Plan, worktree: Path) -> Result:
         for name in (".env", ".aider.model.settings.yml", ".aider.model.metadata.json"):

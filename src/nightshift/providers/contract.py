@@ -32,6 +32,8 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
         "Use the task brief for project requirements and context relevant to the current step. "
         "For planning or failed attempts, return implement with specific file paths and instructions, "
         "or failed/blocked with an explanation. Include every previously edited file in repair scope. "
+        "An outcome of no_changes means the executor edited nothing; its reply says why, often that the "
+        "files didn't reach it, so plan fewer or smaller files. "
         "For a passed outcome, review the supplied results and return completed, failed or blocked. "
         "Never instruct the executor to run commands, access secrets, or edit outside those paths.\n"
         + json.dumps(data)

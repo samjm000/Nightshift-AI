@@ -587,13 +587,14 @@ def execute(args: argparse.Namespace) -> int:
                 supervisor.recover()
                 task = db.get(args.id)
                 supervisor.allow(task)
-                if task.status not in {State.BLOCKED, State.INTERRUPTED} or task.checkpoint:
+                if task.status not in {State.BLOCKED, State.FAILED, State.INTERRUPTED} or task.checkpoint:
                     raise NightShiftError(f"Task {task.id} cannot be requeued in state {task.status}.")
                 attempts = task.step_attempts
                 can_resume_review = attempts and attempts[-1].get("validated_tree")
                 if (len(attempts) >= config.execution.max_attempts + config.execution.architect_takeover
                         and not can_resume_review):
-                    raise NightShiftError("Attempt limit exhausted. Inspect the worktree and task report.")
+                    raise NightShiftError("This task used all its attempts. Remove it and add it again as "
+                                          "smaller tasks, or with steps.")
                 report = task.report
                 if error := report.pop("error", None):
                     # Tell the architect the stop was dealt with, so it tries again instead of
