@@ -6,6 +6,7 @@ state comes from each provider's own status command, and GitHub write access fro
 push that changes nothing.
 """
 import json
+from contextlib import contextmanager
 import os
 import shutil
 from dataclasses import asdict, dataclass
@@ -14,7 +15,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
-from . import hardware, keepawake
+from . import detection, hardware, keepawake
 from .config import ARCHITECT_LABELS, Config
 from .errors import NightShiftError
 from .git_manager import Git
@@ -28,6 +29,8 @@ from .test_runner import validate
 from .executors.aider import CHARS_PER_TOKEN, needed_tokens
 
 MIN_FREE_GB = 2
+# The last validation command that passed on the untouched project, and on which commit.
+BASELINE = "validation-baseline.json"
 
 
 @dataclass
@@ -226,51 +229,90 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
     return checks
 
 
-def baseline(config: Config, home: Path, runner: Runner) -> tuple[str, str]:
-    """Run the validation command on the untouched project. If it already fails there, every
-    attempt tonight fails however good the change is, so find out now. A pass is remembered
-    for that commit and command, so checking again before the start is instant."""
-    project, commands = config.project, config.validation.commands
-    shown = " ".join(commands[0])
-    try:
-        git = Git(runner, home)
-        repo = Path(project.repository)
-        source = (git.resolve_base(repo, project.source_ref) if project.source_ref
-                  else git.base(repo, project.protected_branch))
-    except NightShiftError as exc:
-        return "fail", f"{shown}: couldn't find the project's starting point ({exc})."
-    record = home / "validation-baseline.json"
-    key = {"commit": source, "commands": commands}
-    try:
-        if json.loads(record.read_text(encoding="utf-8")) == key:
-            return "ok", f"{shown} (passes on {source[:7]})."
-    except (OSError, ValueError):
-        pass
+def starting_point(config: Config, git: Git) -> str:
+    project = config.project
+    repo = Path(project.repository)
+    return git.resolve_base(repo, project.source_ref) if project.source_ref else git.base(repo, project.protected_branch)
+
+
+@contextmanager
+def untouched_copy(git: Git, repo: Path, source: str):
+    """A throwaway checkout of the project at its starting point, with its installed packages."""
     with TemporaryDirectory(prefix="nightshift-baseline-") as directory:
         root = Path(directory) / "project"
+        git.run(repo, "worktree", "add", "--detach", "--", str(root), source)
         try:
-            git.run(repo, "worktree", "add", "--detach", "--", str(root), source)
-            results = validate(runner, root, commands, config.validation.timeout_seconds)
-        except NightShiftError as exc:
-            return "fail", f"{shown}: couldn't try it on the project ({exc})."
+            git.link_dependencies(repo, root)
+            yield root
         finally:
             try:
                 git.run(repo, "worktree", "remove", "--force", "--", str(root))
             except NightShiftError:
                 git.run(repo, "worktree", "prune")
+
+
+def remember(home: Path, source: str, commands: list[list[str]]) -> None:
+    try:
+        (home / BASELINE).write_text(json.dumps({"commit": source, "commands": commands}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def failure(result, timeout: int) -> str:
+    reason = f"timed out after {timeout}s" if result.timed_out else f"exit {result.returncode}"
+    return f"{reason}: " + " ".join(f"{result.stderr}\n{result.stdout}".split())[-300:]
+
+
+def baseline(config: Config, home: Path, runner: Runner) -> tuple[str, str]:
+    """Run the validation command on the untouched project. If it already fails there, every
+    attempt tonight fails however good the change is, so find out now. A pass is remembered
+    for that commit and command, so checking again before the start is instant."""
+    commands, timeout = config.validation.commands, config.validation.timeout_seconds
+    shown = " ".join(commands[0])
+    git = Git(runner, home)
+    try:
+        source = starting_point(config, git)
+    except NightShiftError as exc:
+        return "fail", f"{shown}: couldn't find the project's starting point ({exc})."
+    try:
+        if json.loads((home / BASELINE).read_text(encoding="utf-8")) == {"commit": source, "commands": commands}:
+            return "ok", f"{shown} (passes on {source[:7]})."
+    except (OSError, ValueError):
+        pass
+    try:
+        with untouched_copy(git, Path(config.project.repository), source) as root:
+            results = validate(runner, root, commands, timeout)
+    except NightShiftError as exc:
+        return "fail", f"{shown}: couldn't try it on the project ({exc}). Use Detect to find one that works."
     failed = next((result for result in results if not result.ok), None)
     if failed is None:
-        try:
-            record.write_text(json.dumps(key), encoding="utf-8")
-        except OSError:
-            pass
+        remember(home, source, commands)
         return "ok", f"{shown} (passes on {source[:7]})."
-    record.unlink(missing_ok=True)
-    reason = (f"timed out after {config.validation.timeout_seconds}s" if failed.timed_out
-              else f"exit {failed.returncode}")
-    tail = " ".join(f"{failed.stderr}\n{failed.stdout}".split())[-300:]
-    return "fail", (f"Fails on the project before any change ({reason}), so every task would fail. "
-                    f"Change it to the command that runs this project's tests. Output: {tail}")
+    (home / BASELINE).unlink(missing_ok=True)
+    return "fail", (f"Fails on the project before any change, so every task would fail. Use Detect, or "
+                    f"change it to the command that runs this project's tests. {shown}: {failure(failed, timeout)}")
+
+
+def detect(config: Config, home: Path, runner: Runner) -> dict:
+    """Try each likely check on the untouched project and return the first that passes."""
+    git = Git(runner, home)
+    repo = Path(config.project.repository)
+    source = starting_point(config, git)
+    timeout = config.validation.timeout_seconds
+    tried = []
+    with untouched_copy(git, repo, source) as root:
+        for candidate in detection.candidates(root, git.tracked(root), repo):
+            try:
+                results = validate(runner, root, [candidate.command], timeout)
+            except NightShiftError as exc:
+                tried.append({"label": candidate.label, "ok": False, "detail": str(exc)})
+                continue
+            if results[-1].ok:
+                remember(home, source, [candidate.command])
+                return {"found": True, "command": candidate.command, "label": candidate.label,
+                        "kind": candidate.kind, "commit": source[:7], "tried": tried}
+            tried.append({"label": candidate.label, "ok": False, "detail": failure(results[-1], timeout)})
+    return {"found": False, "tried": tried}
 
 
 def context_warning(repo: Path, executor, window: int, runner: Runner, home: Path) -> str:

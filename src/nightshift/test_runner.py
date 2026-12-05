@@ -1,13 +1,128 @@
+import re
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import monotonic
 
+from .errors import NightShiftError
 from .process import Result, Runner
+
+# Validation commands that start with this run a check built into NightShift, the same on every computer.
+BUILTIN = "nightshift:"
+# Test runs that write caches next to the code would look like changes outside the plan.
+QUIET = {"PYTHONDONTWRITEBYTECODE": "1"}
+# Frames a Godot test script gets before it is stopped, if it never quits itself (several seconds).
+GODOT_FRAMES = 1000
+SKIPPED_FOLDERS = {".git", ".venv", "venv", "env", "node_modules", ".godot", "build", "dist", "addons"}
 
 
 def validate(runner: Runner, worktree: Path, commands: list[list[str]], timeout: int) -> list[Result]:
     results = []
     for command in commands:
-        result = runner.run(command, worktree, timeout)
+        if command and command[0].startswith(BUILTIN):
+            result = builtin(command[0].removeprefix(BUILTIN), runner, worktree, timeout)
+        else:
+            result = runner.run(command, worktree, timeout, env=QUIET)
         results.append(result)
         if not result.ok:
             break
     return results
+
+
+def builtin(name: str, runner: Runner, worktree: Path, timeout: int) -> Result:
+    checks = {"python-syntax": python_syntax, "godot-tests": godot_tests, "godot-check": godot_check}
+    if name not in checks:
+        raise NightShiftError(f"Unknown built-in check {BUILTIN}{name}.", "configuration")
+    started = monotonic()
+    ok, output = checks[name](runner, worktree, started + timeout)
+    timed_out = monotonic() - started > timeout
+    return Result([BUILTIN + name], 0 if ok and not timed_out else 1, output, "", timed_out, monotonic() - started)
+
+
+def source_files(worktree: Path, suffix: str) -> list[Path]:
+    return sorted(path for path in worktree.rglob(f"*{suffix}")
+                  if not SKIPPED_FOLDERS & set(path.relative_to(worktree).parts[:-1]) and path.is_file())
+
+
+def python_syntax(runner: Runner, worktree: Path, deadline: float) -> tuple[bool, str]:
+    """Compiles every Python file in memory, so nothing is written next to the code."""
+    errors = []
+    files = source_files(worktree, ".py")
+    for path in files:
+        try:
+            compile(path.read_bytes(), str(path.relative_to(worktree)), "exec")
+        except (SyntaxError, ValueError) as exc:
+            errors.append(f"{path.relative_to(worktree)}: {exc}")
+    if errors:
+        return False, "\n".join(errors)
+    return True, f"All {len(files)} Python files compile."
+
+
+def godot() -> str:
+    for name in ("godot", "godot4", "/Applications/Godot.app/Contents/MacOS/Godot"):
+        if found := shutil.which(name):
+            return found
+    raise NightShiftError("Godot isn't installed or on the PATH (macOS: brew install --cask godot).", "dependency")
+
+
+def godot_run(runner: Runner, worktree: Path, deadline: float, *args: str) -> Result:
+    left = deadline - monotonic()
+    if left <= 0:
+        raise NightShiftError("The Godot check ran out of time.", "timeout")
+    return runner.run([godot(), "--headless", "--path", ".", *args], worktree, left)
+
+
+def godot_import(runner: Runner, worktree: Path, deadline: float) -> None:
+    # A fresh checkout has no imported assets or class list yet; scripts can't load without them.
+    godot_run(runner, worktree, deadline, "--editor", "--import")
+
+
+def script_errors(result: Result) -> list[str]:
+    """Scripts that can't load. Runtime errors are left to each test: projects decide what fails."""
+    text = f"{result.stdout}\n{result.stderr}"
+    return [line.strip() for line in text.splitlines() if re.search(r"Parse Error|Compile Error", line)]
+
+
+def godot_tests(runner: Runner, worktree: Path, deadline: float) -> tuple[bool, str]:
+    """GUT when the project uses it; otherwise each tests/test_*.gd that runs as a SceneTree script
+    and quits with a non-zero code on failure."""
+    godot_import(runner, worktree, deadline)
+    if (worktree / "addons" / "gut" / "gut_cmdln.gd").is_file():
+        args = ["-s", "res://addons/gut/gut_cmdln.gd", "-gexit"]
+        if not (worktree / ".gutconfig.json").is_file():
+            args += ["-gdir=res://test,res://tests", "-ginclude_subdirs"]
+        result = godot_run(runner, worktree, deadline, *args)
+        return result.ok, f"{result.stdout}\n{result.stderr}".strip()[-20_000:]
+    tests = [path for folder in ("tests", "test") for path in sorted((worktree / folder).glob("test_*.gd"))
+             if re.search(r"^extends\s+SceneTree", path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)]
+    if not tests:
+        return False, "No tests/test_*.gd scripts that extend SceneTree."
+    names = [path.relative_to(worktree).as_posix() for path in tests]
+    # Tests that never call quit() end at the frame limit, so a few run side by side.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda name: godot_run(runner, worktree, deadline, "--quit-after", str(GODOT_FRAMES),
+                                                       "--script", f"res://{name}"), names))
+    lines, failed = [], []
+    for name, result in zip(names, results):
+        if result.ok and not script_errors(result):
+            lines.append(f"passed  {name}")
+        else:
+            failed.append(name)
+            output = f"{result.stdout}\n{result.stderr}".strip().splitlines()
+            lines += [f"FAILED  {name}", *output[-20:]]
+    lines.append(f"Failed: {', '.join(failed)}" if failed else f"All {len(tests)} Godot tests passed.")
+    return not failed, "\n".join(lines)
+
+
+def godot_check(runner: Runner, worktree: Path, deadline: float) -> tuple[bool, str]:
+    """Every script parses. Godot exits 0 even on a parse error, so its output decides."""
+    godot_import(runner, worktree, deadline)
+    scripts = source_files(worktree, ".gd")
+    errors = []
+    for path in scripts:
+        name = path.relative_to(worktree).as_posix()
+        if found := script_errors(godot_run(runner, worktree, deadline, "--check-only", "--script", f"res://{name}")):
+            errors += [name, *found[:5]]
+    if errors:
+        return False, "\n".join(errors)
+    return True, f"All {len(scripts)} scripts parse."

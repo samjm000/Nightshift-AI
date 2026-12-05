@@ -383,6 +383,24 @@ class Api:
     def set_validation(self, command: str) -> dict:
         return self.command(["project", "validation", "--", command], "Saving validation")
 
+    def detect_validation(self) -> dict:
+        """Find and save a check that passes on the untouched project."""
+        result = self.command(["project", "detect-validation", "--save"], "Finding how to check this project")
+        lines = result.get("output", "").strip().splitlines()
+        try:
+            found = json.loads(lines[-1])
+        except (IndexError, ValueError):
+            return {"ok": False, "message": result["message"]}
+        tried = "; ".join(f"{item['label']} ({item['detail'][:120]})" for item in found["tried"])
+        if not found["found"]:
+            return {"ok": False, "message": "No check passed on this project"
+                    + (f". Tried: {tried}" if tried else ": no tests or build files found")
+                    + ". Enter the command that runs its tests."}
+        message = f"Found {found['label']}: {shlex.join(found['command'])} passes on {found['commit']}."
+        if found["kind"] == "build":
+            message += " It catches broken code but not wrong behaviour; tests give the night a stronger check."
+        return {"ok": True, "message": message, "command": shlex.join(found["command"])}
+
     def window_action(self, action: str) -> None:
         if self.window is not None and action in {"minimize", "maximize", "restore", "destroy"}:
             getattr(self.window, action)()

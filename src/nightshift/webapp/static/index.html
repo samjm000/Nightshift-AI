@@ -182,6 +182,7 @@
               <div><label class="label" for="setupValidation">Validation command</label><div class="hint">Runs in the task worktree after each change. A failed check blocks the commit.</div></div>
               <div class="row">
                 <input class="field compact mono" id="setupValidation" placeholder="e.g. python -m pytest -q" spellcheck="false">
+                <button class="btn small" id="detectValidationBtn" title="Find a check that passes on this project">Detect</button>
                 <button class="btn small" id="saveValidationBtn">Save</button>
               </div>
             </div>
@@ -274,8 +275,8 @@
       <select class="field" name="branch"></select>
       <div class="hint">NightShift works on its own nightshift/… branch made from this one.</div>
       <label class="lbl">Check each change with</label>
-      <input class="field mono" name="validation" placeholder="e.g. python -m pytest -q or npm test" spellcheck="false">
-      <div class="hint">The command that passes when the code is good, usually your tests. A step is only committed once it passes. Needed for real nights; the demo works without.</div>
+      <input class="field mono" name="validation" placeholder="Leave empty to detect it" spellcheck="false">
+      <div class="hint">The command that passes when the code is good, usually your tests. A step is only committed once it passes. Leave it empty and NightShift finds one that passes on this project.</div>
       <label class="approve" data-part="publish"><input type="checkbox" name="publish" checked>
         Push each finished step to GitHub and keep one draft pull request for the night (never merged automatically)</label>
     </div>

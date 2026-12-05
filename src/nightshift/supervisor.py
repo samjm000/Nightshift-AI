@@ -203,6 +203,7 @@ class Supervisor:
             task = self.update(task, worktree=str(root), base_commit=base, report=report)
         if not root.exists():
             self.git.create(task, root)
+        self.git.link_dependencies(Path(task.repository), root)
         self.git.guard(task, root)
         while task.status == State.PLANNING:
             task = self.execute_step(task, root)

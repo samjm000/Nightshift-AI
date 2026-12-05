@@ -921,8 +921,8 @@ class Workspace(unittest.TestCase):
         self.config.validation.commands = [[sys.executable, "-c", "import sys; print('no tests here'); sys.exit(3)"]]
         state, detail = readiness.baseline(self.config, self.home, runner)
         self.assertEqual(state, "fail")
-        self.assertIn("before any change (exit 3)", detail)
-        self.assertIn("no tests here", detail)
+        self.assertIn("before any change", detail)
+        self.assertIn("exit 3: no tests here", detail)
         # The project's own checkout is left alone.
         self.assertEqual(git(self.repo, "worktree", "list").count("\n"), 0)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")

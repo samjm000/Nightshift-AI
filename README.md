@@ -213,17 +213,36 @@ makes it. Tasks run one after another on the night's branch, each building on th
 When the night ends the window shows what got done, with the pull request and any badges;
 when everything on the list is done, it says so with a little celebration.
 
+## How each change is checked
+
+Leave the validation command empty when you connect a project (or press **Detect** in
+Setup, or run `nightshift project detect-validation --save`) and NightShift finds one: it
+reads the files your tools leave at the top of the project, tries each likely command on
+an untouched copy, and keeps the first that passes. Test suites come first: `npm`/`pnpm`/
+`yarn test`, pytest or unittest (with the project's own `.venv`), `cargo test`, `go test`,
+`swift test`, `dotnet test`, Gradle, Maven, RSpec, PHPUnit, `make test`, and Godot test
+scripts (GUT, or `tests/test_*.gd` scripts that extend `SceneTree` and quit non-zero on
+failure). Where a project has no tests, it falls back to a build or syntax check, such as
+`npm run build`, a TypeScript type check, a Python syntax check or Godot's script check.
+That catches broken code but not wrong behaviour, and the window says so.
+
+Checks named `nightshift:…` are built into NightShift and work the same on every computer.
+Task worktrees borrow the project's installed `node_modules`, so JavaScript tests run
+without reinstalling; the link is never part of a commit.
+
 ## Ready for tonight
 
 Nothing NightShift runs may stop and wait for a person in the middle of the night. Before
 a night starts, **Start NightShift** (or `nightshift ready`) checks, while you are awake:
 
-- the project, its Git name and email, and the validation command;
+- the project, its Git name and email, and that the validation command passes on the
+  untouched project (a command that already fails there would fail every task);
 - GitHub sign-in, and push access, proved with a dry-run push that changes nothing;
 - each architect's sign-in, from the provider's own status command (`nightshift ready
   --live` or **Full check** also sends each one a tiny test request, which surfaces any
   one-time macOS keychain prompt now rather than at 3am);
-- that the local model answers a chat message;
+- that the local model answers a chat message, and has enough context for the project's
+  biggest source file (a plan that won't fit goes straight to the architect instead);
 - that the computer can be kept awake, free disk space and memory.
 
 A signed-out architect is skipped for the night and the next one in your order leads;

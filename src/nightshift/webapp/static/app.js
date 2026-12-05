@@ -142,6 +142,7 @@ function render() {
   }
   validation.disabled = !s.project.connected;
   $("#saveValidationBtn").disabled = !s.project.connected || !validation.value.trim();
+  if (!s.busy) $("#detectValidationBtn").disabled = !s.project.connected;
   if (document.activeElement !== $("#publishing")) $("#publishing").value = s.publishing;
   if (document.activeElement !== $("#attempts")) $("#attempts").value = s.retries.attempts;
   if (document.activeElement !== $("#takeover")) $("#takeover").value = s.retries.takeover;
@@ -699,6 +700,7 @@ function projectDialog() {
         const mode = publish.checked ? "pull-request" : "off";
         if (mode !== state.publishing) await api("set_publishing", mode);
         closeModal(); say("Project connected."); refresh();
+        if (!validation.value.trim()) detectValidation();
       }
       else notice(modal, result.message, "error");
     }
@@ -785,6 +787,20 @@ function architectDialog() {
       buttons.forEach(button => button.disabled = false);
     }
   });
+}
+
+async function detectValidation() {
+  const status = $("#validationStatus");
+  status.textContent = "Finding how to check this project: trying its tests on an untouched copy…";
+  status.className = "notice setting";
+  status.hidden = false;
+  $("#detectValidationBtn").disabled = true;
+  const result = await api("detect_validation");
+  $("#detectValidationBtn").disabled = false;
+  status.textContent = result.message;
+  status.className = `notice setting ${result.ok ? "ok" : "error"}`;
+  say(result.ok ? "Check found." : "Couldn't find a check that passes.", !result.ok);
+  refresh();
 }
 
 /* ---------- ready for tonight ---------- */
@@ -1031,6 +1047,7 @@ function wire() {
     $("#saveValidationBtn").disabled = !validation.value.trim();
     $("#validationStatus").hidden = true;
   });
+  $("#detectValidationBtn").addEventListener("click", detectValidation);
   $("#saveValidationBtn").addEventListener("click", async () => {
     const result = await act(api("set_validation", validation.value));
     const status = $("#validationStatus");

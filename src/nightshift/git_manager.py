@@ -9,6 +9,9 @@ from .managed_tools import find_github_cli
 from .process import Runner, redact
 from .tasks import Task
 
+# Installed packages a worktree borrows from the project: never in Git, too big to copy.
+LINKED = ("node_modules",)
+
 # Nothing NightShift runs may stop and wait for a person: no password, passphrase or
 # credential-manager prompt. A missing credential fails at once and is reported instead.
 NO_PROMPTS = {
@@ -196,8 +199,22 @@ class Git:
             raise NightShiftError("Git path listing exceeds the supported size.", "configuration")
         return list(dict.fromkeys(output.split("\0")[:-1]))
 
+    @staticmethod
+    def link_dependencies(repo: Path, path: Path) -> None:
+        """Point a fresh worktree at the project's installed packages, so its tests can run there.
+        The link is never part of a change: status() leaves it out."""
+        for name in LINKED:
+            source, target = repo / name, path / name
+            if source.is_dir() and not source.is_symlink() and not (target.exists() or target.is_symlink()):
+                try:
+                    target.symlink_to(source, target_is_directory=True)
+                except OSError:
+                    pass  # Windows without symlink rights: the tests show what's missing.
+
     def status(self, path: Path) -> list[str]:
-        output = self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+        links = [f":(exclude,top){name}" for name in LINKED if (path / name).is_symlink()]
+        output = self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
+                          *(["--", ".", *links] if links else []))
         if output and not output.endswith("\0"):
             raise NightShiftError("Changed path listing exceeds the supported size.", "configuration")
         return output.split("\0")[:-1]

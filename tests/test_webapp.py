@@ -62,6 +62,21 @@ class WindowBridge(unittest.TestCase):
         self.assertFalse(self.api.set_validation("git status && git diff")["ok"])
         self.assertEqual(self.api.state()["project"]["validation"], "git status --short")
 
+    def test_detect_finds_and_saves_a_check_that_passes(self):
+        self.connect()
+        result = self.api.detect_validation()
+        self.assertFalse(result["ok"])
+        self.assertIn("no tests or build files", result["message"])
+        (self.repo / "tool.py").write_text("print('hi')\n")
+        subprocess.run(["git", "add", "tool.py"], cwd=self.repo, check=True)
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "Tool"],
+                       cwd=self.repo, check=True)
+        result = self.api.detect_validation()
+        self.assertTrue(result["ok"], result["message"])
+        self.assertIn("Python syntax check", result["message"])
+        self.assertIn("not wrong behaviour", result["message"])
+        self.assertEqual(self.api.state()["project"]["validation"], "nightshift:python-syntax")
+
     def test_tasks_notes_and_a_night_end_with_a_handover(self):
         self.connect()
         added = self.api.add_task("Fix the login bug")
