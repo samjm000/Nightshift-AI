@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -75,16 +76,26 @@ def file_budget(args: list[str], window: int, timeout: int = 0) -> int:
     return max(0, int(min(by_context, by_time)))
 
 
-def shown_names(worktree: Path, names: list[str]) -> str:
+def shown_names(worktree: Path, names: list[str]) -> dict[str, str]:
     """Without Git, Aider names files relative to the folder they share, so a plan whose files are
-    all in scripts/arena/ shows main.gd, and the model can't match it to scripts/arena/main.gd in
-    the instructions. Say which is which."""
+    all in scripts/arena/ shows main.gd. Each planned path with the name Aider shows for it, or
+    nothing when they're the same."""
     paths = [(worktree / name).resolve() for name in names]
-    root = paths[0].parent if len(paths) == 1 else Path(os.path.commonpath(paths))
-    if not paths or root == worktree.resolve():
-        return ""
-    pairs = [f"{name} is the file you have as {path.relative_to(root).as_posix()}" for name, path in zip(names, paths)]
-    return "In these instructions, " + "; ".join(pairs) + ".\n"
+    root = paths[0].parent if len(paths) == 1 else Path(os.path.commonpath(paths)) if paths else None
+    if root is None or root == worktree.resolve():
+        return {}
+    return {name: path.relative_to(root).as_posix() for name, path in zip(names, paths)}
+
+
+def aider_message(worktree: Path, names: list[str], instructions: str) -> str:
+    """The plan in the names Aider shows. A model told to edit scripts/arena/main.gd while Aider
+    shows main.gd writes its edit to scripts/arena/scripts/arena/main.gd, a new file, so every
+    planned path in the instructions becomes the name Aider shows."""
+    shown = shown_names(worktree, names)
+    for name in sorted(shown, key=len, reverse=True):
+        instructions = re.sub(rf"(?<![\w./-]){re.escape(name)}(?![\w/-]|\.\w)", shown[name], instructions)
+    note = f"Name files in your edits exactly as: {', '.join(shown.values())}.\n" if shown else ""
+    return "Edit only the explicitly provided files. Do not run commands.\n" + note + instructions
 
 
 class AiderExecutor(Executor):
@@ -189,8 +200,7 @@ class AiderExecutor(Executor):
                 self.settings.executable, *FIXED_ARGS, "--config", str(config), *edit_args(self.settings.args),
                 *extra_args, "--model", self.model_name(),
                 "--openai-api-base", self.settings.base_url, "--message",
-                "Edit only the explicitly provided files. Do not run commands.\n"
-                + shown_names(worktree, plan.files) + plan.instructions,
+                aider_message(worktree, plan.files, plan.instructions),
                 "--", *files,
             ], worktree, self.settings.timeout_seconds, env=environment)
         if not result.ok:

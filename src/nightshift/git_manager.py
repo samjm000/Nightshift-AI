@@ -222,6 +222,17 @@ class Git:
     def changed_paths(self, path: Path) -> set[str]:
         return {record[3:] for record in self.status(path)}
 
+    def untracked(self, path: Path) -> set[str]:
+        return {record[3:] for record in self.status(path) if record.startswith("??")}
+
+    def remove_new(self, path: Path, before: set[str]) -> list[str]:
+        """Delete untracked files that appeared since `before`: what running the checks left behind,
+        such as the .uid files Godot writes for new scripts, which aren't part of the change."""
+        removed = sorted(self.untracked(path) - before)
+        for name in removed:
+            safe_path(path, name).unlink(missing_ok=True)
+        return removed
+
     def stage(self, path: Path, allowed: set[str], *, editable: set[str] | None = None) -> str:
         records = self.status(path)
         changed = {record[3:] for record in records}

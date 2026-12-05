@@ -334,7 +334,9 @@ class Supervisor:
             idle = idle + 1 if not takeover and (result.timed_out or (result.ok and not changed)) else 0
             passed = False
             if result.ok and changed:
+                before = self.git.untracked(root)
                 tests = validate(self.runner, root, self.config.validation.commands, self.config.validation.timeout_seconds)
+                self.git.remove_new(root, before)
                 attempt["tests"] = [asdict(test) for test in tests]
                 task = self.update(task, report=redact(report))
                 self.git.guard(task, root)

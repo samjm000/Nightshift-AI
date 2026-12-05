@@ -663,13 +663,17 @@ class Workspace(unittest.TestCase):
             self.assertIsNone(readiness.split_suggestion(self.config, self.home, Runner()))
 
     def test_aider_is_told_which_file_is_which_and_edits_by_search_and_replace(self):
-        from nightshift.executors.aider import edit_args, shown_names
+        from nightshift.executors.aider import aider_message, edit_args, shown_names
         (self.repo / "scripts" / "arena").mkdir(parents=True)
-        self.assertEqual(shown_names(self.repo, ["scripts/arena/main.gd"]),
-                         "In these instructions, scripts/arena/main.gd is the file you have as main.gd.\n")
-        self.assertIn("scripts/arena/a.gd is the file you have as arena/a.gd",
-                      shown_names(self.repo, ["scripts/arena/a.gd", "scripts/b.gd"]))
-        self.assertEqual(shown_names(self.repo, ["scripts/a.gd", "tests/b.gd"]), "")
+        self.assertEqual(shown_names(self.repo, ["scripts/arena/main.gd"]), {"scripts/arena/main.gd": "main.gd"})
+        self.assertEqual(shown_names(self.repo, ["scripts/arena/a.gd", "scripts/b.gd"]),
+                         {"scripts/arena/a.gd": "arena/a.gd", "scripts/b.gd": "b.gd"})
+        self.assertEqual(shown_names(self.repo, ["scripts/a.gd", "tests/b.gd"]), {})
+        message = aider_message(self.repo, ["scripts/arena/main.gd"],
+                                "Edit only scripts/arena/main.gd. Keep `scripts/arena/main.gd.uid` and res://scripts/arena/main.gd.")
+        self.assertIn("Edit only main.gd. Keep `scripts/arena/main.gd.uid`", message)
+        self.assertIn("res://scripts/arena/main.gd", message)
+        self.assertIn("Name files in your edits exactly as: main.gd.", message)
         self.assertEqual(edit_args([]), ["--edit-format", "diff"])
         self.assertEqual(edit_args(["--edit-format", "whole"]), ["--edit-format", "whole"])
 
@@ -800,6 +804,15 @@ class Workspace(unittest.TestCase):
         self.assertEqual([attempt["outcome"] for attempt in attempts], ["incomplete", "passed"])
         self.assertIn("map isn't interactive", attempts[0]["review"])
         self.assertTrue(task.commit_sha)
+
+    def test_files_the_checks_leave_behind_are_not_part_of_the_change(self):
+        # Godot writes a .uid file beside each new script the first time it runs it.
+        self.config.validation.commands = [[sys.executable, "-c",
+                                            "import pathlib; pathlib.Path('nightshift-demo.txt.uid').write_text('uid')"]]
+        self.add()
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertNotIn("nightshift-demo.txt.uid", git(self.repo, "ls-tree", "-r", "--name-only", task.commit_sha))
 
     def test_a_failed_task_can_be_retried(self):
         class Unplanned(MockArchitect):
