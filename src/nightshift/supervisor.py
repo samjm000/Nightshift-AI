@@ -470,7 +470,9 @@ class Supervisor:
             safe_path(root, name)
             if not shareable(name):
                 raise NightShiftError(f"Restricted plan path: {name!r}", "permission")
-        if previous and set(previous.files) - set(plan.files):
+        # A repair plan may narrow the change, but not drop a file an earlier attempt left edited:
+        # those edits would sit outside the plan. Untouched files can go.
+        if previous and (set(previous.files) - set(plan.files)) & self.git.changed_paths(root):
             raise NightShiftError("Repair plan omitted a prior planned path.", "protocol")
         return plan
 

@@ -196,11 +196,17 @@ class Git:
             raise NightShiftError("Git path listing exceeds the supported size.", "configuration")
         return list(dict.fromkeys(output.split("\0")[:-1]))
 
-    def stage(self, path: Path, allowed: set[str], *, editable: set[str] | None = None) -> str:
+    def status(self, path: Path) -> list[str]:
         output = self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
         if output and not output.endswith("\0"):
             raise NightShiftError("Changed path listing exceeds the supported size.", "configuration")
-        records = output.split("\0")[:-1]
+        return output.split("\0")[:-1]
+
+    def changed_paths(self, path: Path) -> set[str]:
+        return {record[3:] for record in self.status(path)}
+
+    def stage(self, path: Path, allowed: set[str], *, editable: set[str] | None = None) -> str:
+        records = self.status(path)
         changed = {record[3:] for record in records}
         if changed - allowed:
             raise NightShiftError(f"Changes outside planned files: {sorted(changed - allowed)}", "permission")

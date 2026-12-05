@@ -571,6 +571,34 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.COMPLETED)
         self.assertEqual(task.attempts, 2)
 
+    def test_repair_plan_can_drop_files_only_while_they_are_untouched(self):
+        class Narrowing(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if decision.plan and request.attempt == 1:
+                    decision.plan.files.append("notes.txt")
+                return decision
+
+        class FirstAttemptFails(MockExecutor):
+            calls, touch = 0, False
+
+            def implement(self, plan, worktree):
+                self.calls += 1
+                if self.calls == 1:
+                    if self.touch:
+                        (worktree / "notes.txt").write_text("draft\n")
+                    return Result(["mock"], 1, "", "", False, 0)
+                return super().implement(plan, worktree)
+
+        self.add()
+        self.assertEqual(self.run_one(architect=Narrowing(), executor=FirstAttemptFails()).status, State.COMPLETED)
+        self.add()
+        editor = FirstAttemptFails()
+        editor.touch = True
+        task = self.run_one(architect=Narrowing(), executor=editor)
+        self.assertEqual((task.status, task.report["error"]["message"]),
+                         (State.FAILED, "Repair plan omitted a prior planned path."))
+
     def test_recovery_detects_commit_made_before_db_write(self):
         self.add()
         real_commit = Git.commit
