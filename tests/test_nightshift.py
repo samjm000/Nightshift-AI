@@ -585,6 +585,27 @@ class Workspace(unittest.TestCase):
         self.assertEqual(seen[0], (None, True))
         self.assertTrue(all(not can_split for _, can_split in seen[1:]))
 
+    def test_a_step_the_code_already_does_is_marked_done_without_a_change(self):
+        class AlreadyDone(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if request.can_split:
+                    return Decision(decision.status, decision.summary, decision.plan,
+                                    ["Add the walk map", "Show damage numbers", "Use it for the player"])
+                if request.step == 2 and not request.feedback:
+                    return Decision("completed", "hit_feedback.gd already shows them.", None)
+                return decision
+
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(architect=AlreadyDone())
+        self.assertEqual(task.status, State.COMPLETED)
+        steps = task.report["steps"]
+        self.assertTrue(steps[1]["unchanged"])
+        self.assertIsNone(steps[1]["commit"])
+        self.assertTrue(steps[0]["commit"] and steps[2]["commit"])
+        self.assertEqual([attempt["step"] for attempt in task.report["attempts"]], [1, 3])
+
     def test_plan_too_big_for_the_local_model_is_replanned_first(self):
         class Fitting(MockArchitect):
             def decide(self, request):

@@ -315,6 +315,9 @@ class Supervisor:
                 }))
             task = self.record_assumptions(task, decision)
             task = self.take_steps(task, decision, can_split)
+            if decision.status == "completed" and task.next_step is not None and not self.git.changed_paths(root):
+                # The architect found this step already done by the code as it is: nothing to change.
+                return self.skip_step(task, root, decision)
             plan = self.plan(decision, root, previous_plan, accepted_tree)
             too_large = "" if takeover else self.executor.too_large(plan, root)
             if too_large:
@@ -503,6 +506,19 @@ class Supervisor:
         # The checkpoint lets a restart finish the commit (and push) without redoing the work.
         checkpoint = {"tree": tree, "auto_commit": auto_commit, "step": step}
         task = self.update(task, checkpoint=checkpoint, report=redact(report))
+        return self.finish(task, root)
+
+    def skip_step(self, task: Task, root: Path, decision: Decision) -> Task:
+        """Mark a step the code already satisfies as done, with no change and no commit."""
+        report = task.report
+        step = task.next_step
+        tree = self.git.run(root, "write-tree").strip()
+        report["steps"][step - 1].update(
+            completed_at=timestamp(), architect=task.architect, files=[], tree=tree,
+            review=decision.summary, unchanged=True,
+        )
+        checkpoint = {"tree": tree, "auto_commit": self.config.execution.auto_commit, "step": step}
+        task = self.update(task, State.VALIDATING, checkpoint=checkpoint, report=redact(report))
         return self.finish(task, root)
 
     def finish(self, task: Task, root: Path) -> Task:
