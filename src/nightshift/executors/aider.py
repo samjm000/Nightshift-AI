@@ -15,6 +15,9 @@ FIXED_ARGS = [
     "--no-git", "--no-auto-commits", "--no-dirty-commits", "--yes-always", "--no-auto-lint",
     "--no-auto-test", "--no-suggest-shell-commands", "--no-detect-urls", "--no-analytics",
     "--no-check-update", "--no-gui", "--no-watch-files",
+    # Each run has a fresh home folder, so Aider would show its release notes, and --yes-always
+    # accepts its offers to open documentation pages: both open a browser window every attempt.
+    "--no-show-release-notes", "--no-show-model-warnings",
     "--map-tokens", "0", "--env-file", os.devnull,
     "--input-history-file", os.devnull, "--chat-history-file", os.devnull,
 ]
@@ -177,6 +180,9 @@ class AiderExecutor(Executor):
                 "OPENAI_API_KEY": api_key or "local", "HOME": directory, "XDG_CONFIG_HOME": directory,
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             }
+            if os.name != "nt":
+                # Any page Aider still tries to open goes to a command that does nothing.
+                environment["BROWSER"] = "true"
             if self.settings.server == "ollama":
                 environment["OLLAMA_API_BASE"] = server_root(self.settings.base_url)
             result = self.runner.run([
