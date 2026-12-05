@@ -827,6 +827,38 @@ class Workspace(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", branch), retried.commit_sha)
         self.assertEqual(git(self.repo, "rev-parse", f"{retried.commit_sha}^"), done.commit_sha)
 
+    def test_a_takeover_sees_files_as_they_were_before_the_step(self):
+        class Plans(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if decision.status == "implement":
+                    return Decision("implement", "Edit the readme", Plan("Edit", "Demo task", ["README.md"]))
+                return decision
+
+        class Damaging(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / "README.md").write_text("mangled\n")
+                return Result(["aider"], 0, "", "", False, 0)
+
+        seen = {}
+
+        class Watching(MockExecutor):
+            def implement(self, plan, worktree):
+                seen.update(self.feedback.get("originals", {}))
+                (worktree / "README.md").write_text("Example\nDemo task\n")
+                return Result(["mock"], 0, "", "", False, 0)
+
+        self.config.execution.max_attempts = 1
+        self.config.validation.commands = [[sys.executable, "-c",
+                                            "from pathlib import Path; assert 'Demo' in Path('README.md').read_text()"]]
+        self.add()
+        task = self.run_one(architect=Plans(), executor=Damaging(), editors={"mock": Watching()})
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual(seen, {"README.md": "Example\n"})
+        from nightshift.executors.architect import takeover_prompt
+        self.assertIn("=== README.md (original) ===\nExample", takeover_prompt(Plan("s", "i", ["README.md"]),
+                                                                              {"originals": seen}))
+
     def test_files_the_checks_leave_behind_are_not_part_of_the_change(self):
         # Godot writes a .uid file beside each new script the first time it runs it.
         self.config.validation.commands = [[sys.executable, "-c",

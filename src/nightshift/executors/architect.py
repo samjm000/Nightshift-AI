@@ -43,6 +43,10 @@ def takeover_prompt(plan: Plan, feedback: dict) -> str:
             lines.append(f"$ {' '.join(test.get('argv', []))} (exit {test.get('returncode')})\n{output}")
     elif (executor := feedback.get("executor")) and executor.get("returncode"):
         lines += ["", "The last attempt's editor failed:", (executor.get("stderr") or executor.get("stdout") or "")[-1500:]]
+    if originals := feedback.get("originals"):
+        lines += ["", "Earlier attempts on this step changed these files. Here they are as they were before "
+                  "those attempts, so you can put back anything an attempt removed or broke:"]
+        lines += [f"=== {name} (original) ===\n{text}" for name, text in originals.items()]
     lines += ["", "When the files are edited, reply with one short sentence describing the change."]
     return "\n".join(lines)
 

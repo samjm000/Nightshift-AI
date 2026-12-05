@@ -28,6 +28,8 @@ from .test_runner import validate
 STOPS_NIGHT = {"authentication", "rate_limit", "dependency", "inference", "configuration", "transient", "runtime",
                "interrupted"}
 FAILURES_IN_A_ROW = 3
+# The most original file text shown to a takeover editor.
+ORIGINALS_LIMIT = 300_000
 # The most steps an architect may split one task into.
 MAX_SPLIT = 8
 
@@ -349,7 +351,7 @@ class Supervisor:
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
             if takeover:
                 editor = self.editor(writer)
-                editor.feedback = feedback
+                editor.feedback = {**feedback, "originals": self.originals(root, plan, accepted_tree)}
                 result = editor.implement(plan, root)
             else:
                 result = self.executor.implement(plan, root)
@@ -386,6 +388,24 @@ class Supervisor:
             if attempt_number < limit:
                 task = self.update(task, State.PLANNING)
         raise NightShiftError("Attempt limit exhausted; inspect the attempt results.", "attempt_limit")
+
+    def originals(self, root: Path, plan: Plan, accepted_tree: str) -> dict[str, str]:
+        """The plan's files as they were before this step's attempts, where those attempts changed
+        them: a takeover editor can only see the files as the local model left them, so without
+        these it can't put back what an attempt deleted."""
+        kept, budget = {}, ORIGINALS_LIMIT
+        for name in plan.files:
+            try:
+                text = self.git.run(root, "show", f"{accepted_tree}:{name}", output_limit=budget + 1)
+            except NightShiftError:
+                continue  # new in this step
+            path = root / name
+            current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+            if text == current or len(text) > budget:
+                continue
+            kept[name] = text
+            budget -= len(text)
+        return kept
 
     def record_assumptions(self, task: Task, decision: Decision) -> Task:
         """Keep the architect's guesses about an unclear task, for the morning report."""
