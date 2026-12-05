@@ -739,6 +739,68 @@ class Workspace(unittest.TestCase):
         self.assertNotIn("tests", task.report["attempts"][0])
         self.assertIn("changed nothing", task.report["attempts"][2]["skipped_local"])
 
+    def test_local_model_that_times_out_twice_hands_over(self):
+        class Slow(MockExecutor):
+            ran = 0
+
+            def implement(self, plan, worktree):
+                Slow.ran += 1
+                return Result(["aider"], -9, "", "", True, 900)
+
+        self.add()
+        task = self.run_one(executor=Slow(), editors={"mock": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(Slow.ran, 2)
+        self.assertIn("ran out of time", task.report["attempts"][2]["skipped_local"])
+
+    def test_takeover_plan_that_blocks_gets_a_second_ask(self):
+        seen = []
+
+        class ReadOnly(MockArchitect):
+            def decide(self, request):
+                seen.append(request.feedback.get("outcome"))
+                if request.feedback.get("takeover") and request.feedback.get("outcome") != "blocked_once":
+                    return Decision("blocked", "This session has a read-only workspace.")
+                return super().decide(request)
+
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["aider"], 1, "", "boom", False, 0)
+
+        self.config.execution.max_attempts = 1
+        self.add()
+        task = self.run_one(architect=ReadOnly(), executor=Broken(), editors={"mock": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertIn("blocked_once", seen)
+
+    def test_a_passing_but_unfinished_change_is_kept_and_continued(self):
+        reviews = []
+
+        class Partial(MockArchitect):
+            def decide(self, request):
+                if request.feedback.get("outcome") == "passed":
+                    reviews.append(request.feedback.get("review"))
+                    if len(reviews) == 1:
+                        return Decision("failed", "The star is there but the map isn't interactive yet.")
+                return super().decide(request)
+
+        class Adding(MockExecutor):
+            ran = 0
+
+            def implement(self, plan, worktree):
+                Adding.ran += 1
+                (worktree / "nightshift-demo.txt").write_text("Demo task\n" * Adding.ran)
+                return Result(["mock"], 0, "", "", False, 0)
+
+        self.config.validation.commands = [[sys.executable, "-c", "import pathlib; pathlib.Path('nightshift-demo.txt').read_text()"]]
+        self.add()
+        task = self.run_one(architect=Partial(), executor=Adding())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        attempts = task.report["attempts"]
+        self.assertEqual([attempt["outcome"] for attempt in attempts], ["incomplete", "passed"])
+        self.assertIn("map isn't interactive", attempts[0]["review"])
+        self.assertTrue(task.commit_sha)
+
     def test_a_failed_task_can_be_retried(self):
         class Unplanned(MockArchitect):
             calls = 0

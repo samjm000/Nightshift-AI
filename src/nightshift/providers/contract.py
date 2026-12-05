@@ -58,8 +58,15 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
         "didn't reach it, so plan fewer or smaller files. An outcome of too_large means the last plan didn't "
         "fit the local model. An outcome of blocked_once means your last answer blocked: unless the block "
         "is for a reason a guess can't fix, plan your best guess this time and list it in assumptions. "
-        "When feedback says takeover, you are writing the change yourself. "
-        "For a passed outcome, review the supplied results and return completed, failed or blocked. "
+        "An outcome of incomplete means the last change passed its checks but your review found it "
+        "unfinished or not right; that change stays in place and review says what's missing, so plan "
+        "only what's left. "
+        "When feedback says takeover, plan as usual and return implement: you will carry out this plan "
+        "yourself afterwards, in a separate editing session that has the full files, so this session "
+        "being read-only or the excerpts being cut short is not a reason to block. "
+        "For a passed outcome, review the supplied results: return completed when the task (or step) is "
+        "done; when it is only partly done or not right, return implement with a plan for what's left, "
+        "keeping the passed change; return blocked only for a reason a guess can't fix. "
         "Never instruct the executor to run commands, access secrets, or edit outside those paths.\n"
         + json.dumps(data)
     )

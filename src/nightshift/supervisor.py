@@ -249,9 +249,13 @@ class Supervisor:
         local_limit = self.config.execution.max_attempts
         takeovers = self.config.execution.architect_takeover
         limit = local_limit + takeovers
-        # Local attempts in a row that changed nothing: the model isn't seeing or following the plan.
+        # Local attempts in a row that changed nothing or ran out of time: another would likely do the same.
         idle = 0
         untouched = self.git.run(root, "rev-parse", f"{accepted_tree}^{{tree}}").strip()
+        # Work the architect found unfinished stays in place, so the next attempt builds on it.
+        kept = [item["kept_tree"] for item in previous if item.get("kept_tree")]
+        if kept:
+            untouched = kept[-1]
         for attempt_number in range(len(previous) + 1, limit + 1):
             # The local model gets the first attempts; after that the architect writes the change itself.
             takeover = attempt_number > local_limit
@@ -268,7 +272,7 @@ class Supervisor:
             request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
                                    if takeover else feedback, can_split=can_split)
             task, decision = self.ask_architect(task, request)
-            if decision.status == "blocked" and not takeover:
+            if decision.status == "blocked":
                 # Nobody can answer overnight: once more, asking for a best guess unless a guess can't help.
                 task = self.record_assumptions(task, decision)
                 task, decision = self.ask_architect(task, replace(request, feedback={
@@ -287,8 +291,8 @@ class Supervisor:
                 task = self.take_steps(task, decision, can_split)
                 plan = self.plan(decision, root, previous_plan)
                 too_large = self.executor.too_large(plan, root)
-            skipped = too_large or ("The local model changed nothing in its last two attempts."
-                                    if idle >= 2 and not takeover else "")
+            skipped = too_large or ("The local model changed nothing or ran out of time in its last two "
+                                    "attempts." if idle >= 2 and not takeover else "")
             if skipped:
                 # Another local attempt would only spend the attempt, so the architect writes this one.
                 writer = self.takeover_by(task.architect)
@@ -325,7 +329,7 @@ class Supervisor:
             tree = self.stage_step(root, set(plan.files), accepted_tree, accepted_paths)
             # Nothing to check when the step is still untouched: the reply explains why, for the next plan.
             changed = tree != untouched
-            idle = idle + 1 if result.ok and not changed and not takeover else 0
+            idle = idle + 1 if not takeover and (result.timed_out or (result.ok and not changed)) else 0
             passed = False
             if result.ok and changed:
                 tests = validate(self.runner, root, self.config.validation.commands, self.config.validation.timeout_seconds)
@@ -418,6 +422,15 @@ class Supervisor:
         task, review = self.ask_architect(task, request)
         task = self.record_assumptions(task, review)
         report = task.report
+        left = (self.config.execution.max_attempts + self.config.execution.architect_takeover
+                - len(task.step_attempts))
+        if review.status in {"implement", "failed"} and left > 0:
+            # Passing but unfinished or not right yet: keep the work and plan what's left, rather than
+            # throwing away a change that passed its checks.
+            latest = report["attempts"][-1]
+            latest.pop("validated_tree")
+            latest.update(outcome="incomplete", review=review.summary, kept_tree=tree)
+            return self.update(task, State.PLANNING, report=redact(report))
         if review.status != "completed":
             raise self.decision_error(review, "Architect declined validation results.")
         report["review"] = review.summary
@@ -627,11 +640,14 @@ class Supervisor:
             return {**result, "stdout": result["stdout"][-1800:], "stderr": result["stderr"][-1800:]}
 
         executor = attempt.get("executor")
-        return {
+        feedback = {
             "outcome": attempt.get("outcome", "interrupted"),
             "executor": compact(executor) if executor else None,
             "tests": [compact(test) for test in attempt.get("tests", [])],
         }
+        if attempt.get("review"):
+            feedback["review"] = attempt["review"]
+        return feedback
 
 
 def shareable(name: str) -> bool:

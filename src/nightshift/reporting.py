@@ -140,6 +140,8 @@ def render_ledger(task: Task) -> str:
         lines.append(attempt["plan"]["summary"][:1000])
         for test in attempt.get("tests", []):
             lines.append(f"- Validation: exit {test['returncode']}" + (" (timeout)" if test["timed_out"] else ""))
+        if review := attempt.get("review"):
+            lines.append(f"- Review: kept, but unfinished. {' '.join(review.split())[:1000]}")
     if handovers := task.report.get("handovers"):
         lines.extend(["", "## Architect handovers", ""])
         for event in handovers:
