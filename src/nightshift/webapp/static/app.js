@@ -700,8 +700,9 @@ function projectDialog() {
         // The ready check confirms the push actually works before the night starts.
         const mode = publish.checked ? "pull-request" : "off";
         if (mode !== state.publishing) await api("set_publishing", mode);
-        closeModal(); say("Project connected."); refresh();
-        if (!validation.value.trim()) detectValidation();
+        closeModal(); say("Project connected."); await refresh();
+        if (!validation.value.trim()) await detectValidation();
+        loadSuggestion();
       }
       else notice(modal, result.message, "error");
     }
@@ -801,6 +802,39 @@ async function detectValidation() {
   status.textContent = result.message;
   status.className = `notice setting ${result.ok ? "ok" : "error"}`;
   say(result.ok ? "Check found." : "Couldn't find a check that passes.", !result.ok);
+  refresh();
+}
+
+/* ---------- suggested first task ---------- */
+
+let suggested = null;
+
+function suggestionKey() { return `nightshift.suggestion.${state?.project?.name || ""}`; }
+
+async function loadSuggestion() {
+  if (!state?.project?.connected || state.running) { $("#suggestion").hidden = true; return; }
+  const result = await api("suggestion", false);
+  suggested = result.ok ? result.suggestion : null;
+  let dismissed = "";
+  try { dismissed = localStorage.getItem(suggestionKey()) || ""; } catch {}
+  const box = $("#suggestion");
+  if (!suggested || suggested.queued || dismissed === suggested.description + suggested.files.map(f => f.name).join()) {
+    box.hidden = true; return;
+  }
+  const names = suggested.files.map(f => `${f.name.split("/").pop()} (${f.kb} KB)`);
+  $('[data-part="lead"]', box).textContent =
+    `${names.length} file${names.length === 1 ? " is" : "s are"} too big for ${suggested.model} to work on alongside others: `
+    + `${names.join(", ")}. Splitting them (one step each, done by the architect) lets the local model take on `
+    + `much more of the work from then on.`;
+  box.hidden = false;
+}
+
+async function addSuggestion() {
+  const result = await api("suggestion", true);
+  if (!result.ok || !result.suggestion?.queued) { say(result.message || "Couldn't add the task.", true); return; }
+  $("#suggestion").hidden = true;
+  selectedId = result.task_id || selectedId;
+  say("Added as the first task.");
   refresh();
 }
 
@@ -1042,13 +1076,24 @@ function wire() {
   $("#addArchitectBtn").addEventListener("click", architectDialog);
   $("#demoBtn").addEventListener("click", () => act(api(state?.demo ? "leave_demo" : "start_demo"),
     {onOk: result => { selectedId = result.task_id || ""; rendered = {}; lastHandover = null; }}));
-  $("#detectBtn").addEventListener("click", () => act(api("detect_model", $("#endpoint").value)));
+  $("#detectBtn").addEventListener("click", async () => {
+    await act(api("detect_model", $("#endpoint").value));
+    loadSuggestion();  // A different model or context changes which files are too big.
+  });
   const validation = $("#setupValidation");
   validation.addEventListener("input", () => {
     $("#saveValidationBtn").disabled = !validation.value.trim();
     $("#validationStatus").hidden = true;
   });
   $("#detectValidationBtn").addEventListener("click", detectValidation);
+  $("#suggestion").addEventListener("click", event => {
+    const action = event.target.closest("[data-act]")?.dataset.act;
+    if (action === "add") addSuggestion();
+    if (action === "dismiss" && suggested) {
+      try { localStorage.setItem(suggestionKey(), suggested.description + suggested.files.map(f => f.name).join()); } catch {}
+      $("#suggestion").hidden = true;
+    }
+  });
   $("#saveValidationBtn").addEventListener("click", async () => {
     const result = await act(api("set_validation", validation.value));
     const status = $("#validationStatus");
@@ -1207,8 +1252,9 @@ function wire() {
   document.addEventListener("keydown", event => { if (event.key === "Escape") closeModal(); });
 }
 
-window.addEventListener("pywebviewready", () => {
+window.addEventListener("pywebviewready", async () => {
   wire();
-  refresh();
+  await refresh();
   setInterval(refresh, 1000);
+  loadSuggestion();
 });

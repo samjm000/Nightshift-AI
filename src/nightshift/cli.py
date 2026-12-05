@@ -102,6 +102,9 @@ def parser() -> argparse.ArgumentParser:
     brief = add_task.add_mutually_exclusive_group()
     brief.add_argument("--brief", help="Task requirements or free-form prompt")
     brief.add_argument("--note", type=Path, help="Read a Markdown or plain-text task brief")
+    add_task.add_argument("--first", action="store_true", help="Run it before the rest of the queue")
+    suggest = task.add_parser("suggest", help="A task that would help the local model with this project, as JSON")
+    suggest.add_argument("--add", action="store_true", help="Queue it, first")
     task.add_parser("list")
     task.add_parser("show").add_argument("id")
     task.add_parser("ledger", help="Read the live task ledger").add_argument("id")
@@ -568,7 +571,7 @@ def execute(args: argparse.Namespace) -> int:
                 note = read_note(args.note) if args.note else args.brief or ""
                 steps = args.step if args.step is not None else note_steps(note)
                 task = db.add(args.description, config.project.repository, config.project.protected_branch,
-                              steps, base_ref=source, brief=note)
+                              steps, base_ref=source, brief=note, first=args.first)
                 if args.attach:
                     try:
                         task = attach_files(db, home, task, args.attach)
@@ -579,6 +582,20 @@ def execute(args: argparse.Namespace) -> int:
                         raise
                 write_ledger(home, task)
                 print(task.id)
+            elif args.action == "suggest":
+                db.init()
+                if not config.project.repository:
+                    raise NightShiftError("Connect a project first.", "configuration")
+                suggestion = readiness.split_suggestion(config, home, Runner())
+                queued = {task.description for task in db.list(State.PENDING)}
+                if suggestion and suggestion["description"] in queued:
+                    suggestion = {**suggestion, "queued": True}
+                elif suggestion and args.add:
+                    task = db.add(suggestion["description"], config.project.repository,
+                                  config.project.protected_branch, suggestion["steps"], first=True)
+                    write_ledger(home, task)
+                    suggestion = {**suggestion, "queued": True, "task_id": task.id}
+                print(json.dumps(suggestion))
             elif args.action == "attach":
                 task = attach_files(db, home, db.get(args.id), args.files)
                 write_ledger(home, task)

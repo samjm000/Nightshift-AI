@@ -212,8 +212,25 @@ and the most relevant files (the README first), plans the change, and the local 
 makes it. Tasks run one after another on the night's branch, each building on the last.
 A task that can't be finished commits nothing, so the night carries on with the next one;
 it only stops early for a problem every task would hit (signed out, the model server down,
-a missing tool) or after three failed tasks in a row. If the files a plan needs won't fit
-in the local model's context, or it twice makes no change, the architect writes that step.
+a missing tool) or after three failed tasks in a row.
+
+### Working with a small local model
+
+NightShift plans around what the local model can handle. Each plan request tells the
+architect how much file text the model can take in one attempt (from its loaded context and
+how fast it reads and writes) and the sizes of the larger files, so plans stay small. On a
+task's first plan the architect may split it into 2 to 8 steps, each tested and committed on
+its own. A plan that still won't fit goes back to the architect once; after that, or after
+two attempts that change nothing, the architect writes that step itself.
+
+Aider is asked for search-and-replace edits unless your configuration says otherwise.
+Rewriting whole files is far slower: a 12B model at about 15 tokens a second can't rewrite a
+30 KB file within an attempt, but edited one correctly in 20 seconds this way.
+
+When a connected project has files too big for the local model to work on alongside others,
+the window suggests a first task that splits them, one step per file (`nightshift task
+suggest --add` from the command line). It runs before the rest of the queue, and from then
+on the local model can take on much more of the work.
 When the night ends the window shows what got done, with the pull request and any badges;
 when everything on the list is done, it says so with a little celebration.
 

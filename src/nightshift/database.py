@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -67,7 +67,7 @@ class Database:
         return Task(**values)
 
     def add(self, description: str, repository: str, branch: str, steps: list[str] | None = None,
-            *, base_ref: str | None = None, brief: str = "", extra: dict | None = None) -> Task:
+            *, base_ref: str | None = None, brief: str = "", extra: dict | None = None, first: bool = False) -> Task:
         if not description.strip():
             raise NightShiftError("Task description is empty.", "configuration")
         steps = steps or []
@@ -78,11 +78,20 @@ class Database:
             report["brief"] = brief
         report.update(extra or {})
         task_id, now = uuid4().hex[:12], timestamp()
+        created = now
+        if first:
+            # The queue runs oldest first, so a task to run first is dated just before the earliest waiting one.
+            with self.connection() as connection:
+                earliest = connection.execute("SELECT MIN(created_at) FROM tasks WHERE status = ?",
+                                              (State.PENDING,)).fetchone()[0]
+            if earliest and earliest <= now:
+                created = (datetime.fromisoformat(earliest) - timedelta(milliseconds=1)).isoformat(
+                    timespec="milliseconds")
         with self.connection() as connection:
             connection.execute(
                 """INSERT INTO tasks (id, description, repository, protected_branch, status, report, created_at, updated_at, base_ref)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (task_id, description, repository, branch, State.PENDING, json.dumps(report), now, now, base_ref),
+                (task_id, description, repository, branch, State.PENDING, json.dumps(report), created, now, base_ref),
             )
         return self.get(task_id)
 

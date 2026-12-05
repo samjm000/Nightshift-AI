@@ -10,8 +10,9 @@ SCHEMA = {
         "summary": {"type": "string"},
         "instructions": {"type": "string"},
         "files": {"type": "array", "items": {"type": "string"}},
+        "steps": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["status", "summary", "instructions", "files"],
+    "required": ["status", "summary", "instructions", "files", "steps"],
     "additionalProperties": False,
 }
 
@@ -34,6 +35,12 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
         "or failed/blocked with an explanation. Include every previously edited file in repair scope. "
         "An outcome of no_changes means the executor edited nothing; its reply says why, often that the "
         "files didn't reach it, so plan fewer or smaller files. "
+        "The executor is usually a small local model: local_model gives the most file text one plan can hand "
+        "it (plan_files_limit_kb, all of the plan's files together) and the sizes of the larger files. Keep "
+        "each plan within that limit; if a change needs more, plan the part that fits now. An outcome of "
+        "too_large means the last plan didn't fit. When can_split is true and the task is more than one "
+        "focused change, return 2 to 8 steps, in order, each small enough to plan within the limit and to "
+        "test and commit on its own, and plan only the first; otherwise return an empty steps list. "
         "For a passed outcome, review the supplied results and return completed, failed or blocked. "
         "Never instruct the executor to run commands, access secrets, or edit outside those paths.\n"
         + json.dumps(data)
@@ -43,15 +50,18 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
 def parse_decision(data: object) -> Decision:
     if isinstance(data, str):
         data = json.loads(data)
-    if not isinstance(data, dict) or set(data) != set(SCHEMA["required"]):
+    # steps arrived later: an answer without it is still a whole decision.
+    if not isinstance(data, dict) or set(data) - {"steps"} != set(SCHEMA["required"]) - {"steps"}:
         raise ValueError("Expected one architect decision object")
     status, summary, instructions, files = (data[key] for key in ("status", "summary", "instructions", "files"))
+    steps = data.get("steps", [])
     if (not isinstance(status, str) or status not in SCHEMA["properties"]["status"]["enum"]
             or not isinstance(summary, str) or not summary.strip() or not isinstance(instructions, str)
-            or not isinstance(files, list) or not all(isinstance(file, str) for file in files)):
+            or not isinstance(files, list) or not all(isinstance(file, str) for file in files)
+            or not isinstance(steps, list) or not all(isinstance(step, str) for step in steps)):
         raise ValueError("Invalid architect decision fields")
     plan = Plan(summary, instructions, files) if status == "implement" else None
-    return Decision(status, summary, plan)
+    return Decision(status, summary, plan, [step.strip() for step in steps if step.strip()])
 
 
 def result_event(stdout: str, type_key: str) -> dict:

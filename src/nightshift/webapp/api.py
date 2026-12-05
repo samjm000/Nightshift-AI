@@ -383,6 +383,19 @@ class Api:
     def set_validation(self, command: str) -> dict:
         return self.command(["project", "validation", "--", command], "Saving validation")
 
+    def suggestion(self, add: bool = False) -> dict:
+        """A first task that would help the local model with this project, if there is one."""
+        if self.process is not None or self.run_started:
+            return {"ok": True, "suggestion": None}
+        result = self.command(["task", "suggest", *(["--add"] if add else [])],
+                              "Queueing the suggested task" if add else "Looking at the project")
+        lines = result.get("output", "").strip().splitlines()
+        try:
+            suggestion = json.loads(lines[-1])
+        except (IndexError, ValueError):
+            return {"ok": False, "message": result["message"], "suggestion": None}
+        return {"ok": True, "suggestion": suggestion, "task_id": (suggestion or {}).get("task_id", "")}
+
     def detect_validation(self) -> dict:
         """Find and save a check that passes on the untouched project."""
         result = self.command(["project", "detect-validation", "--save"], "Finding how to check this project")

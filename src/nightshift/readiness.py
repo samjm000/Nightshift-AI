@@ -26,11 +26,13 @@ from .process import Runner, redact
 from .providers.base import ArchitectRequest
 from .providers.registry import architect_for
 from .test_runner import validate
-from .executors.aider import CHARS_PER_TOKEN, needed_tokens
+from .executors.aider import CHARS_PER_TOKEN, file_budget, needed_tokens
 
 MIN_FREE_GB = 2
 # The last validation command that passed on the untouched project, and on which commit.
 BASELINE = "validation-baseline.json"
+# The most files one suggested split task covers, one step each.
+MAX_SPLIT_FILES = 6
 
 
 @dataclass
@@ -331,14 +333,61 @@ def context_warning(repo: Path, executor, window: int, runner: Runner, home: Pat
     if not sizes:
         return ""
     size, name = max(sizes)
-    needed = needed_tokens(executor.args, size, 0)
-    if needed <= window:
+    limit = file_budget(executor.args, window, executor.timeout_seconds)
+    if size <= limit:
         return ""
-    suggestion = next(value for value in (16_384, 32_768, 49_152, 65_536, 131_072, 262_144, needed)
-                      if value >= needed)
-    return (f"The model has {window:,} tokens of context, but editing {name} (about {size // CHARS_PER_TOKEN:,} "
-            f"tokens) needs about {needed:,}. Plans that touch it will go straight to the architect. Load the "
-            f"model with at least {suggestion:,} context in LM Studio to let it do that work.")
+    needed = needed_tokens(executor.args, size, 0)
+    if needed > window:
+        suggestion = next(value for value in (16_384, 32_768, 49_152, 65_536, 131_072, 262_144, needed)
+                          if value >= needed)
+        return (f"The model has {window:,} tokens of context, but editing {name} (about "
+                f"{int(size / CHARS_PER_TOKEN):,} tokens) needs about {needed:,}. Plans that touch it will go "
+                f"straight to the architect. Load the model with at least {suggestion:,} context in LM Studio, "
+                f"or split the file.")
+    return (f"{name} ({size // 1024} KB) is more than the model can rewrite in one "
+            f"{executor.timeout_seconds // 60}-minute attempt (about {limit // 1024} KB), so plans that touch it "
+            f"go to the architect. Splitting large files (the suggested first task) fixes this.")
+
+
+SPLIT_TASK = "Split the largest files into smaller, focused files the local model can work on"
+
+
+def split_suggestion(config: Config, home: Path, runner: Runner) -> dict | None:
+    """A first task for a project whose biggest source files crowd the local model out: split
+    them, one step each. A file over half of what one plan can hand the model leaves too little
+    room for the other files a change usually touches."""
+    executor = config.executor
+    if executor.provider != "aider" or not config.project.repository:
+        return None
+    details = model_details(executor.base_url, executor.model, os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY"))
+    window = details.get("context_window") or executor.context_window
+    if not isinstance(window, int) or window <= 0:
+        return None
+    from .attachments import CODE_TYPES
+    limit = file_budget(executor.args, window, executor.timeout_seconds)
+    target = limit // 2
+    repo = Path(config.project.repository)
+    try:
+        names = Git(runner, home).tracked(repo)
+    except NightShiftError:
+        return None
+    large = []
+    for name in names:
+        path = repo / name
+        if Path(name).suffix.lower() in CODE_TYPES and path.is_file() and not path.is_symlink():
+            if (size := path.stat().st_size) > target:
+                large.append((size, name))
+    if not large:
+        return None
+    large.sort(reverse=True)
+    files = [{"name": name, "kb": round(size / 1024)} for size, name in large[:MAX_SPLIT_FILES]]
+    target_kb = max(1, target // 1024)
+    steps = [f"Split {item['name']} ({item['kb']} KB) into smaller, focused files of under {target_kb} KB each, "
+             f"without changing what the program does. Move whole functions or sections into new files, keep "
+             f"every existing name, signal and path working from the old file so nothing else has to change, "
+             f"and keep every existing test passing." for item in files]
+    return {"description": SPLIT_TASK, "steps": steps, "files": files, "model": executor.model,
+            "context": window, "target_kb": target_kb}
 
 
 def blocking(checks: list[Check]) -> list[Check]:

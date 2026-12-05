@@ -435,3 +435,9 @@ textarea.field.area { height: auto; padding: 8px 11px; resize: vertical; line-he
 .rules b { color: var(--text); display: block; margin-bottom: 2px; }
 .rule-choice { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 10px; }
 .rules [data-part="agy-state"] { margin-top: 10px; color: var(--text); }
+
+/* Suggested first task */
+.suggestion { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 12px 10px; padding: 10px 12px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 9px; background: var(--panel); font-size: 12.5px; }
+.suggestion-text { flex: 1 1 240px; display: flex; flex-direction: column; gap: 3px; color: var(--muted); }
+.suggestion-text b { color: var(--text); font-size: 13px; }
+.suggestion-actions { display: flex; gap: 6px; }

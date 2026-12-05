@@ -28,6 +28,8 @@ from .test_runner import validate
 STOPS_NIGHT = {"authentication", "rate_limit", "dependency", "inference", "configuration", "transient", "runtime",
                "interrupted"}
 FAILURES_IN_A_ROW = 3
+# The most steps an architect may split one task into.
+MAX_SPLIT = 8
 
 
 class Supervisor:
@@ -260,12 +262,25 @@ class Supervisor:
                     f"take over (only Claude Code and Codex can edit files). Add one of them to the architect list.",
                     "attempt_limit")
             number = task.attempts + 1
+            # A task's first plan may split it into steps, each planned to fit the local model.
+            can_split = (not takeover and not previous and attempt_number == 1 and not task.report.get("steps")
+                         and not task.report.get("pinned_base"))
             request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
-                                   if takeover else feedback)
+                                   if takeover else feedback, can_split=can_split)
             task, decision = self.ask_architect(task, request)
+            task = self.take_steps(task, decision, can_split)
             plan = self.plan(decision, root, previous_plan)
-            skipped = "" if takeover else self.executor.too_large(plan, root) or (
-                "The local model changed nothing in its last two attempts." if idle >= 2 else "")
+            too_large = "" if takeover else self.executor.too_large(plan, root)
+            if too_large:
+                # One more plan, told it didn't fit, before the architect writes it instead.
+                task, decision = self.ask_architect(task, replace(request, feedback={
+                    **request.feedback, "outcome": "too_large", "detail": too_large, "plan": asdict(plan),
+                }))
+                task = self.take_steps(task, decision, can_split)
+                plan = self.plan(decision, root, previous_plan)
+                too_large = self.executor.too_large(plan, root)
+            skipped = too_large or ("The local model changed nothing in its last two attempts."
+                                    if idle >= 2 and not takeover else "")
             if skipped:
                 # Another local attempt would only spend the attempt, so the architect writes this one.
                 writer = self.takeover_by(task.architect)
@@ -323,6 +338,17 @@ class Supervisor:
             if attempt_number < limit:
                 task = self.update(task, State.PLANNING)
         raise NightShiftError("Attempt limit exhausted; inspect the attempt results.", "attempt_limit")
+
+    def take_steps(self, task: Task, decision: Decision, can_split: bool) -> Task:
+        """Record the steps an architect split a task into; its plan is for the first of them."""
+        steps = decision.steps
+        if not (can_split and decision.status == "implement" and 2 <= len(steps) <= MAX_SPLIT
+                and all(len(step) <= 1000 for step in steps)) or task.report.get("steps"):
+            return task
+        report = task.report
+        report["steps"] = [{"description": step} for step in steps]
+        report["split_by"] = task.architect
+        return self.update(task, report=redact(report))
 
     def takeover_by(self, lead: str | None) -> str | None:
         """Who writes a takeover change: the leading architect if it can edit files, otherwise the
@@ -521,7 +547,7 @@ class Supervisor:
         return plan
 
     def request(self, task: Task, root: Path, number: int, previous: Plan | None,
-                feedback: dict) -> ArchitectRequest:
+                feedback: dict, *, can_split: bool = False) -> ArchitectRequest:
         step = task.next_step
         description = task.report["steps"][step - 1]["description"] if step is not None else task.description
         # The task's attachments go with every plan and review for it, each step included.
@@ -530,7 +556,7 @@ class Supervisor:
         images = [(label, str(path)) for label, path in images]
         if all(isinstance(connection.adapter, MockArchitect) for connection in self.architects.values()):
             return ArchitectRequest(description, number, [], {}, previous, feedback, step=step,
-                                    brief=brief, images=images)
+                                    brief=brief, images=images, can_split=can_split)
         tracked = [name for name in self.git.tracked(root) if shareable(name)]
         needles = set(description.lower().split())
         tracked.sort(key=lambda name: (
@@ -557,7 +583,23 @@ class Supervisor:
             except (NightShiftError, OSError, UnicodeError):
                 continue
         return ArchitectRequest(redact(description), number, tracked[:600], redact(excerpts),
-                                previous, redact(feedback), step=step, brief=redact(brief), images=images)
+                                previous, redact(feedback), step=step, brief=redact(brief), images=images,
+                                local_model=self.local_model(root, tracked), can_split=can_split)
+
+    def local_model(self, root: Path, tracked: list[str]) -> dict:
+        """What the local model can hold, for plans that fit it: the limit and the larger files."""
+        limit = self.executor.plan_limit_bytes()
+        if not limit:
+            return {}
+        sizes = []
+        for name in tracked:
+            path = root / name
+            if path.is_file() and not path.is_symlink():
+                sizes.append((path.stat().st_size, name))
+        sizes.sort(reverse=True)
+        larger = {name: round(size / 1024) for size, name in sizes[:40] if size >= max(4096, limit // 8)}
+        return {"model": self.config.executor.model, "plan_files_limit_kb": limit // 1024,
+                "larger_files_kb": larger}
 
     @staticmethod
     def feedback(attempt: dict) -> dict:

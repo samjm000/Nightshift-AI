@@ -87,6 +87,16 @@
               <button class="btn small add-task" id="addTaskBtn" title="Add to tonight's list (or press Return)"><svg><use href="#i-plus"/></svg>Add</button>
             </div>
             <div class="staged" id="staged" hidden></div>
+            <div class="suggestion" id="suggestion" hidden>
+              <div class="suggestion-text">
+                <b>Suggested first task</b>
+                <span data-part="lead"></span>
+              </div>
+              <div class="suggestion-actions">
+                <button class="btn small primary" data-act="add">Add as first task</button>
+                <button class="btn small" data-act="dismiss">Not now</button>
+              </div>
+            </div>
             <div class="tasklist" id="tasklist"></div>
           </div>
 

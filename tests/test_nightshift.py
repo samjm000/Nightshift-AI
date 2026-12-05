@@ -561,6 +561,127 @@ class Workspace(unittest.TestCase):
         self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["architect:mock"])
         self.assertIn("16,384", task.report["attempts"][0]["skipped_local"])
 
+    def test_architect_can_split_a_big_task_into_steps(self):
+        seen = []
+
+        class Splitting(MockArchitect):
+            def decide(self, request):
+                seen.append((request.step, request.can_split))
+                decision = super().decide(request)
+                if request.can_split:
+                    return Decision(decision.status, decision.summary, decision.plan,
+                                    ["Add the walk map", "Use it for the player"])
+                return decision
+
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(architect=Splitting())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual([step["description"] for step in task.report["steps"]],
+                         ["Add the walk map", "Use it for the player"])
+        self.assertTrue(all(step.get("commit") for step in task.report["steps"]))
+        self.assertEqual([attempt["step"] for attempt in task.report["attempts"]], [1, 2])
+        # Only the first plan may split; steps aren't split again.
+        self.assertEqual(seen[0], (None, True))
+        self.assertTrue(all(not can_split for _, can_split in seen[1:]))
+
+    def test_plan_too_big_for_the_local_model_is_replanned_first(self):
+        class Fitting(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if decision.plan and request.feedback.get("outcome") != "too_large" and request.attempt == 1:
+                    return Decision("implement", "Big", Plan("Big", "Everything", [*decision.plan.files, "big.gd"]))
+                return decision
+
+        class SmallContext(MockExecutor):
+            ran = 0
+
+            def too_large(self, plan, worktree):
+                return "Too big." if "big.gd" in plan.files else ""
+
+            def implement(self, plan, worktree):
+                SmallContext.ran += 1
+                return super().implement(plan, worktree)
+
+        self.add()
+        task = self.run_one(architect=Fitting(), executor=SmallContext())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(SmallContext.ran, 1)
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["local"])
+        self.assertEqual(task.report["attempts"][0]["plan"]["files"], ["nightshift-demo.txt"])
+
+    def test_plans_are_told_how_much_the_local_model_can_hold(self):
+        from nightshift.executors.aider import file_budget
+        (self.repo / "main.gd").write_text("x" * 40_000)
+        (self.repo / "small.gd").write_text("x" * 100)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "Files")
+
+        class Budgeted(MockExecutor):
+            def plan_limit_bytes(self):
+                return file_budget([], 49_152)
+
+        supervisor = Supervisor(self.db, self.config, self.home, executor=Budgeted())
+        budget = supervisor.local_model(self.repo, ["main.gd", "small.gd", "README.md"])
+        self.assertEqual(budget["plan_files_limit_kb"], file_budget([], 49_152) // 1024)
+        self.assertEqual(budget["larger_files_kb"], {"main.gd": 39})
+        self.assertEqual(Supervisor(self.db, self.config, self.home).local_model(self.repo, ["main.gd"]), {})
+
+    def test_suggests_splitting_files_too_big_for_the_local_model_and_queues_it_first(self):
+        from nightshift.executors.aider import file_budget
+        (self.repo / "main.gd").write_text("x" * 40_000)
+        (self.repo / "small.gd").write_text("x" * 1_000)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "Files")
+        self.config.executor.provider = "aider"
+        self.config.executor.model = "gemma"
+        save(self.home / "config.yaml", self.config)
+        waiting = self.db.add("Make the game more varied", str(self.repo), "main")
+        details = {"context_window": 49_152}
+        with patch("nightshift.readiness.model_details", return_value=details):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(main(["--home", str(self.home), "task", "suggest"]), 0)
+            suggestion = json.loads(output.getvalue())
+            self.assertEqual([item["name"] for item in suggestion["files"]], ["main.gd"])
+            self.assertEqual(len(suggestion["steps"]), 1)
+            self.assertIn("Split main.gd (39 KB)", suggestion["steps"][0])
+            self.assertEqual(suggestion["target_kb"], file_budget([], 49_152, 900) // 2 // 1024)
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["--home", str(self.home), "task", "suggest", "--add"])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                main(["--home", str(self.home), "task", "suggest"])
+            self.assertTrue(json.loads(output.getvalue())["queued"])
+        queue = self.db.list(State.PENDING)
+        self.assertEqual([task.description for task in queue][1:], [waiting.description])
+        self.assertEqual(len(queue[0].report["steps"]), 1)
+        # Nothing too big for a model with room and time: no suggestion.
+        self.config.executor.timeout_seconds = 36_000
+        with patch("nightshift.readiness.model_details", return_value={"context_window": 262_144}):
+            from nightshift import readiness
+            self.assertIsNone(readiness.split_suggestion(self.config, self.home, Runner()))
+
+    def test_aider_is_told_which_file_is_which_and_edits_by_search_and_replace(self):
+        from nightshift.executors.aider import edit_args, shown_names
+        (self.repo / "scripts" / "arena").mkdir(parents=True)
+        self.assertEqual(shown_names(self.repo, ["scripts/arena/main.gd"]),
+                         "In these instructions, scripts/arena/main.gd is the file you have as main.gd.\n")
+        self.assertIn("scripts/arena/a.gd is the file you have as arena/a.gd",
+                      shown_names(self.repo, ["scripts/arena/a.gd", "scripts/b.gd"]))
+        self.assertEqual(shown_names(self.repo, ["scripts/a.gd", "tests/b.gd"]), "")
+        self.assertEqual(edit_args([]), ["--edit-format", "diff"])
+        self.assertEqual(edit_args(["--edit-format", "whole"]), ["--edit-format", "whole"])
+
+    def test_decisions_with_and_without_steps_parse(self):
+        from nightshift.providers.contract import SCHEMA, parse_decision
+        plan = {"status": "implement", "summary": "S", "instructions": "I", "files": ["a.py"]}
+        self.assertEqual(parse_decision(plan).steps, [])
+        self.assertEqual(parse_decision({**plan, "steps": ["One", " ", "Two"]}).steps, ["One", "Two"])
+        self.assertIn("steps", SCHEMA["required"])
+        with self.assertRaises(ValueError):
+            parse_decision({**plan, "steps": "One"})
+
     def test_local_model_that_changes_nothing_twice_hands_over(self):
         class Idle(MockExecutor):
             ran = 0
@@ -982,10 +1103,17 @@ class Workspace(unittest.TestCase):
         (self.repo / "main.gd").write_text("x" * 60_000)
         git(self.repo, "add", "main.gd")
         git(self.repo, "commit", "-qm", "Big file")
-        warning = readiness.context_warning(self.repo, self.config.executor, 16_384, Runner(), self.home)
-        self.assertIn("main.gd", warning)
-        self.assertIn("at least 49,152", warning)
-        self.assertEqual(readiness.context_warning(self.repo, self.config.executor, 65_536, Runner(), self.home), "")
+        executor = self.config.executor
+
+        def warning(window):
+            return readiness.context_warning(self.repo, executor, window, Runner(), self.home)
+
+        # Too big for the context: load more.
+        self.assertIn("at least 49,152", warning(16_384))
+        # Fits the context, but can't be written back within an attempt: split it.
+        self.assertIn("more than the model can rewrite in one 15-minute attempt", warning(262_144))
+        executor.timeout_seconds = 3_600
+        self.assertEqual(warning(262_144), "")
 
     def test_readiness_proves_push_access_without_changing_github(self):
         from nightshift import readiness
