@@ -315,7 +315,7 @@ class Supervisor:
                 }))
             task = self.record_assumptions(task, decision)
             task = self.take_steps(task, decision, can_split)
-            plan = self.plan(decision, root, previous_plan)
+            plan = self.plan(decision, root, previous_plan, accepted_tree)
             too_large = "" if takeover else self.executor.too_large(plan, root)
             if too_large:
                 # One more plan, told it didn't fit, before the architect writes it instead.
@@ -324,7 +324,7 @@ class Supervisor:
                 }))
                 task = self.record_assumptions(task, decision)
                 task = self.take_steps(task, decision, can_split)
-                plan = self.plan(decision, root, previous_plan)
+                plan = self.plan(decision, root, previous_plan, accepted_tree)
                 too_large = self.executor.too_large(plan, root)
             skipped = too_large or ("The local model changed nothing or ran out of time in its last two "
                                     "attempts." if idle >= 2 and not takeover else "")
@@ -619,7 +619,7 @@ class Supervisor:
             task = self.update(task, architect=successor, report=redact(report))
         raise AssertionError("Architect selection did not terminate")
 
-    def plan(self, decision: Decision, root: Path, previous: Plan | None) -> Plan:
+    def plan(self, decision: Decision, root: Path, previous: Plan | None, accepted_tree: str) -> Plan:
         plan = decision.plan
         if decision.status != "implement" or plan is None:
             raise self.decision_error(decision, "Architect did not provide an implementation plan.")
@@ -629,10 +629,11 @@ class Supervisor:
             safe_path(root, name)
             if not shareable(name):
                 raise NightShiftError(f"Restricted plan path: {name!r}", "permission")
-        # A repair plan may narrow the change, but not drop a file an earlier attempt left edited:
-        # those edits would sit outside the plan. Untouched files can go.
-        if previous and (set(previous.files) - set(plan.files)) & self.git.changed_paths(root):
-            raise NightShiftError("Repair plan omitted a prior planned path.", "protocol")
+        # A repair plan that drops a file an earlier attempt edited doesn't want those edits:
+        # put the file back as it was before the step, so nothing sits outside the plan.
+        if previous:
+            for name in sorted((set(previous.files) - set(plan.files)) & self.git.changed_paths(root)):
+                self.git.restore(root, accepted_tree, name)
         return plan
 
     def request(self, task: Task, root: Path, number: int, previous: Plan | None,

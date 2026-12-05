@@ -988,7 +988,7 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.COMPLETED)
         self.assertEqual(task.attempts, 2)
 
-    def test_repair_plan_can_drop_files_only_while_they_are_untouched(self):
+    def test_a_repair_plan_that_drops_an_edited_file_puts_it_back(self):
         class Narrowing(MockArchitect):
             def decide(self, request):
                 decision = super().decide(request)
@@ -1009,12 +1009,15 @@ class Workspace(unittest.TestCase):
 
         self.add()
         self.assertEqual(self.run_one(architect=Narrowing(), executor=FirstAttemptFails()).status, State.COMPLETED)
-        self.add()
+        # A second task, building on the first, that edits notes.txt before its repair plan drops it.
+        self.db.add("Second task", str(self.repo), "main")
+        self.config.validation.commands = [[sys.executable, "-c", "pass"]]
         editor = FirstAttemptFails()
         editor.touch = True
         task = self.run_one(architect=Narrowing(), executor=editor)
-        self.assertEqual((task.status, task.report["error"]["message"]),
-                         (State.FAILED, "Repair plan omitted a prior planned path."))
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertFalse(Path(task.worktree, "notes.txt").exists())
+        self.assertNotIn("notes.txt", git(self.repo, "ls-tree", "-r", "--name-only", task.commit_sha))
 
     def test_recovery_detects_commit_made_before_db_write(self):
         self.add()

@@ -248,6 +248,15 @@ class Git:
                 return False
         return True
 
+    def restore(self, path: Path, tree: str, name: str) -> None:
+        """Put one file back as it is in `tree`, or remove it if `tree` doesn't have it."""
+        target = safe_path(path, name)
+        if self.run(path, "ls-tree", "--name-only", tree, "--", f":(literal){name}").strip():
+            self.run(path, "checkout", tree, "--", f":(literal){name}")
+        else:
+            self.run(path, "rm", "-q", "--cached", "--ignore-unmatch", "--", f":(literal){name}")
+            target.unlink(missing_ok=True)
+
     def untracked(self, path: Path) -> set[str]:
         return {record[3:] for record in self.status(path) if record.startswith("??")}
 
