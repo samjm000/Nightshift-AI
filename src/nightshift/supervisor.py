@@ -227,10 +227,36 @@ class Supervisor:
         if not root.exists():
             self.git.create(task, root)
         self.git.link_dependencies(Path(task.repository), root)
+        task = self.catch_up(task, root)
         self.git.guard(task, root)
         while task.status == State.PLANNING:
             task = self.execute_step(task, root)
         return task
+
+    def catch_up(self, task: Task, root: Path) -> Task:
+        """A retried task whose night branch has moved on, because later tasks committed while it
+        waited, continues from the branch's latest commit; otherwise it could never commit."""
+        repo = Path(task.repository)
+        tip = self.git.tip(repo, task.branch)
+        base = task.base_commit
+        if (task.checkpoint or not tip or not base or tip == base or self.git.head(root) != base
+                or not self.git.is_ancestor(repo, base, tip)):
+            return task
+        kept = self.git.move_onto(root, tip)
+        report = task.report
+        # Trees recorded against the old base no longer describe the worktree.
+        for attempt in report.get("attempts", []):
+            attempt.pop("validated_tree", None)
+            attempt.pop("kept_tree", None)
+        completed = [step for step in report.get("steps", []) if step.get("completed_at")]
+        if completed:
+            completed[-1]["tree"] = self.git.run(root, "rev-parse", f"{tip}^{{tree}}").strip()
+        note = ("Other tasks committed to the night branch while this one waited, so it now continues "
+                "from the branch's latest commit"
+                + (", with its unfinished changes carried across." if kept else
+                   "; its unfinished changes didn't apply there and were dropped, so plan from the files as they are."))
+        report["requeued"] = f"{report.get('requeued', '')} {note}".strip()
+        return self.update(task, base_commit=tip, report=redact(report))
 
     def execute_step(self, task: Task, root: Path) -> Task:
         previous = task.step_attempts

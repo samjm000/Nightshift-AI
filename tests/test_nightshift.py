@@ -805,6 +805,28 @@ class Workspace(unittest.TestCase):
         self.assertIn("map isn't interactive", attempts[0]["review"])
         self.assertTrue(task.commit_sha)
 
+    def test_a_retried_task_continues_from_work_committed_after_it_failed(self):
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / "nightshift-demo.txt").write_text("half done\n")
+                return Result(["aider"], 1, "", "boom", False, 0)
+
+        self.config.execution.max_attempts, self.config.execution.architect_takeover = 1, 0
+        self.config.validation.commands = [[sys.executable, "-c", "pass"]]
+        first = self.add()
+        self.assertEqual(self.run_one(executor=Broken()).status, State.FAILED)
+        later = self.db.add("Later task", str(self.repo), "main")
+        done = self.run_one()
+        self.assertEqual((done.id, done.status), (later.id, State.COMPLETED))
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "task", "retry", first.id]), 0)
+        retried = self.run_one()
+        self.assertEqual((retried.id, retried.status), (first.id, State.COMPLETED), retried.report.get("error"))
+        branch = retried.branch
+        self.assertEqual(git(self.repo, "rev-parse", branch), retried.commit_sha)
+        self.assertEqual(git(self.repo, "rev-parse", f"{retried.commit_sha}^"), done.commit_sha)
+
     def test_files_the_checks_leave_behind_are_not_part_of_the_change(self):
         # Godot writes a .uid file beside each new script the first time it runs it.
         self.config.validation.commands = [[sys.executable, "-c",

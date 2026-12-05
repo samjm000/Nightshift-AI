@@ -602,6 +602,9 @@ def execute(args: argparse.Namespace) -> int:
                 print(task.id)
             elif args.action == "detach":
                 task = db.get(args.id)
+                if not db.editable(task):
+                    # Checked before anything is deleted, so a started task keeps its files.
+                    raise NightShiftError("Attachments can only change before a task starts.", "configuration")
                 remaining = attachments.detach(home, task.id, task.report.get("attachments", []), args.name)
                 write_ledger(home, db.set_attachments(task.id, remaining))
                 print(task.id)

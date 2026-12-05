@@ -148,7 +148,8 @@ class AiderExecutor(Executor):
 
     def plan_limit_bytes(self) -> int:
         window = self.context_window()
-        return file_budget(self.settings.args, window, self.settings.timeout_seconds) if window else 0
+        # At least a byte: no budget at all means every plan is too large, not that none is.
+        return max(1, file_budget(self.settings.args, window, self.settings.timeout_seconds)) if window else 0
 
     def too_large(self, plan: Plan, worktree: Path) -> str:
         limit = self.plan_limit_bytes()

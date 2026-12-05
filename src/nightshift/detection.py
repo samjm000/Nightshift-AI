@@ -92,8 +92,10 @@ def candidates(repo: Path, tracked: list[str], installed: Path | None = None) ->
         tested = any("Microsoft.NET.Test.Sdk" in read(repo / name) for name in projects)
         found.append(Candidate(["dotnet", "test"] if tested else ["dotnet", "build"],
                                "dotnet test" if tested else "dotnet build", "tests" if tested else "build"))
+    # Scripts in the project go through a program on the PATH: a relative program name is looked up
+    # from NightShift's own folder, not the project.
     if "gradlew" in names:
-        found.append(Candidate(["./gradlew", "test"], "Gradle tests"))
+        found.append(Candidate(["sh", "gradlew", "test"], "Gradle tests"))
     elif {"build.gradle", "build.gradle.kts"} & names:
         found.append(Candidate(["gradle", "test"], "Gradle tests"))
     if "pom.xml" in names:
@@ -101,7 +103,7 @@ def candidates(repo: Path, tracked: list[str], installed: Path | None = None) ->
     if "Gemfile" in names and "spec" in top:
         found.append(Candidate(["bundle", "exec", "rspec"], "RSpec"))
     if "composer.json" in names and "phpunit" in read(repo / "composer.json"):
-        found.append(Candidate(["vendor/bin/phpunit"], "PHPUnit"))
+        found.append(Candidate(["php", "vendor/bin/phpunit"], "PHPUnit"))
     if "Makefile" in names and re.search(r"^test\s*:", read(repo / "Makefile"), re.MULTILINE):
         found.append(Candidate(["make", "test"], "make test"))
 

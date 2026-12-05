@@ -1,5 +1,6 @@
 import re
 import shlex
+import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -221,6 +222,31 @@ class Git:
 
     def changed_paths(self, path: Path) -> set[str]:
         return {record[3:] for record in self.status(path)}
+
+    def move_onto(self, path: Path, tip: str) -> bool:
+        """Put the worktree on `tip`, carrying its uncommitted changes across. False when they don't
+        apply there; the worktree is then on `tip` without them."""
+        links = [f":(exclude,top){name}" for name in LINKED if (path / name).is_symlink()]
+        self.run(path, "add", "-A", "--", ".", *links)
+        patch = self.run(path, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD",
+                         output_limit=50_000_000)
+
+        def reset() -> None:
+            self.run(path, "reset", "-q", "--hard", tip)
+            self.run(path, "clean", "-fdq", "--", ".", *links)
+
+        reset()
+        if not patch.strip():
+            return True
+        with tempfile.TemporaryDirectory(prefix="nightshift-move-") as directory:
+            saved = Path(directory) / "changes.patch"
+            saved.write_text(patch, encoding="utf-8")
+            try:
+                self.run(path, "apply", "--3way", "--index", str(saved))
+            except NightShiftError:
+                reset()
+                return False
+        return True
 
     def untracked(self, path: Path) -> set[str]:
         return {record[3:] for record in self.status(path) if record.startswith("??")}

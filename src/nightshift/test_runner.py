@@ -34,7 +34,13 @@ def builtin(name: str, runner: Runner, worktree: Path, timeout: int) -> Result:
     if name not in checks:
         raise NightShiftError(f"Unknown built-in check {BUILTIN}{name}.", "configuration")
     started = monotonic()
-    ok, output = checks[name](runner, worktree, started + timeout)
+    try:
+        ok, output = checks[name](runner, worktree, started + timeout)
+    except NightShiftError as exc:
+        if exc.kind != "timeout":
+            raise
+        # Out of time is a failed check the architect can plan around, not the end of the task.
+        return Result([BUILTIN + name], 1, str(exc), "", True, monotonic() - started)
     timed_out = monotonic() - started > timeout
     return Result([BUILTIN + name], 0 if ok and not timed_out else 1, output, "", timed_out, monotonic() - started)
 
