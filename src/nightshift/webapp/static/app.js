@@ -343,13 +343,15 @@ function renderTasks() {
         ${RUNNING.includes(task.status) ? "" : `<button class="icon-btn remove-task" data-remove-task="${task.id}" title="Delete this task"><svg><use href="#i-trash"/></svg></button>`}
       </span>
     </div>${steps(task)}`).join("")
-    // The colour key only matters once a night has started on the list.
-    + (tasks.some(task => !task.editable) ? `<div class="legend">${Object.entries(state.lights).map(([key, label]) =>
-        `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}</div>` : "")
     : `<div class="empty"><svg><use href="#i-list"/></svg><strong>No tasks yet</strong>
        Type one above, or drop a Markdown note anywhere.<br>
        ${state.project.connected ? "" : "Connect a project first, or try the demo in Setup."}</div>`;
   setHtml($("#tasklist"), "tasks", html);
+  // The colour key sits in its own panel under the list, once a night has started on it.
+  const legend = $("#legend");
+  legend.hidden = !tasks.some(task => !task.editable);
+  setHtml(legend, "legend", `<span class="legend-title">Key</span>${Object.entries(state.lights).map(([key, label]) =>
+    `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}`);
 }
 
 function clock(seconds) {
