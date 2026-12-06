@@ -1502,6 +1502,7 @@ class Components(unittest.TestCase):
         self.assertNotIn("example-secret-value", value)
         self.assertNotIn("keyvalue", value)
         for kind, message in [("authentication", "401 Unauthorized"), ("rate_limit", "429 rate limit"),
+                              ("authentication", "Failed to authenticate: OAuth session expired and could not be refreshed"),
                               ("transient", "503 network error"), ("permission", "permission denied")]:
             self.assertEqual(adapter_failure(Result(["test"], 1, "", message, False, 0), "Test").kind, kind)
 

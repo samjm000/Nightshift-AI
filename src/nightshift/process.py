@@ -145,7 +145,7 @@ def adapter_failure(result: Result, name: str) -> NightShiftError:
     output = f"{result.stderr}\n{result.stdout}".strip()
     message = f"{name} failed: {redact(output[:4000]) or f'exit code {result.returncode}'}"
     patterns = {
-        "authentication": r"\b401\b|unauthorized|not logged in|not authenticated|authentication|invalid api key|please (?:log|sign) in|run /login",
+        "authentication": r"\b401\b|unauthorized|not logged in|not authenticated|authentication|invalid api key|please (?:log|sign) in|run /login|failed to authenticate|session expired",
         "rate_limit": r"\b429\b|rate.limit|usage limit|quota|hit your limit|out of extra usage",
         "permission": r"\b403\b|permission denied|forbidden|not permitted|not authorized|read-only file system",
         "transient": r"\b50[0234]\b|overloaded|connection refused|network error|eai_again|enotfound|failed to connect",
