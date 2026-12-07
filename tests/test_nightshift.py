@@ -722,6 +722,22 @@ class Workspace(unittest.TestCase):
         self.assertIn("accent purple", render_handover([task], [], task.branch, task.created_at, task.updated_at))
         self.assertIn("Assumptions to check", render_progress([task], task.branch))
 
+    def test_reports_show_what_failed_and_drop_a_repeated_step_number(self):
+        from nightshift.reporting import assumption_lines, failure_excerpt
+        output = ("FAILED  tests/test_enemy.gd\nGodot Engine v4.7\nPASS: loads\nFAIL: shield blocks frontal hit\n"
+                  "passed  tests/test_a.gd\npassed  tests/test_b.gd\nFailed: tests/test_enemy.gd")
+        excerpt = failure_excerpt(output)
+        self.assertIn("FAIL: shield blocks frontal hit", excerpt)
+        self.assertNotIn("passed", excerpt)
+        self.assertNotIn("PASS: loads", excerpt)
+        self.assertEqual(failure_excerpt("all good\nnothing to see"), "all good\nnothing to see")
+        self.add()
+        task = self.db.list()[0]
+        task.report["assumptions"] = [{"step": 5, "text": "Step 5: Step 5: Charge on every 2nd attack."},
+                                      {"step": None, "text": "Step 2 of the brief is optional."}]
+        self.assertEqual(assumption_lines(task), ["- Step 5: Charge on every 2nd attack.",
+                                                  "- Step 2 of the brief is optional."])
+
     def test_a_task_that_cant_be_guessed_is_still_blocked(self):
         class NeedsSecret(MockArchitect):
             def decide(self, request):

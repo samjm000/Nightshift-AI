@@ -87,13 +87,28 @@ def render_overnight(home: Path, tasks: list[Task]) -> str:
     return f"OVERNIGHT BATCHES\n{runs}\n\nTASK ACTIVITY\n{render_activity(tasks)}"
 
 
+STEP_PREFIX = re.compile(r"^(?:step\s+\d+\s*[:.\-–]\s*)+", re.IGNORECASE)
+FAILURE_LINE = re.compile(r"FAIL|ERROR|Error|Traceback|assert", re.IGNORECASE)
+
+
 def assumption_lines(task: Task, indent: str = "") -> list[str]:
     """The guesses the architect made where the task was unclear, by step."""
     lines = []
     for item in task.report.get("assumptions", []):
         where = f"Step {item['step']}: " if item.get("step") else ""
-        lines.append(f"{indent}- {where}{' '.join(item['text'].split())}")
+        text = STEP_PREFIX.sub("", " ".join(item["text"].split())) if item.get("step") else " ".join(item["text"].split())
+        lines.append(f"{indent}- {where}{text}")
     return lines
+
+
+def failure_excerpt(output: str, limit: int = 400) -> str:
+    """The lines of a check's output that say what failed, not the passing lines after them."""
+    wanted = [line.rstrip() for line in output.splitlines()
+              if FAILURE_LINE.search(line) and not line.lstrip().startswith(("passed", "PASS"))]
+    if not wanted:
+        return output.strip()[-limit:]
+    excerpt = "\n".join(wanted)
+    return excerpt if len(excerpt) <= limit else excerpt[:limit].rstrip() + " …"
 
 
 def render_ledger(task: Task) -> str:
@@ -307,7 +322,7 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
             attempt = (task.report.get("attempts") or [{}])[-1]
             for test in attempt.get("tests", []):
                 if test["returncode"] != 0 or test["timed_out"]:
-                    tail = (test["stderr"].strip() or test["stdout"].strip())[-400:]
+                    tail = failure_excerpt(f"{test['stdout']}\n{test['stderr']}")
                     problems.append(f"  - Validation `{' '.join(test['argv'])}` exited {test['returncode']}"
                                     + (" (timed out)" if test["timed_out"] else "")
                                     + (f":\n\n    " + tail.replace("\n", "\n    ") if tail else ""))
