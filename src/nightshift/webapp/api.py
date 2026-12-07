@@ -32,7 +32,7 @@ from ..process import own_group, redact
 from .. import keepawake, morning
 from ..metrics import BADGES
 from ..reporting import LIGHTS, render_ledger, render_overnight, step_lights, task_light
-from ..tasks import ACTIVE, State
+from ..tasks import ACTIVE, UNFINISHED, State
 
 NOTE_SUFFIXES = {".txt", ".md", ".markdown"}
 CAPTION = "My computer worked while I slept. Powered by Night Shift AI — a Doctors that Code project."
@@ -157,7 +157,9 @@ class Api:
             "tasks": rows,
             "selected": None if chosen is None else {
                 "id": chosen.id, "status": chosen.status.value, "ledger": render_ledger(chosen),
-                "can_retry": chosen.status in {State.BLOCKED, State.FAILED, State.INTERRUPTED} and not chosen.checkpoint,
+                "can_retry": chosen.status in {*UNFINISHED, State.BACKLOG, State.WRITTEN_OFF} and not chosen.checkpoint,
+                "can_backlog": chosen.status in {*UNFINISHED, State.PENDING, State.WRITTEN_OFF} and not chosen.checkpoint,
+                "can_write_off": chosen.status in {*UNFINISHED, State.PENDING, State.BACKLOG} and not chosen.checkpoint,
             },
             "log": render_overnight(self.home, self.db.recent()) if tasks else "",
             "handover": handover_info,
@@ -196,7 +198,7 @@ class Api:
             "active": redact(active.description.splitlines()[0]) if active else "",
             "elapsed_seconds": elapsed,
             "completed": sum(task.status == State.COMPLETED for task in tonight),
-            "outstanding": sum(task.status != State.COMPLETED for task in tasks
+            "outstanding": sum(task.status not in {State.COMPLETED, State.BACKLOG, State.WRITTEN_OFF} for task in tasks
                                if task.status in {State.PENDING, *ACTIVE} or task in tonight),
             "retries": max(0, len(attempts) - len(attempted)),
             "latest_commit": commits[-1][:7] if commits else "",
@@ -507,7 +509,13 @@ class Api:
         return result
 
     def retry_task(self, task_id: str) -> dict:
-        return self.command(["task", "retry", task_id], "Requeueing task")
+        return self.command(["task", "retry", task_id], "Sending to the next night")
+
+    def backlog_task(self, task_id: str) -> dict:
+        return self.command(["task", "backlog", task_id], "Moving to the backlog")
+
+    def write_off_task(self, task_id: str) -> dict:
+        return self.command(["task", "writeoff", task_id], "Writing off")
 
     # ---- architects and local model --------------------------------------------------
 

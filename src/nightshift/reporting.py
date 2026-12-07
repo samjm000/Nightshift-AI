@@ -385,12 +385,16 @@ def write_handover(output: Path, content: str, finished: str) -> Path:
 
 
 LIGHTS = {"grey": "Queued", "red": "Working", "amber": "Completed",
-          "green": "On GitHub", "blocked": "Failed or blocked"}
+          "green": "On GitHub", "blocked": "Failed or blocked", "parked": "Backlog", "off": "Written off"}
 
 
 def task_light(task: Task, pushing: bool) -> str:
     """The dashboard light. Green only when GitHub has the task's last commit, never on a model's say-so."""
     status = task.status
+    if status == "backlog":
+        return "parked"
+    if status == "written_off":
+        return "off"
     if status in {"failed", "blocked", "interrupted"}:
         return "blocked"
     if status in {"planning", "implementing", "validating"}:

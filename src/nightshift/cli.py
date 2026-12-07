@@ -34,7 +34,7 @@ from . import attachments
 from .keepawake import keep_awake
 from .scheduler import run_lock
 from .supervisor import Supervisor
-from .tasks import State
+from .tasks import ACTIVE, UNFINISHED, State, Task
 
 
 def positive(value: str) -> int:
@@ -108,7 +108,9 @@ def parser() -> argparse.ArgumentParser:
     task.add_parser("list")
     task.add_parser("show").add_argument("id")
     task.add_parser("ledger", help="Read the live task ledger").add_argument("id")
-    task.add_parser("retry", help="Requeue blocked or interrupted work").add_argument("id")
+    task.add_parser("retry", help="Send unfinished, backlogged or written-off work to the next night").add_argument("id")
+    task.add_parser("backlog", help="Keep a task for later: no night picks it up until you requeue it").add_argument("id")
+    task.add_parser("writeoff", help="Give up on a task: it leaves the queue but stays on record").add_argument("id")
     task.add_parser("remove", help="Remove a task that isn't running").add_argument("id")
     task.add_parser("order", help="Run these waiting tasks in this order").add_argument("ids", nargs="+")
     attach = task.add_parser("attach", help="Attach pictures, videos or text files to a task that hasn't started")
@@ -626,32 +628,15 @@ def execute(args: argparse.Namespace) -> int:
                 (home / "ledgers" / f"{args.id}.md").unlink(missing_ok=True)
                 attachments.remove_all(home, args.id)
                 print(f"Removed {args.id}")
-            elif args.action == "retry":
+            elif args.action in {"retry", "backlog", "writeoff"}:
                 supervisor = Supervisor(db, config, home)
                 supervisor.recover()
                 task = db.get(args.id)
                 supervisor.allow(task)
-                if task.status not in {State.BLOCKED, State.FAILED, State.INTERRUPTED} or task.checkpoint:
-                    raise NightShiftError(f"Task {task.id} cannot be requeued in state {task.status}.")
-                report = task.report
-                # The stopped run moves to the task's history, so the retry starts clean with its
-                # full number of attempts; the architect still sees the earlier ones in the handover.
-                ran = [attempt for attempt in report.get("attempts", []) if attempt.get("run", 0) == task.run]
-                report.setdefault("previous_runs", []).append({
-                    "ended_at": task.updated_at, "status": task.status.value, "error": report.get("error"),
-                    "attempts": len(ran), "outcomes": [attempt.get("outcome", "unfinished") for attempt in ran],
-                })
-                for key in ("diff_stat", "patch", "review"):
-                    report.pop(key, None)
-                if error := report.pop("error", None):
-                    # Tell the architect the stop was dealt with, so it tries again instead of
-                    # re-reading the old failure and blocking on it.
-                    report["requeued"] = (f"The user requeued this task after it stopped ({error['kind']}: "
-                                          f"{error['message'][:300]}). They may have fixed the cause, such as a "
-                                          f"tool, sign-in or environment problem. Plan a fresh attempt; only block "
-                                          f"again if this attempt shows the same problem.")
-                write_ledger(home, db.update(task, State.PENDING, architect=None, report=report))
-                print(f"Requeued {task.id}")
+                target = {"retry": State.PENDING, "backlog": State.BACKLOG, "writeoff": State.WRITTEN_OFF}[args.action]
+                write_ledger(home, move_task(db, task, target))
+                print({"retry": "Requeued", "backlog": "Moved to the backlog:",
+                       "writeoff": "Wrote off"}[args.action] + f" {task.id}")
         elif args.command in {"report", "run"}:
             output = report_directory(home, config)
             supervisor = Supervisor(db, config, home, branch_name=getattr(args, "branch_name", ""))
@@ -712,6 +697,41 @@ def execute(args: argparse.Namespace) -> int:
             return int(any(task.status != State.COMPLETED for task in results)
                        or any(task.checkpoint for task in db.list(State.INTERRUPTED)))
     return 0
+
+
+def move_task(db: Database, task: Task, target: State) -> Task:
+    """Send a task that isn't running to the next night, the backlog, or the write-offs.
+
+    A stopped run is closed first: it moves to the task's history, so a requeued task starts
+    clean with its full number of attempts and the architect still sees the earlier ones."""
+    if task.status in ACTIVE or task.checkpoint or task.status == State.COMPLETED:
+        raise NightShiftError(f"Task {task.id} cannot be moved while it is {task.status.value}.", "configuration")
+    if task.status == target:
+        return task
+    if target == State.PENDING and task.status == State.PENDING:
+        return task
+    report = task.report
+    if task.status in UNFINISHED:
+        ran = [attempt for attempt in report.get("attempts", []) if attempt.get("run", 0) == task.run]
+        report.setdefault("previous_runs", []).append({
+            "ended_at": task.updated_at, "status": task.status.value, "error": report.get("error"),
+            "attempts": len(ran), "outcomes": [attempt.get("outcome", "unfinished") for attempt in ran],
+        })
+        for key in ("diff_stat", "patch", "review"):
+            report.pop(key, None)
+        report.pop("error", None)
+    if target == State.PENDING and report.get("previous_runs"):
+        last = report["previous_runs"][-1]
+        error = last.get("error") or {}
+        why = f" ({error.get('kind')}: {str(error.get('message', ''))[:300]})" if error else ""
+        # Tell the architect the stop was dealt with, so it tries again instead of
+        # re-reading the old failure and blocking on it.
+        report["requeued"] = (f"The user requeued this task after it stopped{why}. They may have fixed the "
+                              f"cause, such as a tool, sign-in or environment problem. Plan a fresh attempt; "
+                              f"only block again if this attempt shows the same problem.")
+    report["moves"] = [*report.get("moves", []), {"to": target.value, "from": task.status.value,
+                                                  "time": timestamp()}]
+    return db.update(task, target, architect=None, report=report)
 
 
 def start_shift(db: Database, config, supervisor: Supervisor, home: Path, *, kind: str = "shift",

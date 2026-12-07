@@ -601,9 +601,15 @@ class Supervisor:
             else:
                 started = monotonic()
                 try:
-                    decision = connection.adapter.decide(replace(
-                        request, handovers=task.report.get("handovers", []), ledger=render_ledger(task),
-                    ))
+                    asked = replace(request, handovers=task.report.get("handovers", []), ledger=render_ledger(task))
+                    try:
+                        decision = connection.adapter.decide(asked)
+                    except NightShiftError as exc:
+                        # A garbled reply is usually a one-off: ask the same architect once more
+                        # before handing the task to the next one.
+                        if exc.kind != "protocol":
+                            raise
+                        decision = connection.adapter.decide(asked)
                     # Benchmarks count architect calls: a repair plan after a failed attempt is a
                     # corrective intervention; first plans and reviews are routine.
                     report = task.report
@@ -617,7 +623,8 @@ class Supervisor:
                     task = self.update(task, report=report)
                     return task, decision
                 except NightShiftError as exc:
-                    if exc.kind not in {"rate_limit", "authentication", "dependency", "transient", "timeout"}:
+                    if exc.kind not in {"rate_limit", "authentication", "dependency", "transient", "timeout",
+                                        "protocol"}:
                         raise
                     failure = exc
                     reason = exc.kind

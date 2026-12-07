@@ -11,19 +11,27 @@ class State(StrEnum):
     FAILED = "failed"
     BLOCKED = "blocked"
     INTERRUPTED = "interrupted"
+    # Kept for later: never picked up by a night until moved back to the queue.
+    BACKLOG = "backlog"
+    # Given up on: kept on record, out of the queue.
+    WRITTEN_OFF = "written_off"
 
 
 ACTIVE = {State.PLANNING, State.IMPLEMENTING, State.VALIDATING}
 TRANSITIONS = {
-    State.PENDING: {State.PLANNING, State.BLOCKED},
+    State.PENDING: {State.PLANNING, State.BLOCKED, State.BACKLOG, State.WRITTEN_OFF},
     State.PLANNING: {State.IMPLEMENTING, State.VALIDATING},
     State.IMPLEMENTING: {State.VALIDATING},
     State.VALIDATING: {State.PLANNING, State.COMPLETED},
-    State.BLOCKED: {State.PENDING},
+    State.BLOCKED: {State.PENDING, State.BACKLOG, State.WRITTEN_OFF},
     # A failed task can be tried again once you've changed something, like a blocked one.
-    State.FAILED: {State.PENDING},
-    State.INTERRUPTED: {State.PENDING, State.COMPLETED},
+    State.FAILED: {State.PENDING, State.BACKLOG, State.WRITTEN_OFF},
+    State.INTERRUPTED: {State.PENDING, State.COMPLETED, State.BACKLOG, State.WRITTEN_OFF},
+    State.BACKLOG: {State.PENDING, State.WRITTEN_OFF},
+    State.WRITTEN_OFF: {State.PENDING, State.BACKLOG},
 }
+# Work that stopped before finishing: it can go to the next night, the backlog, or be written off.
+UNFINISHED = {State.BLOCKED, State.FAILED, State.INTERRUPTED}
 for state in ACTIVE:
     TRANSITIONS[state].update({State.FAILED, State.BLOCKED, State.INTERRUPTED})
 

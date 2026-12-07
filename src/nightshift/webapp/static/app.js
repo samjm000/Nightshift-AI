@@ -313,12 +313,16 @@ function wireArchitectList(list) {
   });
 }
 
+const SHELVED = ["backlog", "written_off"];
+const UNFINISHED = ["failed", "blocked", "interrupted"];
+let showWrittenOff = false;
+
 function renderTasks() {
   // Redrawing mid-drag would drop the row being dragged; the next refresh catches up.
   if (draggedTask) return;
-  const tasks = state.tasks;
+  const tasks = state.tasks.filter(task => !SHELVED.includes(task.status));
   $("#taskCount").textContent = tasks.length ? String(tasks.length) : "";
-  if (!state.selected || !tasks.some(t => t.id === selectedId)) selectedId = state.selected?.id || "";
+  if (!state.selected || !state.tasks.some(t => t.id === selectedId)) selectedId = state.selected?.id || "";
   const stepDots = task => task.step_lights.length
     ? `<span class="lights" aria-hidden="true">${task.step_lights.map(step =>
         `<i class="${step.light}" title="${escapeHtml(step.label)}: ${escapeHtml(step.description)}"></i>`).join("")}</span>`
@@ -339,6 +343,10 @@ function renderTasks() {
         ${task.commit ? `<span title="Commit">${task.commit}</span>` : ""}
         ${task.attachments ? `<span class="clip" title="${task.attachments} attachment${task.attachments > 1 ? "s" : ""}"><svg><use href="#i-clip"/></svg>${task.attachments}</span>` : ""}
         <span class="light ${task.light}">${escapeHtml(task.light_label)}</span>
+        ${UNFINISHED.includes(task.status) ? `<span class="fate">
+          <button data-fate="retry" data-fate-id="${task.id}" title="Run it again on the next night, from its last finished step">Next night</button>
+          <button data-fate="backlog" data-fate-id="${task.id}" title="Keep it for later">Backlog</button>
+          <button data-fate="writeoff" data-fate-id="${task.id}" title="Give up on it; it stays on record">Write off</button></span>` : ""}
         ${task.editable ? `<button class="icon-btn edit-task" data-edit="${task.id}" title="Edit this task"><svg><use href="#i-edit"/></svg></button>` : ""}
         ${RUNNING.includes(task.status) ? "" : `<button class="icon-btn remove-task" data-remove-task="${task.id}" title="Delete this task"><svg><use href="#i-trash"/></svg></button>`}
       </span>
@@ -347,11 +355,38 @@ function renderTasks() {
        Type one above, or drop a Markdown note anywhere.<br>
        ${state.project.connected ? "" : "Connect a project first, or try the demo in Setup."}</div>`;
   setHtml($("#tasklist"), "tasks", html);
+  renderBacklog();
   // The colour key sits in its own panel under the list, once a night has started on it.
   const legend = $("#legend");
   legend.hidden = !tasks.some(task => !task.editable);
   setHtml(legend, "legend", `<span class="legend-title">Key</span>${Object.entries(state.lights).map(([key, label]) =>
     `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}`);
+}
+
+// Work kept for later, and (on request) work written off. Neither runs until sent back to the queue.
+function renderBacklog() {
+  const parked = state.tasks.filter(task => task.status === "backlog");
+  const off = state.tasks.filter(task => task.status === "written_off");
+  const panel = $("#backlog");
+  panel.hidden = !parked.length && !off.length;
+  const row = task => `
+    <div class="task ${task.status}${task.id === selectedId ? " selected" : ""}" data-id="${task.id}">
+      <span class="num">${task.status === "backlog" ? "·" : "×"}</span>
+      <span class="title">${escapeHtml(task.title)}</span>
+      <span class="meta">
+        ${task.steps ? `<span>${task.done}/${task.steps}</span>` : ""}
+        <span class="fate">
+          <button data-fate="retry" data-fate-id="${task.id}" title="Put it back in the queue for the next night">Next night</button>
+          ${task.status === "backlog"
+            ? `<button data-fate="writeoff" data-fate-id="${task.id}" title="Give up on it; it stays on record">Write off</button>`
+            : `<button data-fate="backlog" data-fate-id="${task.id}" title="Keep it for later">Backlog</button>`}
+        </span>
+        <button class="icon-btn remove-task" data-remove-task="${task.id}" title="Delete this task"><svg><use href="#i-trash"/></svg></button>
+      </span>
+    </div>`;
+  setHtml(panel, "backlog", `<div class="backlog-head"><span>Backlog${parked.length ? ` · ${parked.length}` : ""}</span>
+      <span class="grow"></span>${off.length ? `<button data-toggle-off>${showWrittenOff ? "Hide" : "Show"} written off (${off.length})</button>` : ""}</div>
+    ${parked.map(row).join("")}${showWrittenOff ? off.map(row).join("") : ""}`);
 }
 
 function clock(seconds) {
@@ -382,6 +417,8 @@ function renderLedger() {
   const chosen = state.selected;
   const task = state.tasks.find(t => t.id === chosen?.id);
   $("#retryBtn").hidden = !chosen?.can_retry;
+  $("#backlogBtn").hidden = !chosen?.can_backlog;
+  $("#writeOffBtn").hidden = !chosen?.can_write_off;
   const steps = task?.steps || 0;
   $("#ledgerSteps").textContent = steps ? `${task.done} of ${steps} steps` : "";
   const fraction = steps ? task.done / steps : task?.status === "completed" ? 1 : 0;
@@ -1191,7 +1228,7 @@ function wire() {
     if (id) { event.stopPropagation(); taskDialog(id); }
   }, true);
   // Delete any task that isn't running. What it committed stays on the night branch.
-  $("#tasklist").addEventListener("click", event => {
+  for (const where of ["#tasklist", "#backlog"]) $(where).addEventListener("click", event => {
     const id = event.target.closest("[data-remove-task]")?.dataset.removeTask;
     if (!id) return;
     event.stopPropagation();
@@ -1252,9 +1289,30 @@ function wire() {
 
   $("#tasklist").addEventListener("click", event => {
     const row = event.target.closest(".task");
-    if (row) { selectedId = row.dataset.id; rendered.tasks = null; refresh(); }
+    if (row) { selectedId = row.dataset.id; rendered.tasks = null; rendered.backlog = null; refresh(); }
   });
   $("#retryBtn").addEventListener("click", () => act(api("retry_task", state.selected.id)));
+  $("#backlogBtn").addEventListener("click", () => act(api("backlog_task", state.selected.id)));
+  $("#writeOffBtn").addEventListener("click", () => {
+    if (confirm("Write this task off? It leaves the queue but stays on record; you can bring it back from the backlog panel."))
+      act(api("write_off_task", state.selected.id));
+  });
+  // Next night, backlog or write off, from a task's own row in the queue or the backlog panel.
+  for (const where of ["#tasklist", "#backlog"]) {
+    $(where).addEventListener("click", event => {
+      const button = event.target.closest("[data-fate]");
+      if (!button) return;
+      event.stopPropagation();
+      const {fate, fateId} = button.dataset;
+      if (fate === "writeoff" && !confirm("Write this task off? It leaves the queue but stays on record.")) return;
+      act(api({retry: "retry_task", backlog: "backlog_task", writeoff: "write_off_task"}[fate], fateId));
+    }, true);
+  }
+  $("#backlog").addEventListener("click", event => {
+    if (event.target.closest("[data-toggle-off]")) { showWrittenOff = !showWrittenOff; renderBacklog(); return; }
+    const row = event.target.closest(".task");
+    if (row) { selectedId = row.dataset.id; rendered.tasks = null; rendered.backlog = null; refresh(); }
+  });
 
   const branchInput = $("#branchName");
   branchInput.addEventListener("input", () => {

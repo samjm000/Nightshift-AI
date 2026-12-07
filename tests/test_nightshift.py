@@ -190,6 +190,70 @@ class Workspace(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
         self.assertIn("first → second", write_reports(self.home / "reports", [task]).read_text())
 
+    def test_garbled_reply_is_asked_again_then_handed_to_the_next_architect(self):
+        self.add()
+        calls = []
+
+        class Garbled(MockArchitect):
+            def decide(self, request):
+                calls.append("garbled")
+                raise NightShiftError("Antigravity returned no valid structured decision.", "protocol")
+
+        class Once(MockArchitect):
+            def __init__(self):
+                super().__init__()
+                self.failed = False
+
+            def decide(self, request):
+                calls.append("once")
+                if not self.failed:
+                    self.failed = True
+                    raise NightShiftError("Codex returned no valid structured decision.", "protocol")
+                return super().decide(request)
+
+        task = self.run_one(architects=[ArchitectConnection("agy", Garbled()), ArchitectConnection("codex", Once())])
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(calls[:4], ["garbled", "garbled", "once", "once"])
+        self.assertEqual([event["reason"] for event in task.report["handovers"]], ["protocol"])
+
+    def test_unfinished_task_goes_to_backlog_write_off_and_back_to_the_next_night(self):
+        class Fails(MockArchitect):
+            def decide(self, request):
+                raise NightShiftError("Plan rejected", "planning")
+
+        self.config.execution.max_attempts = 1
+        save(self.home / "config.yaml", self.config)
+        item = self.add()
+        stopped = self.run_one(architect=Fails())
+        self.assertIn(stopped.status, {State.FAILED, State.BLOCKED})
+        home = ["--home", str(self.home)]
+        self.assertEqual(main([*home, "task", "backlog", item.id]), 0)
+        parked = self.db.get(item.id)
+        self.assertEqual(parked.status, State.BACKLOG)
+        self.assertNotIn("error", parked.report)
+        self.assertEqual(len(parked.report["previous_runs"]), 1)
+        # A night never picks up backlog or written-off work.
+        self.assertEqual(Supervisor(self.db, self.config, self.home).run(5), [])
+        self.assertEqual(main([*home, "task", "writeoff", item.id]), 0)
+        self.assertEqual(self.db.get(item.id).status, State.WRITTEN_OFF)
+        self.assertEqual(main([*home, "task", "retry", item.id]), 0)
+        requeued = self.db.get(item.id)
+        self.assertEqual(requeued.status, State.PENDING)
+        self.assertIn("Plan rejected", requeued.report["requeued"])
+        self.assertEqual(len(requeued.report["previous_runs"]), 1)
+        self.assertEqual(self.run_one().status, State.COMPLETED)
+
+    def test_waiting_task_can_be_parked_and_returned_without_a_run_record(self):
+        item = self.add()
+        home = ["--home", str(self.home)]
+        save(self.home / "config.yaml", self.config)
+        self.assertEqual(main([*home, "task", "backlog", item.id]), 0)
+        self.assertEqual(main([*home, "task", "retry", item.id]), 0)
+        task = self.db.get(item.id)
+        self.assertEqual(task.status, State.PENDING)
+        self.assertNotIn("previous_runs", task.report)
+        self.assertNotIn("requeued", task.report)
+
     def test_configured_codex_agy_grok_queue_hands_off_validated_work(self):
         self.config.architect.order = ["codex", "agy", "grok"]
         self.add()

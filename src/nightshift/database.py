@@ -213,7 +213,7 @@ class Database:
         self.init()
         with self.connection() as connection:
             shifts = connection.execute("DELETE FROM shifts WHERE status != 'running'").rowcount
-            connection.execute("DELETE FROM tasks WHERE status IN ('completed', 'failed', 'blocked')")
+            connection.execute("DELETE FROM tasks WHERE status IN ('completed', 'failed', 'blocked', 'written_off')")
         return shifts
 
     @staticmethod

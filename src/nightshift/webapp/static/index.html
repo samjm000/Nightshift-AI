@@ -99,6 +99,7 @@
               </div>
             </div>
             <div class="tasklist" id="tasklist"></div>
+            <div class="backlog-panel" id="backlog" hidden></div>
             <div class="legend-panel" id="legend" hidden></div>
           </div>
 
@@ -107,7 +108,9 @@
               <h2>Ledger</h2>
               <span id="ledgerSteps" class="sub"></span>
               <div class="grow"></div>
-              <button class="btn small" id="retryBtn" hidden><svg><use href="#i-retry"/></svg>Retry</button>
+              <button class="btn small" id="retryBtn" hidden title="Run it again on the next night, picking up from its last finished step"><svg><use href="#i-retry"/></svg>Next night</button>
+              <button class="btn small" id="backlogBtn" hidden title="Keep it for later: no night runs it until you send it back">Backlog</button>
+              <button class="btn small" id="writeOffBtn" hidden title="Give up on it: it leaves the queue but stays on record">Write off</button>
             </div>
             <div class="progress"><div id="progress"></div></div>
             <div class="doc" id="ledger"></div>
