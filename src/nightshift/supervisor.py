@@ -469,6 +469,7 @@ class Supervisor:
         plan, tree = Plan(**attempt["plan"]), attempt["validated_tree"]
         if self.stage_step(root, set(plan.files), accepted_tree, accepted_paths) != tree:
             raise NightShiftError("Validated files changed before review.", "permission")
+        attempt["lines"] = self.lines_changed(root, report, attempt, accepted_tree, tree)
         report["diff_stat"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat")
         report["patch"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", output_limit=32_000)
         patch = (self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv",
@@ -507,6 +508,23 @@ class Supervisor:
         checkpoint = {"tree": tree, "auto_commit": auto_commit, "step": step}
         task = self.update(task, checkpoint=checkpoint, report=redact(report))
         return self.finish(task, root)
+
+    def lines_changed(self, root: Path, report: dict, attempt: dict, accepted_tree: str, tree: str) -> dict | None:
+        """Lines this attempt itself added and removed, counted from the work kept before it on this
+        step, so the local model and the architect are each credited only with what they wrote."""
+        base = next((earlier["kept_tree"] for earlier in reversed(report["attempts"][:-1])
+                     if earlier.get("step") == attempt.get("step") and earlier.get("run", 0) == attempt.get("run", 0)
+                     and earlier.get("kept_tree")), accepted_tree)
+        try:
+            numstat = self.git.run(root, "diff", "--numstat", "--no-ext-diff", "--no-textconv", base, tree)
+        except NightShiftError:
+            return None
+        added = removed = 0
+        for line in numstat.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():  # binary files show "-"
+                added, removed = added + int(parts[0]), removed + int(parts[1])
+        return {"added": added, "removed": removed}
 
     def skip_step(self, task: Task, root: Path, decision: Decision) -> Task:
         """Mark a step the code already satisfies as done, with no change and no commit."""

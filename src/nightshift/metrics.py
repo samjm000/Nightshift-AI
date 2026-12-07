@@ -39,6 +39,56 @@ def percent(part: float, whole: float) -> float | None:
     return round(100 * part / whole, 1) if whole else None
 
 
+# Attempts whose work was kept: passed and accepted, or passed and kept to build on.
+KEPT = {"passed", "incomplete"}
+
+
+def utilisation(tasks: list[Task]) -> dict:
+    """How much of the work the local model did itself, rather than the architect writing it.
+
+    Counted from accepted work only: lines changed by attempts that passed validation, credited
+    to whoever wrote each attempt. Older records without line counts fall back to counting kept
+    attempts."""
+    attempts = [attempt for task in tasks for attempt in task.report.get("attempts", [])]
+    is_local = lambda attempt: attempt.get("by", "local") == "local"
+    kept = [attempt for attempt in attempts if attempt.get("outcome") in KEPT]
+    size = lambda attempt: (attempt.get("lines") or {}).get("added", 0) + (attempt.get("lines") or {}).get("removed", 0)
+    measured = [attempt for attempt in kept if attempt.get("lines") is not None]
+    local_lines = sum(size(attempt) for attempt in measured if is_local(attempt))
+    all_lines = sum(size(attempt) for attempt in measured)
+    done = [unit for task in tasks for unit in units(task) if unit["done"] and unit["attempts"]]
+    local_attempts = [attempt for attempt in attempts if is_local(attempt)]
+    code_percent = percent(local_lines, all_lines) if measured and all_lines else None
+    kept_percent = percent(sum(1 for attempt in kept if is_local(attempt)), len(kept))
+    return {
+        "local_utilisation_percent": code_percent if code_percent is not None else kept_percent,
+        "local_code_percent": code_percent,
+        "local_lines": local_lines if measured else None,
+        "architect_lines": all_lines - local_lines if measured else None,
+        "local_kept_percent": kept_percent,
+        "local_steps": sum(1 for unit in done if all(is_local(attempt) for attempt in unit["attempts"])),
+        "steps_with_attempts": len(done),
+        "local_steps_percent": percent(sum(1 for unit in done if all(is_local(a) for a in unit["attempts"])), len(done)),
+        "local_pass_percent": percent(sum(1 for attempt in local_attempts if attempt.get("outcome") in KEPT),
+                                      len(local_attempts)),
+    }
+
+
+def utilisation_line(figures: dict) -> str:
+    """One readable sentence, or empty when nothing was attempted."""
+    share = figures.get("local_utilisation_percent")
+    if share is None:
+        return ""
+    basis = (f"{share:g}% of the accepted code ({figures['local_lines']} of "
+             f"{figures['local_lines'] + figures['architect_lines']} lines changed)"
+             if figures.get("local_code_percent") is not None else f"{share:g}% of the accepted attempts")
+    steps = (f"; {figures['local_steps']} of {figures['steps_with_attempts']} finished steps with no architect takeover"
+             if figures.get("steps_with_attempts") else "")
+    passing = (f"; {figures['local_pass_percent']:g}% of its attempts passed"
+               if figures.get("local_pass_percent") is not None else "")
+    return f"wrote {basis}{steps}{passing}"
+
+
 def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: str = "",
                   pushing: bool = False, resources: dict | None = None, settings: dict | None = None,
                   benchmarking=None) -> dict:
@@ -160,6 +210,7 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
         "recovered_units": recovered,
         "resumed_after_handover": resumed_after_handover,
     }
+    metrics.update(utilisation(tasks))
     if benchmarking is None or getattr(benchmarking, "badges", True):
         metrics["badges"] = badges(metrics, pushing=pushing)
     return metrics

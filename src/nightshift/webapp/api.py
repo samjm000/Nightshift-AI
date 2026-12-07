@@ -30,7 +30,7 @@ from ..launching import worker_command
 from ..login import architect_login, open_login_terminal
 from ..process import own_group, redact
 from .. import keepawake, morning
-from ..metrics import BADGES
+from ..metrics import BADGES, utilisation
 from ..reporting import LIGHTS, render_ledger, render_overnight, step_lights, task_light
 from ..tasks import ACTIVE, UNFINISHED, State
 
@@ -203,6 +203,7 @@ class Api:
             "retries": max(0, len(attempts) - len(attempted)),
             "latest_commit": commits[-1][:7] if commits else "",
             "handovers": sum(len(task.report.get("handovers", [])) for task in tonight),
+            "local_share": utilisation(tonight)["local_utilisation_percent"],
             "pull_request": pull_request,
             "github_problem": next((task.report["github"]["problem"] for task in reversed(tonight)
                                     if task.report.get("github", {}).get("problem")), ""),

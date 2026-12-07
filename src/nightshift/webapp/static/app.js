@@ -407,6 +407,7 @@ function renderDash() {
     [d.pull_request ? `<a data-url="${escapeHtml(d.pull_request)}">${escapeHtml(d.latest_commit || "PR")}</a>`
       : escapeHtml(d.latest_commit || "—"), d.github_problem ? "Push failed" : "Latest commit", Boolean(d.github_problem)],
     [String(d.handovers), "Handovers"],
+    [d.local_share == null ? "—" : `${d.local_share}%`, "Local share"],
   ];
   setHtml($("#dash"), "dash", tiles.map(([value, label, problem], index) =>
     `<div${problem ? ' class="problem"' : ""} title="${index === 6 && d.github_problem ? escapeHtml(d.github_problem) : ""}">
@@ -425,7 +426,7 @@ function renderLedger() {
   $("#progress").style.width = `${Math.round(fraction * 100)}%`;
   const html = chosen
     ? markdown(chosen.ledger.replace(/^# NightShift ledger · \w+\n\n/, "# "),
-        {metaPrefixes: ["Branch:", "Source:", "State:", "Architect:", "Updated", "Run time:", "Base revision:", "Commit:"]})
+        {metaPrefixes: ["Branch:", "Source:", "State:", "Architect:", "Updated", "Run time:", "Local model:", "Base revision:", "Commit:"]})
     : `<div class="empty"><svg><use href="#i-terminal"/></svg><strong>Nothing selected</strong>
        Pick a task to see its plan, attempts, validation and review.</div>`;
   setHtml($("#ledger"), "ledger", html);
@@ -962,10 +963,10 @@ async function renderHistory() {
   const compare = data.compare;
   const pct = value => value === "unavailable" ? "—" : escapeHtml(value);
   $("#compare").innerHTML = compare.length
-    ? `<table><tr><th>Group</th><th>Shifts</th><th>Completion</th><th>First pass</th><th>Retry rate</th><th>Tokens/s</th><th>Interventions</th><th>Per step</th></tr>${
+    ? `<table><tr><th>Group</th><th>Shifts</th><th>Completion</th><th>First pass</th><th>Retry rate</th><th title="Share of accepted code the local model wrote itself">Local share</th><th>Tokens/s</th><th>Interventions</th><th>Per step</th></tr>${
       compare.map(row => `<tr><td>${escapeHtml(row.group)}</td><td>${row.shifts}</td>
         <td>${row.completion_percent ?? "—"}%</td><td>${row.first_pass_percent ?? "—"}%</td>
-        <td>${row.retry_rate_percent ?? "—"}%</td><td>${row.tokens_per_second ?? "—"}</td>
+        <td>${row.retry_rate_percent ?? "—"}%</td><td>${row.local_utilisation_percent ?? "—"}%</td><td>${row.tokens_per_second ?? "—"}</td>
         <td>${row.corrective_interventions ?? "—"}</td><td>${row.average_successful_subtask_seconds != null ? clock(row.average_successful_subtask_seconds) : "—"}</td></tr>`).join("")}</table>`
     : `<p class="hint">Finished shifts appear here, grouped for comparison.</p>`;
   $("#shifts").innerHTML = shifts.length

@@ -243,6 +243,27 @@ class Workspace(unittest.TestCase):
         self.assertEqual(len(requeued.report["previous_runs"]), 1)
         self.assertEqual(self.run_one().status, State.COMPLETED)
 
+    def test_local_model_utilisation_counts_the_lines_it_wrote(self):
+        from nightshift.metrics import utilisation
+        from nightshift.reporting import render_ledger
+        self.add()
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.report["attempts"][-1]["lines"], {"added": 1, "removed": 0})
+        figures = utilisation([task])
+        self.assertEqual(figures["local_utilisation_percent"], 100.0)
+        self.assertEqual((figures["local_lines"], figures["architect_lines"]), (1, 0))
+        self.assertIn("Local model: wrote 100% of the accepted code", render_ledger(task))
+        # An architect takeover is credited to the architect, and failed attempts count for no one.
+        task.report["attempts"] += [
+            {"step": None, "by": "architect:claude", "outcome": "passed", "lines": {"added": 2, "removed": 1}},
+            {"step": None, "by": "local", "outcome": "failed", "lines": {"added": 50, "removed": 0}},
+        ]
+        figures = utilisation([task])
+        self.assertEqual(figures["local_utilisation_percent"], 25.0)
+        self.assertEqual(figures["local_pass_percent"], 50.0)
+        self.assertEqual(figures["local_steps"], 0)
+
     def test_waiting_task_can_be_parked_and_returned_without_a_run_record(self):
         item = self.add()
         home = ["--home", str(self.home)]

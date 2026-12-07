@@ -124,6 +124,9 @@ def render_ledger(task: Task) -> str:
         f"Updated (UTC): {task.updated_at}",
         f"Run time: {format_elapsed(task.report.get('elapsed_seconds', 0))}",
     ]
+    from .metrics import utilisation, utilisation_line  # metrics imports this module
+    if used := utilisation_line(utilisation([task])):
+        lines.append(f"Local model: {used}")
     if task.base_commit:
         lines.append(f"Base revision: {task.base_commit}")
     if task.commit_sha:
