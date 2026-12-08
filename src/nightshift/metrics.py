@@ -4,6 +4,7 @@ A unit of work is a checklist step, or the whole task when it has no checklist. 
 was not measured is None, which reports show as "unavailable"; nothing here is estimated by a
 model. Badges follow mechanically from these numbers.
 """
+from dataclasses import replace
 from datetime import datetime
 
 from .reporting import task_tokens
@@ -72,6 +73,53 @@ def utilisation(tasks: list[Task]) -> dict:
         "local_pass_percent": percent(sum(1 for attempt in local_attempts if attempt.get("outcome") in KEPT),
                                       len(local_attempts)),
     }
+
+
+def within(time: str | None, start: str | None, end: str | None) -> bool:
+    return bool(time) and (not start or time >= start) and (not end or time <= end)
+
+
+def offload(tasks: list[Task], start: str | None = None, end: str | None = None) -> dict:
+    """Who did the night's work, for the finish screen's charts: the accepted code by writer, and
+    where the time went, including local attempts that were thrown away. Only attempts and
+    architect calls between start and end count, so a retried task's earlier nights don't."""
+    attempts = [attempt for task in tasks for attempt in task.report.get("attempts", [])
+                if within(attempt.get("started_at"), start, end)]
+    calls = [call for task in tasks for call in task.report.get("architect_calls", [])
+             if within(call.get("time"), start, end)]
+    picked = [replace(task, report={**task.report, "attempts": [a for a in task.report.get("attempts", [])
+                                                                 if a in attempts]}) for task in tasks]
+    figures = utilisation(picked)
+    run_time = lambda attempt: (attempt.get("executor") or {}).get("duration_seconds", 0) or 0
+    local = [attempt for attempt in attempts if attempt.get("by", "local") == "local"]
+    return {
+        **figures,
+        "seconds": {
+            "local_kept": round(sum(run_time(a) for a in local if a.get("outcome") in KEPT), 1),
+            "local_wasted": round(sum(run_time(a) for a in local if a.get("outcome") not in KEPT), 1),
+            "architect_planning": round(sum(call.get("seconds", 0) for call in calls), 1),
+            "architect_writing": round(sum(run_time(a) for a in attempts if a.get("by", "local") != "local"), 1),
+            "checks": round(sum(test.get("duration_seconds", 0) for a in attempts for test in a.get("tests", [])), 1),
+        },
+        "attempts": {"local": len(local), "architect": len(attempts) - len(local)},
+    }
+
+
+def offload_lines(figures: dict) -> list[str]:
+    """The same, in words, for the morning report."""
+    seconds = figures["seconds"]
+    total = sum(seconds.values())
+    if not total:
+        return []
+    hours = lambda value: f"{value / 3600:.1f} h"
+    share = lambda value: f"{round(100 * value / total)}%"
+    return [
+        f"- Local model, work kept: {hours(seconds['local_kept'])} ({share(seconds['local_kept'])})",
+        f"- Local model, attempts thrown away: {hours(seconds['local_wasted'])} ({share(seconds['local_wasted'])})",
+        f"- Architects planning and reviewing: {hours(seconds['architect_planning'])} ({share(seconds['architect_planning'])})",
+        f"- Architects writing code: {hours(seconds['architect_writing'])} ({share(seconds['architect_writing'])})",
+        f"- Checks (tests): {hours(seconds['checks'])} ({share(seconds['checks'])})",
+    ]
 
 
 def utilisation_line(figures: dict) -> str:
@@ -211,6 +259,7 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
         "resumed_after_handover": resumed_after_handover,
     }
     metrics.update(utilisation(tasks))
+    metrics["offload_seconds"] = offload(tasks, started, finished)["seconds"]
     if benchmarking is None or getattr(benchmarking, "badges", True):
         metrics["badges"] = badges(metrics, pushing=pushing)
     return metrics

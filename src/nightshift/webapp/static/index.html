@@ -186,11 +186,11 @@
               </select>
             </div>
             <div class="setting">
-              <div><div class="label">Local model attempts per step</div><div class="hint">How many tries the local model gets, with the architect's repair plan after each failure.</div></div>
-              <input type="number" class="field compact num" id="attempts" min="1" max="20" step="1">
+              <div><div class="label">Local model attempts per step</div><div class="hint">How many tries the local model gets, with the architect's repair plan after each failure. 0 runs architects only: no local model, and the architects write every change.</div></div>
+              <input type="number" class="field compact num" id="attempts" min="0" max="20" step="1">
             </div>
             <div class="setting">
-              <div><div class="label">Then the architect takes over</div><div class="hint">Attempts where Claude Code or Codex writes the change itself (file edits only, no commands). 0 turns this off. Uses more of your subscription.</div></div>
+              <div><div class="label">Then the architect takes over</div><div class="hint">Attempts where an architect writes the change itself (file edits only, no commands); each failed one passes to the next architect. 0 turns this off. Uses more of your subscription.</div></div>
               <input type="number" class="field compact num" id="takeover" min="0" max="5" step="1">
             </div>
             <div class="setting">
@@ -387,6 +387,7 @@
     <p class="lead" data-part="lead"></p>
     <div class="stats" data-part="stats"></div>
     <ul class="done-list" data-part="tasks"></ul>
+    <div class="offload" data-part="offload" hidden></div>
     <div class="badge-row" data-part="badges"></div>
     <div class="actions">
       <button class="btn ghost" data-act="close">Close</button>

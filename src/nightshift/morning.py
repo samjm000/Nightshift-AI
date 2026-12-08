@@ -7,7 +7,7 @@ from statistics import mean
 from . import hardware
 from .config import ARCHITECT_LABELS, Config
 from .inference.lmstudio import model_details
-from .metrics import BADGES, utilisation_line
+from .metrics import BADGES, offload_lines, utilisation_line
 from .process import redact
 
 UNAVAILABLE = "unavailable"
@@ -17,11 +17,13 @@ def settings_snapshot(config: Config, architects: list[str], tasks: list, start_
     """What a shift ran with, so a benchmark can be reproduced and compared."""
     executor = config.executor
     details = {}
-    if executor.provider == "aider" and executor.model:
+    architects_only = config.execution.max_attempts == 0 and executor.provider != "mock"
+    if executor.provider == "aider" and executor.model and not architects_only:
         details = model_details(executor.base_url, executor.model, os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY"))
     return {
         "architects": architects,
-        "model": executor.model if executor.provider == "aider" else "mock",
+        "model": "none (architects only)" if architects_only
+        else executor.model if executor.provider == "aider" else "mock",
         "model_server": details.get("server"),
         "quantization": details.get("quantization"),
         "context_window": details.get("context_window") or (executor.context_window or None),
@@ -123,6 +125,9 @@ def render_summary(metrics: dict, settings: dict, hardware_info: dict, kind: str
                                                  else f"{metrics['commits']} (local only)"),
              "- Estimated electricity cost: "
              + (f"{metrics['currency']}{cost:.2f} ({metrics['energy_source']})" if cost is not None else UNAVAILABLE)]
+    if seconds := metrics.get("offload_seconds"):
+        if spent := offload_lines({"seconds": seconds}):
+            lines.extend(["", "### Where the time went", "", *spent])
     if badges := metrics.get("badges"):
         lines.extend(["", "Badges: " + ", ".join(f"**{BADGES[key][0]}**" for key in badges)])
     lines.extend(["", "### Benchmark", "",

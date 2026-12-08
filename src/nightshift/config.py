@@ -108,7 +108,8 @@ class Config:
     benchmarking: Benchmarking = field(default_factory=Benchmarking)
 
 
-ZERO_ALLOWED = {"context_window", "architect_takeover"}
+# max_attempts 0 runs architects only: no local model, the architects write every change.
+ZERO_ALLOWED = {"context_window", "architect_takeover", "max_attempts"}
 
 
 def invalid(message: str) -> NightShiftError:
@@ -225,6 +226,8 @@ def load(path: Path) -> Config:
                 raise invalid(f"Invalid setting architect.providers.{name}.{key}.")
     if config.execution.max_attempts > 20 or config.execution.architect_takeover > 5:
         raise invalid("Use at most 20 local attempts and 5 architect takeover attempts per step.")
+    if config.execution.max_attempts == 0 and config.execution.architect_takeover == 0:
+        raise invalid("With no local attempts (architects only), allow at least 1 architect attempt per step.")
     if config.execution.pull_request and not config.execution.auto_push:
         raise invalid("execution.pull_request needs execution.auto_push: the branch must be pushed first.")
     if config.execution.auto_push and not config.execution.auto_commit:

@@ -30,7 +30,7 @@ from ..launching import worker_command
 from ..login import architect_login, open_login_terminal
 from ..process import own_group, redact
 from .. import keepawake, morning
-from ..metrics import BADGES, utilisation
+from ..metrics import BADGES, offload, utilisation
 from ..reporting import LIGHTS, render_ledger, render_overnight, step_lights, task_light
 from ..tasks import ACTIVE, UNFINISHED, State
 
@@ -646,12 +646,13 @@ class Api:
         if not shifts or shifts[0]["status"] == "running" or not shifts[0]["metrics"]:
             return None
         shift, metrics = shifts[0], shifts[0]["metrics"]
-        tasks = []
+        tasks, records = [], []
         for task_id in shift["task_ids"]:
             try:
                 task = self.db.get(task_id)
             except NightShiftError:
                 continue
+            records.append(task)
             tasks.append({"title": task.description, "done": task.status == State.COMPLETED,
                           "status": task.status.value})
         # The night only stops early at a problem every task would hit; then the rest are still queued.
@@ -666,6 +667,7 @@ class Api:
             "commits": metrics.get("commits", 0), "pushed": metrics.get("pushed_commits"),
             "pull_request": shift["links"].get("pull_request", ""), "branch": shift["links"].get("branch", ""),
             "badges": [BADGES[key][0] for key in metrics.get("badges", []) if key in BADGES],
+            "offload": offload(records, shift["started_at"], shift["finished_at"]),
         }
 
     def add_tasks(self, text: str) -> dict:

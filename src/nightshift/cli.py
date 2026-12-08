@@ -437,15 +437,22 @@ def execute(args: argparse.Namespace) -> int:
         if args.command == "retries":
             execution = config.execution
             if args.attempts is not None:
-                if not 1 <= args.attempts <= 20:
-                    raise NightShiftError("Use 1 to 20 local attempts.", "configuration")
+                if not 0 <= args.attempts <= 20:
+                    raise NightShiftError("Use 0 to 20 local attempts (0 runs architects only).", "configuration")
                 execution.max_attempts = args.attempts
             if args.takeover is not None:
                 if not 0 <= args.takeover <= 5:
                     raise NightShiftError("Use 0 to 5 architect takeover attempts.", "configuration")
                 execution.architect_takeover = args.takeover
+            if not execution.max_attempts and not execution.architect_takeover:
+                # Architects only, with nobody allowed to write: give them the default attempts.
+                execution.architect_takeover = 2
             if args.attempts is not None or args.takeover is not None:
                 save(config_path, config)
+            if not execution.max_attempts:
+                print(f"Architects only: no local model; the architects write each step, "
+                      f"up to {execution.architect_takeover} attempts per step.")
+                return 0
             print(f"{execution.max_attempts} local attempts per step, then "
                   + (f"{execution.architect_takeover} by the architect." if execution.architect_takeover
                      else "no architect takeover."))

@@ -486,3 +486,27 @@ textarea.field.area { height: auto; padding: 8px 11px; resize: vertical; line-he
 .doc p.stopped { margin: 6px 0; padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(239,68,68,.45);
   background: rgba(239,68,68,.12); color: #fecaca; }
 .doc p.stopped::before { content: "⚠ "; color: #ef4444; }
+
+/* Finish screen: how much the local model carried. */
+.over-card .offload { margin: 14px 0 4px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); text-align: left; }
+.over-card .offload[hidden] { display: none; }
+.offload-head, .time-head { color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 8px; }
+.offload-body { display: grid; grid-template-columns: 150px 1fr; gap: 18px; align-items: center; }
+.offload-share { margin: 0; display: grid; justify-items: center; gap: 6px; }
+.offload-share .donut { width: 108px; height: 108px; }
+.offload-share .donut text { text-anchor: middle; fill: var(--text); }
+.offload-share .donut .big { font: 600 22px var(--mono); }
+.offload-share .donut .small { font-size: 10px; fill: var(--faint); }
+.offload-share figcaption { font-size: 11.5px; color: var(--muted); line-height: 1.55; text-align: left; }
+.offload-share figcaption small { color: var(--faint); }
+.offload .key { display: inline-block; width: 9px; height: 9px; border-radius: 2px; background: var(--c); margin-right: 6px; }
+.bar-row { display: grid; grid-template-columns: 170px 1fr 56px; gap: 8px; align-items: center; font-size: 11.5px; padding: 3px 0; }
+.bar-label { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar-track { height: 10px; }
+.bar-track i { display: block; height: 100%; background: var(--c); border-radius: 0 4px 4px 0; }
+.bar-track i.hatch { background: repeating-linear-gradient(45deg, var(--c) 0 3px, transparent 3px 6px); outline: 1px solid var(--c); outline-offset: -1px; }
+.bar-row:hover .bar-label { color: var(--text); }
+.bar-value { font: 11.5px var(--mono); color: var(--text); text-align: right; }
+.offload-verdict { margin: 10px 0 0; font-size: 12px; color: var(--muted); }
+.over-card:has(.offload:not([hidden])) { width: min(700px, calc(100vw - 40px)); }
+@media (max-width: 640px) { .offload-body { grid-template-columns: 1fr; } }

@@ -280,6 +280,61 @@ class Workspace(unittest.TestCase):
         self.assertIn("Attempt 2 · local model · timed out", ledger)
         self.assertIn("Stopped: out of attempts · Attempt limit exhausted.", ledger)
 
+    def test_architects_only_writes_every_change_without_the_local_model(self):
+        class NoLocalModel(MockExecutor):
+            def implement(self, plan, worktree):
+                raise AssertionError("The local model was used in architects-only mode.")
+
+        self.config.execution.max_attempts = 0
+        self.config.execution.architect_takeover = 2
+        self.add()
+        task = self.run_one(executor=NoLocalModel())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertTrue(all(attempt["by"].startswith("architect:") for attempt in task.report["attempts"]))
+
+    def test_a_failed_written_attempt_passes_to_the_next_architect(self):
+        class Wrong(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / plan.files[0]).write_text("wrong\n")
+                return Result(["wrong"], 0, "", "", False, 0)
+
+        self.config.execution.max_attempts = 0
+        self.config.execution.architect_takeover = 2
+        self.add()
+        task = self.run_one(architects=[ArchitectConnection("first", MockArchitect()),
+                                        ArchitectConnection("second", MockArchitect())],
+                            editors={"first": Wrong(), "second": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["architect:first", "architect:second"])
+
+    def test_architects_only_needs_at_least_one_architect_attempt(self):
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["--home", str(self.home), "retries", "--attempts=0", "--takeover=0"]), 0)
+        self.assertIn("Architects only", out.getvalue())
+        self.assertEqual(load(self.home / "config.yaml").execution.architect_takeover, 2)
+
+    def test_offload_splits_the_night_by_who_did_the_work(self):
+        from nightshift.metrics import offload
+        item = self.add()
+        report = {"attempts": [
+            {"step": None, "by": "local", "outcome": "failed", "started_at": "2026-12-08T01:00:00",
+             "executor": {"duration_seconds": 600}},
+            {"step": None, "by": "local", "outcome": "passed", "started_at": "2026-12-08T01:20:00",
+             "executor": {"duration_seconds": 300}, "lines": {"added": 30, "removed": 0},
+             "tests": [{"duration_seconds": 20}]},
+            {"step": None, "by": "architect:codex", "outcome": "passed", "started_at": "2026-12-08T02:00:00",
+             "executor": {"duration_seconds": 120}, "lines": {"added": 10, "removed": 0}},
+            {"step": None, "by": "local", "outcome": "failed", "started_at": "2026-12-07T01:00:00",
+             "executor": {"duration_seconds": 9999}},
+        ], "architect_calls": [{"seconds": 90, "time": "2026-12-08T01:10:00"}]}
+        task = self.db.update(item, report=report)
+        figures = offload([task], "2026-12-08T00:00:00", "2026-12-08T06:00:00")
+        self.assertEqual(figures["seconds"], {"local_kept": 300, "local_wasted": 600, "architect_planning": 90,
+                                              "architect_writing": 120, "checks": 20})
+        self.assertEqual(figures["local_utilisation_percent"], 75.0)
+        self.assertEqual(figures["attempts"], {"local": 2, "architect": 1})
+
     def test_waiting_task_can_be_parked_and_returned_without_a_run_record(self):
         item = self.add()
         home = ["--home", str(self.home)]
@@ -1604,7 +1659,7 @@ class Components(unittest.TestCase):
     def test_invalid_yaml_values(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"
-            for content in ("execution: {max_attempts: 0}", "execution: {pull_request: true}",
+            for content in ("execution: {max_attempts: 0, architect_takeover: 0}", "execution: {pull_request: true}",
                             "execution: {auto_push: true, auto_commit: false}",
                             "executor: {provider: aider}", "validation: {commands: ['a && b']}",
                             "executor: {base_url: 'https://example.com/v1'}", "wrong: {}", "[broken"):

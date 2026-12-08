@@ -508,6 +508,9 @@ function showFinale(f) {
     `<li class="${task.done ? "ok" : task.status === "pending" ? "wait" : "bad"}"><span class="mark">${
       task.done ? "✓" : task.status === "pending" ? "·" : "!"}</span>${escapeHtml(task.title)}</li>`).join("")
     + (f.tasks.length > 12 ? `<li class="wait"><span class="mark">…</span>and ${f.tasks.length - 12} more</li>` : "");
+  const offload = $('[data-part="offload"]', modal);
+  offload.innerHTML = f.offload ? offloadCharts(f.offload) : "";
+  offload.hidden = !offload.innerHTML;
   $('[data-part="badges"]', modal).innerHTML = f.badges.map(name => `<span class="award">★ ${escapeHtml(name)}</span>`).join("");
   $('[data-act="pr"]', modal).hidden = !f.pull_request;
   $('[data-act="share"]', modal).hidden = !f.done;
@@ -523,6 +526,61 @@ function showFinale(f) {
     if (action === "share") { closeModal(); shareDialog(f.id); }
     if (action === "close") closeModal();
   });
+}
+
+/* How much of the night the local model carried: a donut of the accepted work by writer, and
+   bars for where the time went, including local attempts that were thrown away. */
+const OFFLOAD = {local: "#338ced", architect: "#e76624", checks: "#6b7280"};
+function offloadCharts(o) {
+  const s = o.seconds;
+  const total = Object.values(s).reduce((a, b) => a + b, 0);
+  const share = o.local_utilisation_percent;
+  if (share == null || !total) return "";
+  const hours = value => value >= 3600 ? `${(value / 3600).toFixed(1)} h` : `${Math.round(value / 60)} min`;
+  const pct = value => `${Math.round(100 * value / total)}%`;
+  const basis = o.local_code_percent != null
+    ? `${o.local_lines} of ${o.local_lines + o.architect_lines} lines changed` : "attempts that were kept";
+  // Donut: two arcs with a 2px surface gap where they meet.
+  const r = 46, c = 2 * Math.PI * r, localLen = c * share / 100;
+  const gap = share > 0 && share < 100 ? 2 : 0;
+  const arc = (length, offset, colour, label) => length > 0 ? `<circle r="${r}" cx="60" cy="60" fill="none" stroke="${colour}"
+      stroke-width="16" stroke-dasharray="${Math.max(0, length - gap)} ${c}" stroke-dashoffset="${-offset}"
+      transform="rotate(-90 60 60)"><title>${label}</title></circle>` : "";
+  const donut = `<svg viewBox="0 0 120 120" class="donut" role="img" aria-label="Local model wrote ${share}% of the accepted work">
+      <circle r="${r}" cx="60" cy="60" fill="none" stroke="var(--raised)" stroke-width="16"/>
+      ${arc(localLen, 0, OFFLOAD.local, `Local model: ${share}% (${basis})`)}
+      ${arc(c - localLen, localLen, OFFLOAD.architect, `Architects: ${Math.round((100 - share) * 10) / 10}%`)}
+      <text x="60" y="60" class="big">${Math.round(share)}%</text><text x="60" y="76" class="small">local</text></svg>`;
+  const rows = [
+    ["Local model · kept", s.local_kept, OFFLOAD.local, ""],
+    ["Local model · thrown away", s.local_wasted, OFFLOAD.local, "hatch"],
+    ["Architects · planning & review", s.architect_planning, OFFLOAD.architect, ""],
+    ["Architects · writing code", s.architect_writing, OFFLOAD.architect, ""],
+    ["Checks (tests)", s.checks, OFFLOAD.checks, ""],
+  ];
+  const widest = Math.max(...rows.map(row => row[1]), 1);
+  const bars = rows.map(([label, value, colour, style]) => `
+    <div class="bar-row" title="${label}: ${hours(value)} (${pct(value)} of the working time)">
+      <span class="bar-label">${label}</span>
+      <span class="bar-track"><i class="${style}" style="width:${Math.max(value ? 1.5 : 0, 100 * value / widest)}%;--c:${colour}"></i></span>
+      <span class="bar-value">${hours(value)}</span>
+    </div>`).join("");
+  const architects = s.architect_planning + s.architect_writing;
+  const verdict = s.local_wasted > architects
+    ? `The local model's thrown-away attempts took longer than all of the architects' work.`
+    : s.local_wasted > s.local_kept
+      ? `Most of the local model's time went on attempts that were thrown away.`
+      : `Most of the local model's time went into work that was kept.`;
+  return `<div class="offload-head">How much the local model carried</div>
+    <div class="offload-body">
+      <figure class="offload-share">${donut}
+        <figcaption><span class="key" style="--c:${OFFLOAD.local}"></span>Local model ${share}%<br>
+          <span class="key" style="--c:${OFFLOAD.architect}"></span>Architects ${Math.round((100 - share) * 10) / 10}%<br>
+          <small>of ${basis}; ${o.local_steps} of ${o.steps_with_attempts} steps with no takeover</small></figcaption>
+      </figure>
+      <div class="offload-time"><div class="time-head">Where the time went</div>${bars}</div>
+    </div>
+    <p class="offload-verdict">${verdict} ${o.attempts.local} local attempts, ${o.attempts.architect} written by architects.</p>`;
 }
 
 function shortDuration(seconds) {
@@ -1190,7 +1248,8 @@ function wire() {
   });
   $("#publishing").addEventListener("change", event => act(api("set_publishing", event.target.value)));
   const saveRetries = () => {
-    const attempts = Math.min(20, Math.max(1, parseInt($("#attempts").value, 10) || 5));
+    const typed = parseInt($("#attempts").value, 10);
+    const attempts = Math.min(20, Math.max(0, Number.isNaN(typed) ? 5 : typed));
     const takeover = Math.min(5, Math.max(0, parseInt($("#takeover").value, 10) || 0));
     act(api("set_retries", attempts, takeover));
   };

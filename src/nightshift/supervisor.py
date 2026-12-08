@@ -294,7 +294,12 @@ class Supervisor:
         for attempt_number in range(len(task.run_attempts) + 1, limit + 1):
             # The local model gets the first attempts; after that the architect writes the change itself.
             takeover = attempt_number > local_limit
-            writer = self.takeover_by(task.architect) if takeover else None
+            # Each written attempt that fails passes to the next architect that can edit: fresh eyes.
+            written = sum(item.get("by", "").startswith("architect:") for item in task.run_attempts)
+            writer = self.takeover_by(task.architect, written) if takeover else None
+            if takeover and writer is None and local_limit == 0:
+                raise NightShiftError("Architects only needs an architect that can edit files in the list: "
+                                      "Claude Code, Codex, or a recent Antigravity.", "configuration")
             if takeover and writer is None:
                 raise NightShiftError(
                     f"The local model used all {local_limit} attempts, and none of tonight's architects can "
@@ -302,7 +307,8 @@ class Supervisor:
                     "attempt_limit")
             number = task.attempts + 1
             # A task's first plan may split it into steps, each planned to fit the local model.
-            can_split = (not takeover and not previous and attempt_number == 1 and not task.report.get("steps")
+            can_split = ((not takeover or local_limit == 0) and not previous and attempt_number == 1
+                         and not task.report.get("steps")
                          and not task.report.get("pinned_base"))
             request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
                                    if takeover else feedback, can_split=can_split)
@@ -333,14 +339,14 @@ class Supervisor:
                                     "attempts." if idle >= 2 and not takeover else "")
             if skipped:
                 # Another local attempt would only spend the attempt, so the architect writes this one.
-                writer = self.takeover_by(task.architect)
+                writer = self.takeover_by(task.architect, written)
                 if writer is None:
                     raise NightShiftError(f"{skipped} None of tonight's architects can take over (only Claude "
                                           f"Code and Codex can edit files).", "attempt_limit")
                 takeover = True
             used = sum(item.get("by", "").startswith("architect:") for item in task.run_attempts)
             if takeover and used >= takeovers:
-                raise NightShiftError(f"{skipped or 'The local model used all its attempts.'} The architect has "
+                raise NightShiftError(f"{skipped or ('Architects only.' if not local_limit else 'The local model used all its attempts.')} The architect has "
                                       f"already written {used} attempts on this step.", "attempt_limit")
             report = task.report
             attempts = report.setdefault("attempts", [])
@@ -432,15 +438,14 @@ class Supervisor:
         report["split_by"] = task.architect
         return self.update(task, report=redact(report))
 
-    def takeover_by(self, lead: str | None) -> str | None:
+    def takeover_by(self, lead: str | None, turn: int = 0) -> str | None:
         """Who writes a takeover change: the leading architect if it can edit files, otherwise the
-        first architect after it in your order that can (Antigravity and Grok only plan)."""
+        first after it in your order that can (Grok, and Antigravity before its edit mode, only plan).
+        Later turns on the same step go round the editing architects in order."""
         names = list(self.architects)
         start = names.index(lead) if lead in names else 0
-        for name in names[start:] + names[:start]:
-            if self.editor(name) is not None:
-                return name
-        return None
+        editors = [name for name in names[start:] + names[:start] if self.editor(name) is not None]
+        return editors[turn % len(editors)] if editors else None
 
     def editor(self, name: str | None) -> Executor | None:
         """The architect's own file editor for a takeover, if it has one."""

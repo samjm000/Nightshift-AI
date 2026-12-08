@@ -91,6 +91,10 @@ def live_check(name: str, config: Config, home: Path) -> tuple[str, str]:
     return "ok", f"Answered a test request in {monotonic() - started:.0f}s."
 
 
+# Architects with their own file editor, who can write a change rather than only plan it.
+EDITING_ARCHITECTS = {"claude", "codex", "agy"}
+
+
 def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
     checks: list[Check] = []
     runner = Runner()
@@ -185,7 +189,12 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
 
     # Local model: reachable, offering the configured model, and answering a chat message.
     executor = config.executor
-    if executor.provider == "aider":
+    if config.execution.max_attempts == 0 and executor.provider != "mock":
+        add("model", "Local model", "ok", "Not used: architects only, so the architects write every change.")
+        if real_architects and not any(name in EDITING_ARCHITECTS for name in config.architect.preferred()):
+            add("editors", "Architects only", "fail",
+                "Add Claude Code, Codex or Antigravity: an architect that can edit files.", "architect_sign_in")
+    elif executor.provider == "aider":
         api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
         try:
             if executor.model not in list_models(executor.base_url, api_key):
