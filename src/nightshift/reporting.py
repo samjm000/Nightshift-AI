@@ -111,6 +111,59 @@ def failure_excerpt(output: str, limit: int = 400) -> str:
     return excerpt if len(excerpt) <= limit else excerpt[:limit].rstrip() + " …"
 
 
+OUTCOMES = {"passed": "passed", "failed": "failed", "no_changes": "no changes", "incomplete": "kept, unfinished"}
+STOP_LABELS = {"attempt_limit": "out of attempts", "runtime": "night's time limit reached", "protocol": "unreadable architect reply",
+               "interrupted": "interrupted", "authentication": "signed out", "rate_limit": "usage limit",
+               "timeout": "timed out", "inference": "local model unavailable"}
+# Lines in a check's output that say what went wrong: Godot parse and script errors, failing tests, tracebacks.
+PROBLEM = re.compile(r"(Parse Error|SCRIPT ERROR|ERROR:|^FAIL|FAILED|Error:|Traceback|AssertionError|Exception)")
+
+
+def outcome_label(attempt: dict) -> str:
+    if (attempt.get("executor") or {}).get("timed_out") and attempt.get("outcome") != "passed":
+        return "timed out"
+    return OUTCOMES.get(attempt.get("outcome"), attempt.get("outcome") or "in progress")
+
+
+def attempt_writer(attempt: dict) -> str:
+    by = attempt.get("by", "local")
+    return "local model" if by == "local" else f"architect ({by.split(':', 1)[1]})"
+
+
+def attempt_time(attempt: dict) -> str:
+    seconds = (attempt.get("executor") or {}).get("duration_seconds")
+    return f" · {format_elapsed(seconds)}" if seconds else ""
+
+
+def failing_lines(attempt: dict, limit: int = 8) -> list[str]:
+    """The few output lines that say why validation failed, without repeats."""
+    found = []
+    for test in attempt.get("tests", []):
+        if test.get("returncode") == 0 and not test.get("timed_out"):
+            continue
+        for line in (test.get("stdout", "") + "\n" + test.get("stderr", "")).splitlines():
+            line = " ".join(line.split())[:240]
+            if line and PROBLEM.search(line) and line not in found:
+                found.append(line)
+                if len(found) == limit:
+                    return found
+    return found
+
+
+def attempt_cause(attempt: dict) -> str:
+    if attempt.get("outcome") in {"passed", None}:
+        return ""
+    if attempt.get("outcome") == "incomplete":
+        return ""
+    if (attempt.get("executor") or {}).get("timed_out"):
+        return "ran out of time"
+    if attempt.get("outcome") == "no_changes":
+        return "edited nothing"
+    problems = failing_lines(attempt, 20)
+    specific = next((line for line in problems if re.search(r"Parse Error|SCRIPT ERROR|^FAIL:", line)), None)
+    return (specific or (problems[0] if problems else ""))[:160]
+
+
 def render_ledger(task: Task) -> str:
     lines = [
         f"# NightShift ledger · {task.id}",
@@ -150,14 +203,24 @@ def render_ledger(task: Task) -> str:
                       "The task was unclear here, so the architect went with its best guess:", "", *guesses])
     attempts = [attempt for attempt in task.report.get("attempts", []) if attempt.get("run", 0) == task.run]
     if attempts:
+        ran = [item for item in attempts if item.get("run", 0) == task.run]
+        if len(ran) > 1:
+            lines.extend(["", "## Attempts this run", ""])
+            for item in ran:
+                lines.append(f"- Attempt {item['number']} · {attempt_writer(item)} · {outcome_label(item)}"
+                             f"{attempt_time(item)}" + (f" · {cause}" if (cause := attempt_cause(item)) else ""))
         lines.extend(["", "## Latest attempt", ""])
         attempt = attempts[-1]
         by = attempt.get("by", "local")
         writer = "the local model" if by == "local" else f"written by the architect ({by.split(':', 1)[1]}) after the local model's attempts"
-        lines.append(f"Attempt {attempt['number']}: {attempt.get('outcome', 'in progress')} · {writer}")
+        lines.append(f"Attempt {attempt['number']}: {outcome_label(attempt)} · {writer}")
         lines.append(attempt["plan"]["summary"][:1000])
+        if (attempt.get("executor") or {}).get("timed_out"):
+            lines.append("- Ran out of time before finishing its edit.")
         for test in attempt.get("tests", []):
             lines.append(f"- Validation: exit {test['returncode']}" + (" (timeout)" if test["timed_out"] else ""))
+        if problems := failing_lines(attempt):
+            lines.extend(["", "Failing checks:", "", *("    " + line for line in problems), ""])
         if review := attempt.get("review"):
             lines.append(f"- Review: kept, but unfinished. {' '.join(review.split())[:1000]}")
     if handovers := task.report.get("handovers"):
@@ -165,7 +228,8 @@ def render_ledger(task: Task) -> str:
         for event in handovers:
             lines.append(f"- {event['time']}: {event['from']} → {event['to']} ({event['reason']})")
     if error := task.report.get("error"):
-        lines.extend(["", f"Blocked or interrupted work: {error['kind']} · {error['message'][:1000]}"])
+        lines.extend(["", "## Why it stopped", "", f"Stopped: {STOP_LABELS.get(error['kind'], error['kind'])} · "
+                      f"{error['message'][:1000]}"])
     if runs := task.report.get("previous_runs"):
         lines.extend(["", "## Previous runs", "",
                       "Retried by you. Their attempts are kept for the architect, and this run starts afresh.", ""])

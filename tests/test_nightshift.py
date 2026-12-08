@@ -264,6 +264,22 @@ class Workspace(unittest.TestCase):
         self.assertEqual(figures["local_pass_percent"], 50.0)
         self.assertEqual(figures["local_steps"], 0)
 
+    def test_ledger_names_what_broke_in_each_attempt_and_why_the_task_stopped(self):
+        from nightshift.reporting import render_ledger
+        item = self.add()
+        report = {"attempts": [
+            {"number": 1, "step": None, "by": "local", "plan": {"summary": "First go"}, "outcome": "failed",
+             "executor": {"duration_seconds": 60, "timed_out": False},
+             "tests": [{"returncode": 1, "timed_out": False, "stderr": "",
+                        "stdout": "ok tests/a.gd\nSCRIPT ERROR: Parse Error: Identifier \"x\" not declared\n"}]},
+            {"number": 2, "step": None, "by": "local", "plan": {"summary": "Second go"}, "outcome": "failed",
+             "executor": {"duration_seconds": 900, "timed_out": True}},
+        ], "error": {"kind": "attempt_limit", "message": "Attempt limit exhausted."}}
+        ledger = render_ledger(self.db.update(item, report=report))
+        self.assertIn('Attempt 1 · local model · failed · 1m 0.0s · SCRIPT ERROR: Parse Error: Identifier "x"', ledger)
+        self.assertIn("Attempt 2 · local model · timed out", ledger)
+        self.assertIn("Stopped: out of attempts · Attempt limit exhausted.", ledger)
+
     def test_waiting_task_can_be_parked_and_returned_without_a_run_record(self):
         item = self.add()
         home = ["--home", str(self.home)]

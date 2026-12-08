@@ -31,6 +31,14 @@ function inline(text) {
 }
 
 /* Renders the Markdown NightShift writes: headings, lists, checklists, tables, indented blocks. */
+// Attempt results, coloured so a failure stands out from work that passed or was kept.
+const OUTCOME_CLASS = {"failed": "bad", "timed out": "bad", "no changes": "bad", "kept, unfinished": "warn",
+                       "passed": "good", "in progress": "live"};
+function outcomeTag(text) {
+  return text.replace(/(^|· |: )(failed|timed out|no changes|kept, unfinished|passed|in progress)( ·|$)/,
+    (all, before, outcome, after) => `${before}<span class="outcome ${OUTCOME_CLASS[outcome]}">${outcome}</span>${after}`);
+}
+
 function markdown(source, {metaPrefixes = []} = {}) {
   const lines = source.replace(/\r/g, "").split("\n");
   const out = [];
@@ -74,7 +82,10 @@ function markdown(source, {metaPrefixes = []} = {}) {
       out.push(`<li class="check${done ? " done" : ""}"><span class="box">${done ? "✓" : ""}</span><span>${inline(match[3])}</span></li>`);
     } else if ((match = /^(\s*)- (.*)$/.exec(line))) {
       if (list !== "ul") { closeList(); out.push("<ul>"); list = "ul"; }
-      out.push(`<li${match[1] ? ' class="sub"' : ""}>${inline(match[2])}</li>`);
+      const attempt = /^Attempt \d+ · /.test(match[2]);
+      const failed = attempt && / · (failed|timed out|no changes) · /.test(match[2] + " · ");
+      out.push(`<li class="${[match[1] ? "sub" : "", attempt ? "attempt" : "", failed ? "failed" : ""].filter(Boolean).join(" ")}">${
+        attempt ? outcomeTag(inline(match[2])) : inline(match[2]).replace(/^Validation: exit ([1-9]\d*)/, 'Validation: <span class="outcome bad">exit $1</span>')}</li>`);
     } else if ((match = /^\d+\. (.*)$/.exec(line))) {
       if (list !== "ol") { closeList(); out.push("<ol>"); list = "ol"; }
       out.push(`<li>${inline(match[1])}</li>`);
@@ -85,6 +96,15 @@ function markdown(source, {metaPrefixes = []} = {}) {
       kv = kv || [];
       const value = match[1] === "State" ? `<span class="s-${escapeHtml(match[2])}">${inline(match[2])}</span>` : inline(match[2]);
       kv.push(`<dt>${escapeHtml(match[1].replace(" (UTC)", ""))}</dt><dd>${value}</dd>`);
+    } else if (/^Stopped: /.test(line)) {
+      closeList();
+      out.push(`<p class="stopped">${inline(line.slice(9))}</p>`);
+    } else if (/^Attempt \d+: /.test(line)) {
+      closeList();
+      out.push(`<p class="attempt-head">${outcomeTag(inline(line))}</p>`);
+    } else if (line === "Failing checks:") {
+      closeList();
+      out.push(`<p class="failing">Failing checks</p>`);
     } else if (/^(Token speed|Local model:)/.test(line)) {
       closeList();
       out.push(`<p class="note">${inline(line)}</p>`);

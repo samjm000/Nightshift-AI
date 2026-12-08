@@ -472,3 +472,17 @@ textarea.field.area { height: auto; padding: 8px 11px; resize: vertical; line-he
   color: var(--muted); cursor: pointer; }
 .backlog-panel .task { height: 34px; }
 .backlog-panel .task.written_off .title { color: var(--faint); text-decoration: line-through; }
+
+/* Ledger: attempt results and why a task stopped, coloured to stand out. */
+.doc .outcome { display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11.5px; font-weight: 600; line-height: 18px; }
+.doc .outcome.bad { color: #fecaca; background: rgba(239,68,68,.22); }
+.doc .outcome.warn { color: #fde68a; background: rgba(245,158,11,.2); }
+.doc .outcome.good { color: #bbf7d0; background: rgba(34,197,94,.18); }
+.doc .outcome.live { color: var(--accent); background: var(--raised); }
+.doc li.attempt { list-style: none; margin-left: -20px; padding: 4px 10px; border-left: 3px solid var(--border); font-size: 12.5px; }
+.doc li.attempt.failed { border-left-color: #ef4444; }
+.doc p.attempt-head { font-weight: 600; margin-top: 6px; }
+.doc p.failing { margin: 10px 0 0; color: #fca5a5; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+.doc p.stopped { margin: 6px 0; padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(239,68,68,.45);
+  background: rgba(239,68,68,.12); color: #fecaca; }
+.doc p.stopped::before { content: "⚠ "; color: #ef4444; }
