@@ -6,6 +6,7 @@ state comes from each provider's own status command, and GitHub write access fro
 push that changes nothing.
 """
 import json
+from contextlib import contextmanager
 import os
 import shutil
 from dataclasses import asdict, dataclass
@@ -14,7 +15,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
-from . import hardware, keepawake
+from . import detection, hardware, keepawake
 from .config import ARCHITECT_LABELS, Config
 from .errors import NightShiftError
 from .git_manager import Git
@@ -24,8 +25,14 @@ from .managed_tools import find_github_cli
 from .process import Runner, redact
 from .providers.base import ArchitectRequest
 from .providers.registry import architect_for
+from .test_runner import validate
+from .executors.aider import CHARS_PER_TOKEN, file_budget, needed_tokens
 
 MIN_FREE_GB = 2
+# The last validation command that passed on the untouched project, and on which commit.
+BASELINE = "validation-baseline.json"
+# The most files one suggested split task covers, one step each.
+MAX_SPLIT_FILES = 6
 
 
 @dataclass
@@ -84,6 +91,10 @@ def live_check(name: str, config: Config, home: Path) -> tuple[str, str]:
     return "ok", f"Answered a test request in {monotonic() - started:.0f}s."
 
 
+# Architects with their own file editor, who can write a change rather than only plan it.
+EDITING_ARCHITECTS = {"claude", "codex", "agy"}
+
+
 def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
     checks: list[Check] = []
     runner = Runner()
@@ -112,9 +123,12 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
             add("project", "Project", "fail", str(exc), "connect_project")
     if (real_architects or config.executor.provider != "mock") and not config.validation.commands:
         add("validation", "Validation command", "fail",
-            "Set the command that checks each change (for example pytest -q).", "connect_project")
+            "Set the command that checks each change (for example pytest -q).", "validation")
     elif config.validation.commands:
-        add("validation", "Validation command", "ok", " ".join(config.validation.commands[0]))
+        # The demo's check expects the demo's change, so only a real night tries it on the untouched project.
+        state, detail = (baseline(config, home, runner) if config.executor.provider != "mock" and project.repository
+                         else ("ok", " ".join(config.validation.commands[0])))
+        add("validation", "Validation command", state, detail, "validation")
 
     # GitHub: signed in, and allowed to push, so the first push at 1am can't be the first time we find out.
     if config.execution.auto_push and project.repository:
@@ -175,7 +189,12 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
 
     # Local model: reachable, offering the configured model, and answering a chat message.
     executor = config.executor
-    if executor.provider == "aider":
+    if config.execution.max_attempts == 0 and executor.provider != "mock":
+        add("model", "Local model", "ok", "Not used: architects only, so the architects write every change.")
+        if real_architects and not any(name in EDITING_ARCHITECTS for name in config.architect.preferred()):
+            add("editors", "Architects only", "fail",
+                "Add Claude Code, Codex or Antigravity: an architect that can edit files.", "architect_sign_in")
+    elif executor.provider == "aider":
         api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
         try:
             if executor.model not in list_models(executor.base_url, api_key):
@@ -185,6 +204,9 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
             extra = ", ".join(str(value) for value in (details.get("quantization"),
                               details.get("context_window") and f"{details['context_window']:,} context") if value)
             add("model", "Local model", "ok", f"{executor.model} answered" + (f" ({extra})." if extra else "."))
+            if project.repository and (window := details.get("context_window") or executor.context_window):
+                if warning := context_warning(Path(project.repository), executor, int(window), runner, home):
+                    add("context", "Model context", "warn", warning, "detect_model")
         except NightShiftError as exc:
             add("model", "Local model", "fail", str(exc), "detect_model")
         if not shutil.which(executor.executable):
@@ -216,6 +238,165 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
             "local model can't finish will fail. Antigravity and Grok only plan: add Claude Code or Codex "
             "to take over.", "architect_sign_in")
     return checks
+
+
+def starting_point(config: Config, git: Git) -> str:
+    project = config.project
+    repo = Path(project.repository)
+    return git.resolve_base(repo, project.source_ref) if project.source_ref else git.base(repo, project.protected_branch)
+
+
+@contextmanager
+def untouched_copy(git: Git, repo: Path, source: str):
+    """A throwaway checkout of the project at its starting point, with its installed packages."""
+    with TemporaryDirectory(prefix="nightshift-baseline-") as directory:
+        root = Path(directory) / "project"
+        git.run(repo, "worktree", "add", "--detach", "--", str(root), source)
+        try:
+            git.link_dependencies(repo, root)
+            yield root
+        finally:
+            try:
+                git.run(repo, "worktree", "remove", "--force", "--", str(root))
+            except NightShiftError:
+                git.run(repo, "worktree", "prune")
+
+
+def remember(home: Path, source: str, commands: list[list[str]]) -> None:
+    try:
+        (home / BASELINE).write_text(json.dumps({"commit": source, "commands": commands}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def failure(result, timeout: int) -> str:
+    reason = f"timed out after {timeout}s" if result.timed_out else f"exit {result.returncode}"
+    return f"{reason}: " + " ".join(f"{result.stderr}\n{result.stdout}".split())[-300:]
+
+
+def baseline(config: Config, home: Path, runner: Runner) -> tuple[str, str]:
+    """Run the validation command on the untouched project. If it already fails there, every
+    attempt tonight fails however good the change is, so find out now. A pass is remembered
+    for that commit and command, so checking again before the start is instant."""
+    commands, timeout = config.validation.commands, config.validation.timeout_seconds
+    shown = " ".join(commands[0])
+    git = Git(runner, home)
+    try:
+        source = starting_point(config, git)
+    except NightShiftError as exc:
+        return "fail", f"{shown}: couldn't find the project's starting point ({exc})."
+    try:
+        if json.loads((home / BASELINE).read_text(encoding="utf-8")) == {"commit": source, "commands": commands}:
+            return "ok", f"{shown} (passes on {source[:7]})."
+    except (OSError, ValueError):
+        pass
+    try:
+        with untouched_copy(git, Path(config.project.repository), source) as root:
+            results = validate(runner, root, commands, timeout)
+    except NightShiftError as exc:
+        return "fail", f"{shown}: couldn't try it on the project ({exc}). Use Detect to find one that works."
+    failed = next((result for result in results if not result.ok), None)
+    if failed is None:
+        remember(home, source, commands)
+        return "ok", f"{shown} (passes on {source[:7]})."
+    (home / BASELINE).unlink(missing_ok=True)
+    return "fail", (f"Fails on the project before any change, so every task would fail. Use Detect, or "
+                    f"change it to the command that runs this project's tests. {shown}: {failure(failed, timeout)}")
+
+
+def detect(config: Config, home: Path, runner: Runner) -> dict:
+    """Try each likely check on the untouched project and return the first that passes."""
+    git = Git(runner, home)
+    repo = Path(config.project.repository)
+    source = starting_point(config, git)
+    timeout = config.validation.timeout_seconds
+    tried = []
+    with untouched_copy(git, repo, source) as root:
+        for candidate in detection.candidates(root, git.tracked(root), repo):
+            try:
+                results = validate(runner, root, [candidate.command], timeout)
+            except NightShiftError as exc:
+                tried.append({"label": candidate.label, "ok": False, "detail": str(exc)})
+                continue
+            if results[-1].ok:
+                remember(home, source, [candidate.command])
+                return {"found": True, "command": candidate.command, "label": candidate.label,
+                        "kind": candidate.kind, "commit": source[:7], "tried": tried}
+            tried.append({"label": candidate.label, "ok": False, "detail": failure(results[-1], timeout)})
+    return {"found": False, "tried": tried}
+
+
+def context_warning(repo: Path, executor, window: int, runner: Runner, home: Path) -> str:
+    """A warning when the project's biggest source files won't fit in the local model's context.
+    Servers cut an oversized prompt without saying so: the model then never sees the files."""
+    from .attachments import CODE_TYPES
+    try:
+        names = Git(runner, home).tracked(repo)
+    except NightShiftError:
+        return ""
+    sizes = []
+    for name in names:
+        path = repo / name
+        if Path(name).suffix.lower() in CODE_TYPES and path.is_file() and not path.is_symlink():
+            sizes.append((path.stat().st_size, name))
+    if not sizes:
+        return ""
+    size, name = max(sizes)
+    limit = file_budget(executor.args, window, executor.timeout_seconds)
+    if size <= limit:
+        return ""
+    needed = needed_tokens(executor.args, size, 0)
+    if needed > window:
+        suggestion = next(value for value in (16_384, 32_768, 49_152, 65_536, 131_072, 262_144, needed)
+                          if value >= needed)
+        return (f"The model has {window:,} tokens of context, but editing {name} (about "
+                f"{int(size / CHARS_PER_TOKEN):,} tokens) needs about {needed:,}. Plans that touch it will go "
+                f"straight to the architect. Load the model with at least {suggestion:,} context in LM Studio, "
+                f"or split the file.")
+    return (f"{name} ({size // 1024} KB) is more than the model can rewrite in one "
+            f"{executor.timeout_seconds // 60}-minute attempt (about {limit // 1024} KB), so plans that touch it "
+            f"go to the architect. Splitting large files (the suggested first task) fixes this.")
+
+
+SPLIT_TASK = "Split the largest files into smaller, focused files the local model can work on"
+
+
+def split_suggestion(config: Config, home: Path, runner: Runner) -> dict | None:
+    """A first task for a project whose biggest source files crowd the local model out: split
+    them, one step each. A file over half of what one plan can hand the model leaves too little
+    room for the other files a change usually touches."""
+    executor = config.executor
+    if executor.provider != "aider" or not config.project.repository:
+        return None
+    details = model_details(executor.base_url, executor.model, os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY"))
+    window = details.get("context_window") or executor.context_window
+    if not isinstance(window, int) or window <= 0:
+        return None
+    from .attachments import CODE_TYPES
+    limit = file_budget(executor.args, window, executor.timeout_seconds)
+    target = limit // 2
+    repo = Path(config.project.repository)
+    try:
+        names = Git(runner, home).tracked(repo)
+    except NightShiftError:
+        return None
+    large = []
+    for name in names:
+        path = repo / name
+        if Path(name).suffix.lower() in CODE_TYPES and path.is_file() and not path.is_symlink():
+            if (size := path.stat().st_size) > target:
+                large.append((size, name))
+    if not large:
+        return None
+    large.sort(reverse=True)
+    files = [{"name": name, "kb": round(size / 1024)} for size, name in large[:MAX_SPLIT_FILES]]
+    target_kb = max(1, target // 1024)
+    steps = [f"Split {item['name']} ({item['kb']} KB) into smaller, focused files of under {target_kb} KB each, "
+             f"without changing what the program does. Move whole functions or sections into new files, keep "
+             f"every existing name, signal and path working from the old file so nothing else has to change, "
+             f"and keep every existing test passing." for item in files]
+    return {"description": SPLIT_TASK, "steps": steps, "files": files, "model": executor.model,
+            "context": window, "target_kb": target_kb}
 
 
 def blocking(checks: list[Check]) -> list[Check]:

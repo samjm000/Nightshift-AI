@@ -210,20 +210,70 @@ checkboxes or one per line) and each line becomes its own task, in order. Headin
 as "Bugs:" are skipped. Before each step the architect sees the repository's file list
 and the most relevant files (the README first), plans the change, and the local model
 makes it. Tasks run one after another on the night's branch, each building on the last.
+A task that can't be finished commits nothing, so the night carries on with the next one;
+it only stops early for a problem every task would hit (signed out, the model server down,
+a missing tool) or after three failed tasks in a row.
+
+### Unclear tasks get a best guess
+
+Nobody can answer questions at 3am, so the architect doesn't stop to ask. Where a task is
+unclear, or mentions something it can't see (a video, a picture, an earlier conversation), it
+picks the most reasonable reading that fits the project, carries on, and writes down each
+guess. If it blocks anyway, it's asked once more for its best guess. It still stops for things
+a guess can't settle safely: secrets, credentials, payments, deleting data, or anything
+outside the project. Every guess is listed under **Assumptions to check** in the morning
+handover, in the task's ledger and in the pull request.
+
+### Working with a small local model
+
+NightShift plans around what the local model can handle. Each plan request tells the
+architect how much file text the model can take in one attempt (from its loaded context and
+how fast it reads and writes) and the sizes of the larger files, so plans stay small. On a
+task's first plan the architect may split it into 2 to 8 steps, each tested and committed on
+its own. A plan that still won't fit goes back to the architect once; after that, or after
+two attempts that change nothing, the architect writes that step itself.
+
+Aider is asked for search-and-replace edits unless your configuration says otherwise.
+Rewriting whole files is far slower: a 12B model at about 15 tokens a second can't rewrite a
+30 KB file within an attempt, but edited one correctly in 20 seconds this way.
+
+When a connected project has files too big for the local model to work on alongside others,
+the window suggests a first task that splits them, one step per file (`nightshift task
+suggest --add` from the command line). It runs before the rest of the queue, and from then
+on the local model can take on much more of the work.
 When the night ends the window shows what got done, with the pull request and any badges;
 when everything on the list is done, it says so with a little celebration.
+
+## How each change is checked
+
+Leave the validation command empty when you connect a project (or press **Detect** in
+Setup, or run `nightshift project detect-validation --save`) and NightShift finds one: it
+reads the files your tools leave at the top of the project, tries each likely command on
+an untouched copy, and keeps the first that passes. Test suites come first: `npm`/`pnpm`/
+`yarn test`, pytest or unittest (with the project's own `.venv`), `cargo test`, `go test`,
+`swift test`, `dotnet test`, Gradle, Maven, RSpec, PHPUnit, `make test`, and Godot test
+scripts (GUT, or `tests/test_*.gd` scripts that extend `SceneTree` and quit non-zero on
+failure). Where a project has no tests, it falls back to a build or syntax check, such as
+`npm run build`, a TypeScript type check, a Python syntax check or Godot's script check.
+That catches broken code but not wrong behaviour, and the window says so.
+
+Checks named `nightshift:…` are built into NightShift and work the same on every computer.
+Task worktrees borrow the project's installed `node_modules`, so JavaScript tests run
+without reinstalling; the link is never part of a commit.
 
 ## Ready for tonight
 
 Nothing NightShift runs may stop and wait for a person in the middle of the night. Before
 a night starts, **Start NightShift** (or `nightshift ready`) checks, while you are awake:
 
-- the project, its Git name and email, and the validation command;
+- the project, its Git name and email, and that the validation command passes on the
+  untouched project (a command that already fails there would fail every task);
 - GitHub sign-in, and push access, proved with a dry-run push that changes nothing;
 - each architect's sign-in, from the provider's own status command (`nightshift ready
   --live` or **Full check** also sends each one a tiny test request, which surfaces any
   one-time macOS keychain prompt now rather than at 3am);
-- that the local model answers a chat message;
+- that the local model answers a chat message, and has enough context for the project's
+  biggest source file (a plan that won't fit goes straight to the architect instead);
 - that the computer can be kept awake, free disk space and memory.
 
 A signed-out architect is skipped for the night and the next one in your order leads;
@@ -244,9 +294,9 @@ no Git name and email, uses your GitHub name with GitHub's private noreply addre
 |---|---|
 | Grey | Queued |
 | Red | Being worked on |
-| Amber | Done and committed, not yet on GitHub (or publishing is off) |
+| Amber | Completed: done and committed (not yet on GitHub, or publishing is off) |
 | Green | Verified, committed and confirmed pushed to GitHub |
-| Flashing red | Failed or blocked (a steady ring when the system asks for reduced motion) |
+| Flashing purple | Failed or blocked (a steady ring when the system asks for reduced motion) |
 
 Every light has a text label. Green comes only from a successful push, never from a model
 saying it is finished. Above the task list: the current architect, local model, active
@@ -297,8 +347,10 @@ mock executor.
 - Authentication, usage limits, timeouts and transient service failures hand the
   task, with its ledger, to the next architect in your order. When none is left the
   task is blocked and the batch stops. After resolving a blocker, run
-  `nightshift task retry TASK_ID` to requeue the task with its remaining
-  attempt budget. Use the same command for interrupted work.
+  `nightshift task retry TASK_ID` (or **Retry** in the app) to requeue the task.
+  The stopped run, with its error, moves to the task's **Previous runs**, and the
+  retry starts with a full attempt budget; the architect still sees the earlier
+  attempts in its handover. Use the same command for interrupted work.
 - The next run marks unfinished execution as interrupted and reconciles any
   persisted validated commit checkpoint. Inspect interrupted or failed
   worktrees before continuing. Worktrees are retained for review.

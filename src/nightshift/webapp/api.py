@@ -23,15 +23,16 @@ from ..briefs import MAX_BRIEF_BYTES, branch_label, night_branch, validate_brief
 from ..cli import report_directory
 from ..config import ARCHITECT_LABELS, load
 from ..database import Database
+from .. import attachments
 from ..errors import NightShiftError
 from ..github_auth import DEVICE_URL, GitHubDeviceLogin, open_device_page, open_github_page, require_github_cli
 from ..launching import worker_command
 from ..login import architect_login, open_login_terminal
 from ..process import own_group, redact
 from .. import keepawake, morning
-from ..metrics import BADGES
+from ..metrics import BADGES, offload, utilisation
 from ..reporting import LIGHTS, render_ledger, render_overnight, step_lights, task_light
-from ..tasks import ACTIVE, State
+from ..tasks import ACTIVE, UNFINISHED, State
 
 NOTE_SUFFIXES = {".txt", ".md", ".markdown"}
 CAPTION = "My computer worked while I slept. Powered by Night Shift AI — a Doctors that Code project."
@@ -68,6 +69,9 @@ def task_lines(text: str) -> list[str]:
     lines = (LIST_MARKER.sub("", line).strip() for line in text.splitlines())
     # Headings ("# Tonight", "Bugs:") label the list; they aren't tasks.
     return [line[:500] for line in lines if line and not line.startswith("#") and not line.endswith(":")]
+
+# pywebview allows only letters, digits and spaces before the pattern list.
+ATTACHMENT_FILTER = f"Pictures videos text and zips ({';'.join(f'*{suffix}' for suffix in attachments.ACCEPTED)})"
 
 class Api:
     def __init__(self, home: Path):
@@ -119,6 +123,8 @@ class Api:
             "steps": len(task.report.get("steps", [])),
             "done": sum(bool(step.get("completed_at")) for step in task.report.get("steps", [])),
             "light": (light := task_light(task, pushing)), "light_label": LIGHTS[light],
+            "editable": self.db.editable(task),
+            "attachments": len(task.report.get("attachments", [])),
             "step_lights": [{**step, "description": redact(step["description"]), "label": LIGHTS[step["light"]]}
                             for step in step_lights(task, pushing)],
         } for task in tasks]
@@ -144,14 +150,17 @@ class Api:
                       "provider": config.executor.provider},
             "default_branch": night_branch().removeprefix("nightshift/"),
             "custom_frame": sys.platform.startswith("linux"),
-            "retries": {"attempts": config.execution.max_attempts, "takeover": config.execution.architect_takeover},
+            "retries": {"attempts": config.execution.max_attempts, "takeover": config.execution.architect_takeover,
+                        "rotate": config.execution.rotate_writers},
             "finale": None if self.process else self.finale(),
             "publishing": ("pull-request" if config.execution.pull_request
                            else "push" if config.execution.auto_push else "off"),
             "tasks": rows,
             "selected": None if chosen is None else {
                 "id": chosen.id, "status": chosen.status.value, "ledger": render_ledger(chosen),
-                "can_retry": chosen.status in {State.BLOCKED, State.INTERRUPTED} and not chosen.checkpoint,
+                "can_retry": chosen.status in {*UNFINISHED, State.BACKLOG, State.WRITTEN_OFF} and not chosen.checkpoint,
+                "can_backlog": chosen.status in {*UNFINISHED, State.PENDING, State.WRITTEN_OFF} and not chosen.checkpoint,
+                "can_write_off": chosen.status in {*UNFINISHED, State.PENDING, State.BACKLOG} and not chosen.checkpoint,
             },
             "log": render_overnight(self.home, self.db.recent()) if tasks else "",
             "handover": handover_info,
@@ -190,11 +199,12 @@ class Api:
             "active": redact(active.description.splitlines()[0]) if active else "",
             "elapsed_seconds": elapsed,
             "completed": sum(task.status == State.COMPLETED for task in tonight),
-            "outstanding": sum(task.status != State.COMPLETED for task in tasks
+            "outstanding": sum(task.status not in {State.COMPLETED, State.BACKLOG, State.WRITTEN_OFF} for task in tasks
                                if task.status in {State.PENDING, *ACTIVE} or task in tonight),
             "retries": max(0, len(attempts) - len(attempted)),
             "latest_commit": commits[-1][:7] if commits else "",
             "handovers": sum(len(task.report.get("handovers", [])) for task in tonight),
+            "local_share": utilisation(tonight)["local_utilisation_percent"],
             "pull_request": pull_request,
             "github_problem": next((task.report["github"]["problem"] for task in reversed(tonight)
                                     if task.report.get("github", {}).get("problem")), ""),
@@ -341,16 +351,31 @@ class Api:
             login.cancel()
 
     def github_repositories(self) -> dict:
-        """For the connect dialog's suggestions; empty when signed out, never an error."""
+        """The connect dialog's account and repository list; empty when signed out, never an error.
+        Checking the account never starts a sign-in."""
         try:
             require_github_cli(self.home)
         except NightShiftError:
-            return {"ok": True, "repositories": []}
+            return {"ok": True, "account": None, "repositories": []}
+        checked = self.command(["project", "github-auth"], "Checking GitHub sign-in")
+        if not checked["ok"]:
+            # Busy with another command, or GitHub unreachable: the dialog retries.
+            return {"ok": False, "account": None, "repositories": [], "message": checked["message"]}
+        try:
+            account = json.loads(checked["message"])["account"]
+        except (ValueError, KeyError):
+            account = None
+        if not account:
+            return {"ok": True, "account": None, "repositories": []}
         result = self.command(["project", "github-repos"], "Loading your repositories")
         try:
-            return {"ok": True, "repositories": json.loads(result["message"]) if result["ok"] else []}
+            return {"ok": True, "account": account,
+                    "repositories": json.loads(result["message"]) if result["ok"] else []}
         except ValueError:
-            return {"ok": True, "repositories": []}
+            return {"ok": True, "account": account, "repositories": []}
+
+    def set_rotation(self, rotate: bool) -> dict:
+        return self.command(["retries", f"--rotate={'on' if rotate else 'off'}"], "Saving")
 
     def set_retries(self, attempts: int, takeover: int) -> dict:
         try:
@@ -364,6 +389,37 @@ class Api:
 
     def set_validation(self, command: str) -> dict:
         return self.command(["project", "validation", "--", command], "Saving validation")
+
+    def suggestion(self, add: bool = False) -> dict:
+        """A first task that would help the local model with this project, if there is one."""
+        if self.process is not None or self.run_started:
+            return {"ok": True, "suggestion": None}
+        result = self.command(["task", "suggest", *(["--add"] if add else [])],
+                              "Queueing the suggested task" if add else "Looking at the project")
+        lines = result.get("output", "").strip().splitlines()
+        try:
+            suggestion = json.loads(lines[-1])
+        except (IndexError, ValueError):
+            return {"ok": False, "message": result["message"], "suggestion": None}
+        return {"ok": True, "suggestion": suggestion, "task_id": (suggestion or {}).get("task_id", "")}
+
+    def detect_validation(self) -> dict:
+        """Find and save a check that passes on the untouched project."""
+        result = self.command(["project", "detect-validation", "--save"], "Finding how to check this project")
+        lines = result.get("output", "").strip().splitlines()
+        try:
+            found = json.loads(lines[-1])
+        except (IndexError, ValueError):
+            return {"ok": False, "message": result["message"]}
+        tried = "; ".join(f"{item['label']} ({item['detail'][:120]})" for item in found["tried"])
+        if not found["found"]:
+            return {"ok": False, "message": "No check passed on this project"
+                    + (f". Tried: {tried}" if tried else ": no tests or build files found")
+                    + ". Enter the command that runs its tests."}
+        message = f"Found {found['label']}: {shlex.join(found['command'])} passes on {found['commit']}."
+        if found["kind"] == "build":
+            message += " It catches broken code but not wrong behaviour; tests give the night a stronger check."
+        return {"ok": True, "message": message, "command": shlex.join(found["command"])}
 
     def window_action(self, action: str) -> None:
         if self.window is not None and action in {"minimize", "maximize", "restore", "destroy"}:
@@ -390,14 +446,47 @@ class Api:
 
     # ---- tasks -----------------------------------------------------------------------
 
-    def add_task(self, description: str) -> dict:
+    def add_task(self, description: str, files: list[str] | None = None) -> dict:
+        """files: paths picked with choose_attachments, copied into the task when it's added."""
         if not description.strip():
             return {"ok": False, "message": "Describe the task first."}
-        return self.with_source(["task", "add", "--", description.strip()], "Adding task")
+        attach = [f"--attach={path}" for path in files or []]
+        return self.with_source(["task", "add", *attach, "--", description.strip()],
+                                "Adding task" + (" and attachments" if attach else ""))
+
+    def choose_attachments(self) -> dict:
+        """The file picker for task attachments. Nothing is copied until the task is added or saved."""
+        if self.window is None:
+            return {"ok": False, "message": "No window to open the file picker in."}
+        import webview
+        try:
+            picked = self.window.create_file_dialog(webview.FileDialog.OPEN, directory=str(Path.home()),
+                                                    allow_multiple=True, file_types=(ATTACHMENT_FILTER,))
+        except Exception as exc:  # The dialog is the window toolkit's; say what went wrong rather than nothing.
+            return {"ok": False, "files": [], "message": f"Couldn't open the file picker: {exc}"}
+        files, problems = [], []
+        for path in picked or []:
+            try:
+                files.append({"path": path, "name": Path(path).name, "kind": attachments.kind_of(path)})
+            except NightShiftError as exc:
+                problems.append(str(exc))
+        return {"ok": True, "files": files, "message": " ".join(problems)}
+
+    def attach_files(self, task_id: str, files: list[str]) -> dict:
+        if not files:
+            return {"ok": True, "message": ""}
+        return self.command(["task", "attach", "--", task_id, *files], "Attaching files")
+
+    def detach_file(self, task_id: str, name: str) -> dict:
+        return self.command(["task", "detach", "--", task_id, name], "Removing attachment")
 
     def add_note(self, filename: str, content: str) -> dict:
         """A note dropped on, or picked in, the window. Its checklist becomes the task's steps."""
         if Path(filename).suffix.lower() not in NOTE_SUFFIXES:
+            if Path(filename).suffix.lower() in {*attachments.IMAGE_TYPES, *attachments.VIDEO_TYPES,
+                                                 *attachments.ARCHIVE_TYPES}:
+                return {"ok": False, "message": "To give a task pictures, videos or a zip, use the paperclip "
+                                                "next to Add. This upload is for task notes."}
             return {"ok": False, "message": "Drop a Markdown (.md) or text (.txt) note."}
         try:
             if len(content.encode("utf-8")) > MAX_BRIEF_BYTES:
@@ -425,7 +514,13 @@ class Api:
         return result
 
     def retry_task(self, task_id: str) -> dict:
-        return self.command(["task", "retry", task_id], "Requeueing task")
+        return self.command(["task", "retry", task_id], "Sending to the next night")
+
+    def backlog_task(self, task_id: str) -> dict:
+        return self.command(["task", "backlog", task_id], "Moving to the backlog")
+
+    def write_off_task(self, task_id: str) -> dict:
+        return self.command(["task", "writeoff", task_id], "Writing off")
 
     # ---- architects and local model --------------------------------------------------
 
@@ -434,6 +529,19 @@ class Api:
 
     def check_architect(self, key: str) -> dict:
         return self.command(["architect", "check", key], f"Testing {ARCHITECT_LABELS.get(key, key)}")
+
+    def antigravity_rules(self, profile: str = "") -> dict:
+        """With no profile, which NightShift rule set Antigravity has ('' for none); otherwise add
+        that set to Antigravity's settings."""
+        from ..providers import antigravity
+        if not profile:
+            return {"ok": True, "profile": antigravity.settings_profile()}
+        try:
+            result = antigravity.apply_rules(profile)
+        except (NightShiftError, ValueError, OSError) as exc:
+            return {"ok": False, "message": str(exc)}
+        return {"ok": True, "profile": result,
+                "message": "Rules added. Now select Test and add."}
 
     def architect_sign_in(self, key: str) -> dict:
         format_command = subprocess.list2cmdline if sys.platform == "win32" else shlex.join
@@ -496,6 +604,29 @@ class Api:
     def remove_task(self, task_id: str) -> dict:
         return self.command(["task", "remove", task_id], "Removing task")
 
+    def reorder_tasks(self, task_ids: list[str]) -> dict:
+        return self.command(["task", "order", "--", *task_ids], "Reordering tasks") if task_ids else {"ok": True}
+
+    def task_details(self, task_id: str) -> dict:
+        """The full wording of a queued task, for the Edit dialog."""
+        try:
+            task = self.db.get(task_id)
+        except NightShiftError as exc:
+            return {"ok": False, "message": str(exc)}
+        return {"ok": True, "description": task.description, "editable": self.db.editable(task),
+                "steps": [step["description"] for step in task.report.get("steps", [])],
+                "attachments": [{"name": entry["name"], "kind": entry["kind"]}
+                                for entry in task.report.get("attachments", [])]}
+
+    def edit_task(self, task_id: str, description: str, steps: str) -> dict:
+        """Steps arrive one per line, bullets and numbers optional; blank lines are ignored."""
+        if not description.strip():
+            return {"ok": False, "message": "Describe the task first."}
+        lines = [re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line.strip()) for line in steps.splitlines() if line.strip()]
+        # --step=… keeps a step that starts with "-" from reading as an option.
+        return self.command(["task", "edit", *(f"--step={line}" for line in lines), "--", task_id, description.strip()],
+                            "Saving task")
+
     # ---- history and sharing -------------------------------------------------------------
 
     def history(self, group: str = "model", kind: str = "") -> dict:
@@ -519,22 +650,28 @@ class Api:
         if not shifts or shifts[0]["status"] == "running" or not shifts[0]["metrics"]:
             return None
         shift, metrics = shifts[0], shifts[0]["metrics"]
-        tasks = []
+        tasks, records = [], []
         for task_id in shift["task_ids"]:
             try:
                 task = self.db.get(task_id)
             except NightShiftError:
                 continue
+            records.append(task)
             tasks.append({"title": task.description, "done": task.status == State.COMPLETED,
                           "status": task.status.value})
+        # The night only stops early at a problem every task would hit; then the rest are still queued.
+        stopped_at = (tasks[-1]["title"] if tasks and not tasks[-1]["done"] and self.db.list(State.PENDING)
+                      else "")
         return {
             "id": shift["id"], "stopped": shift["status"] == "stopped", "finished": shift["finished_at"],
+            "stopped_at": stopped_at,
             "tasks": tasks, "done": sum(task["done"] for task in tasks), "total": len(tasks),
             "steps": metrics.get("subtasks", {}), "duration": morning.duration(metrics.get("duration_seconds")),
             "seconds": metrics.get("duration_seconds"),
             "commits": metrics.get("commits", 0), "pushed": metrics.get("pushed_commits"),
             "pull_request": shift["links"].get("pull_request", ""), "branch": shift["links"].get("branch", ""),
             "badges": [BADGES[key][0] for key in metrics.get("badges", []) if key in BADGES],
+            "offload": offload(records, shift["started_at"], shift["finished_at"]),
         }
 
     def add_tasks(self, text: str) -> dict:

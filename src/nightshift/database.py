@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -67,7 +67,7 @@ class Database:
         return Task(**values)
 
     def add(self, description: str, repository: str, branch: str, steps: list[str] | None = None,
-            *, base_ref: str | None = None, brief: str = "", extra: dict | None = None) -> Task:
+            *, base_ref: str | None = None, brief: str = "", extra: dict | None = None, first: bool = False) -> Task:
         if not description.strip():
             raise NightShiftError("Task description is empty.", "configuration")
         steps = steps or []
@@ -78,11 +78,20 @@ class Database:
             report["brief"] = brief
         report.update(extra or {})
         task_id, now = uuid4().hex[:12], timestamp()
+        created = now
+        if first:
+            # The queue runs oldest first, so a task to run first is dated just before the earliest waiting one.
+            with self.connection() as connection:
+                earliest = connection.execute("SELECT MIN(created_at) FROM tasks WHERE status = ?",
+                                              (State.PENDING,)).fetchone()[0]
+            if earliest and earliest <= now:
+                created = (datetime.fromisoformat(earliest) - timedelta(milliseconds=1)).isoformat(
+                    timespec="milliseconds")
         with self.connection() as connection:
             connection.execute(
                 """INSERT INTO tasks (id, description, repository, protected_branch, status, report, created_at, updated_at, base_ref)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (task_id, description, repository, branch, State.PENDING, json.dumps(report), now, now, base_ref),
+                (task_id, description, repository, branch, State.PENDING, json.dumps(report), created, now, base_ref),
             )
         return self.get(task_id)
 
@@ -204,8 +213,64 @@ class Database:
         self.init()
         with self.connection() as connection:
             shifts = connection.execute("DELETE FROM shifts WHERE status != 'running'").rowcount
-            connection.execute("DELETE FROM tasks WHERE status IN ('completed', 'failed', 'blocked')")
+            connection.execute("DELETE FROM tasks WHERE status IN ('completed', 'failed', 'blocked', 'written_off')")
         return shifts
+
+    @staticmethod
+    def editable(task: Task) -> bool:
+        """Only work that hasn't started can be reworded: a run's record stays as it ran."""
+        return task.status == State.PENDING and not task.attempts and not task.checkpoint and not task.worktree
+
+    def edit(self, task_id: str, description: str, steps: list[str]) -> Task:
+        task = self.get(task_id)
+        if not self.editable(task):
+            raise NightShiftError("Only tasks that haven't started yet can be edited.", "configuration")
+        if not description.strip():
+            raise NightShiftError("Task description is empty.", "configuration")
+        if len(steps) > 24 or any(not step.strip() or len(step) > 1000 for step in steps):
+            raise NightShiftError("Use up to 24 nonempty steps with at most 1,000 characters each.", "configuration")
+        report = dict(task.report)
+        report.pop("steps", None)
+        if steps:
+            report["steps"] = [{"description": step.strip()} for step in steps]
+        with self.connection() as connection:
+            changed = connection.execute(
+                "UPDATE tasks SET description = ?, report = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+                (description.strip(), json.dumps(report), timestamp(), task.id, task.updated_at),
+            ).rowcount
+        if not changed:
+            raise NightShiftError("The task changed while you were editing it; try again.", "configuration")
+        return self.get(task.id)
+
+    def set_attachments(self, task_id: str, entries: list[dict]) -> Task:
+        task = self.get(task_id)
+        if not self.editable(task):
+            raise NightShiftError("Attachments can only change before a task starts.", "configuration")
+        report = dict(task.report)
+        report.pop("attachments", None)
+        if entries:
+            report["attachments"] = entries
+        with self.connection() as connection:
+            changed = connection.execute(
+                "UPDATE tasks SET report = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+                (json.dumps(report), timestamp(), task.id, task.updated_at),
+            ).rowcount
+        if not changed:
+            raise NightShiftError("The task changed while attaching; try again.", "configuration")
+        return self.get(task.id)
+
+    def reorder(self, task_ids: list[str]) -> None:
+        """Put waiting tasks in this order. They swap their places in the queue between them, so
+        tasks that have run keep theirs."""
+        with self.connection() as connection:
+            rows = connection.execute(
+                f"SELECT id, created_at FROM tasks WHERE status = ? AND id IN ({','.join('?' * len(task_ids))})",
+                (State.PENDING, *task_ids)).fetchall()
+            if len(rows) != len(set(task_ids)) or len(task_ids) != len(set(task_ids)):
+                raise NightShiftError("Only waiting tasks can be moved; refresh and try again.", "configuration")
+            slots = sorted(row[1] for row in rows)
+            for task_id, created in zip(task_ids, slots):
+                connection.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (created, task_id))
 
     def remove(self, task_id: str) -> None:
         task = self.get(task_id)

@@ -23,6 +23,13 @@ class ArchitectRequest:
     ledger: str = ""
     step: int | None = None
     brief: str = ""
+    # Pictures attached to the task, video frames included: (label, local path). Adapters that can
+    # show images send them; the prompt names them either way.
+    images: list[tuple[str, str]] = field(default_factory=list)
+    # How much the local model can hold, so plans fit it: limits and the larger files' sizes.
+    local_model: dict = field(default_factory=dict)
+    # True on a task's first plan when it has no steps yet: the architect may split it.
+    can_split: bool = False
 
 
 @dataclass(frozen=True)
@@ -30,6 +37,10 @@ class Decision:
     status: Literal["implement", "completed", "failed", "blocked"]
     summary: str
     plan: Plan | None = None
+    # Smaller steps the architect split the task into; its plan is then for the first.
+    steps: list[str] = field(default_factory=list)
+    # Guesses the architect made where the task was unclear, for the user to check in the morning.
+    assumptions: list[str] = field(default_factory=list)
 
 
 class Architect(ABC):

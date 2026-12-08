@@ -30,10 +30,11 @@ from .database import timestamp
 from .reporting import (record_overnight, render_handover, render_ledger, render_overnight, write_handover,
                         write_ledger, write_reports)
 from . import benchmarks, hardware, morning, readiness
+from . import attachments
 from .keepawake import keep_awake
 from .scheduler import run_lock
 from .supervisor import Supervisor
-from .tasks import State
+from .tasks import ACTIVE, UNFINISHED, State, Task
 
 
 def positive(value: str) -> int:
@@ -71,6 +72,9 @@ def parser() -> argparse.ArgumentParser:
     project.add_parser("github-install", help="Install GitHub CLI privately for NightShift")
     project.add_parser("github-repos", help="Repositories the signed-in GitHub account can push to, as JSON")
     project.add_parser("validation", help="Set the project's validation command").add_argument("test")
+    detect = project.add_parser("detect-validation",
+                                help="Find a check that passes on the untouched project, as JSON")
+    detect.add_argument("--save", action="store_true", help="Save it as the validation command")
     branches = project.add_parser("branches", help="List branches in the registered clone as JSON")
     branches.add_argument("--fetch", action="store_true", help="Refresh origin's remote-tracking branches first")
     architect = sub.add_parser("architect").add_subparsers(dest="action", required=True)
@@ -93,14 +97,32 @@ def parser() -> argparse.ArgumentParser:
     add_task.add_argument("description")
     add_task.add_argument("--step", action="append", help="Add a checklist item; repeat in execution order")
     add_task.add_argument("--base-ref", help="Start from a local or remote-tracking branch ref")
+    add_task.add_argument("--attach", action="append", default=[], type=Path, metavar="FILE",
+                          help="Attach a picture, video or text file for the architect; repeat for more")
     brief = add_task.add_mutually_exclusive_group()
     brief.add_argument("--brief", help="Task requirements or free-form prompt")
     brief.add_argument("--note", type=Path, help="Read a Markdown or plain-text task brief")
+    add_task.add_argument("--first", action="store_true", help="Run it before the rest of the queue")
+    suggest = task.add_parser("suggest", help="A task that would help the local model with this project, as JSON")
+    suggest.add_argument("--add", action="store_true", help="Queue it, first")
     task.add_parser("list")
     task.add_parser("show").add_argument("id")
     task.add_parser("ledger", help="Read the live task ledger").add_argument("id")
-    task.add_parser("retry", help="Requeue blocked or interrupted work").add_argument("id")
+    task.add_parser("retry", help="Send unfinished, backlogged or written-off work to the next night").add_argument("id")
+    task.add_parser("backlog", help="Keep a task for later: no night picks it up until you requeue it").add_argument("id")
+    task.add_parser("writeoff", help="Give up on a task: it leaves the queue but stays on record").add_argument("id")
     task.add_parser("remove", help="Remove a task that isn't running").add_argument("id")
+    task.add_parser("order", help="Run these waiting tasks in this order").add_argument("ids", nargs="+")
+    attach = task.add_parser("attach", help="Attach pictures, videos or text files to a task that hasn't started")
+    attach.add_argument("id")
+    attach.add_argument("files", nargs="+", type=Path)
+    detach = task.add_parser("detach", help="Remove one attachment from a task that hasn't started")
+    detach.add_argument("id")
+    detach.add_argument("name")
+    edit_task = task.add_parser("edit", help="Reword a task that hasn't started; its steps are replaced")
+    edit_task.add_argument("id")
+    edit_task.add_argument("description")
+    edit_task.add_argument("--step", action="append", default=[], help="Checklist item; repeat in execution order")
     run = sub.add_parser("run", help="Process pending tasks")
     bounds = run.add_mutually_exclusive_group()
     bounds.add_argument("--once", action="store_true")
@@ -109,7 +131,9 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--branch-name", default="",
                      help="Name of the branch all of this run's tasks commit to (default: nightshift/<date>)")
     retries = sub.add_parser("retries", help="Show or set attempts per step: local model first, then the architect")
-    retries.add_argument("--attempts", type=int, help="Local model attempts per step (1-20)")
+    retries.add_argument("--attempts", type=int, help="Local model attempts per step (0-20; 0 runs architects only)")
+    retries.add_argument("--rotate", choices=["on", "off"],
+                         help="After a failed written attempt, hand the step to the next architect (on) or keep it (off)")
     retries.add_argument("--takeover", type=int, help="Architect attempts after that (0-5; 0 turns takeover off)")
     ready = sub.add_parser("ready", help="Check everything a night needs, now, while you're awake")
     ready.add_argument("--live", action="store_true", help="Also send each architect one tiny test request")
@@ -131,6 +155,28 @@ def parser() -> argparse.ArgumentParser:
     bench_run.add_argument("--overnight", action="store_true", help="With the full readiness check")
     bench_actions.add_parser("list", help="Saved suites")
     history.add_argument("--yes", action="store_true", help="Confirm --delete")
+    experiment = sub.add_parser("experiment", help="Run a benchmark suite many times with different local "
+                                "models, scored by hidden acceptance tests").add_subparsers(dest="action", required=True)
+    create = experiment.add_parser("create", help="Set up an experiment in its own folder")
+    create.add_argument("name")
+    create.add_argument("--tasks", type=Path, required=True, help="JSON list of tasks: description, optional steps")
+    create.add_argument("--acceptance", type=Path, required=True,
+                        help="Folder with one subfolder per task (1, 2, ...) laid out like the repository")
+    create.add_argument("--start-commit", required=True, help="The snapshot every run starts from")
+    create.add_argument("--arm", action="append", required=True, metavar="NAME=MODEL",
+                        help="One arm per local model; MODEL 'none' runs architects only")
+    create.add_argument("--repeats", type=int, default=3)
+    create.add_argument("--seed", type=int, default=20261208)
+    create.add_argument("--architect", default="codex")
+    create.add_argument("--budget", type=int, default=180, help="Minutes each run may take")
+    create.add_argument("--context", type=int, default=65536)
+    experiment_run = experiment.add_parser("run", help="Run waiting runs in order, carrying on where it stopped")
+    experiment_run.add_argument("name")
+    experiment_run.add_argument("--hours", type=float, default=0, help="Start no run that wouldn't finish in time")
+    experiment.add_parser("status").add_argument("name")
+    experiment_export = experiment.add_parser("export", help="One row per finished run")
+    experiment_export.add_argument("name")
+    experiment_export.add_argument("--csv", action="store_true")
     sub.add_parser("status")
     sub.add_parser("report")
     sub.add_parser("log", help="Read recent task timing and execution activity")
@@ -248,6 +294,22 @@ def delete_reports(home: Path, reports: Path, kept: set[str]) -> None:
                 folder.rmdir()
 
 
+def attach_files(db: Database, home: Path, task, files: list[Path]):
+    entries = list(task.report.get("attachments", []))
+    if not db.editable(task):
+        raise NightShiftError("Attachments can only change before a task starts.", "configuration")
+    before = len(entries)
+    try:
+        for file in files:
+            entries.append(attachments.attach(home, task.id, entries, file))
+        return db.set_attachments(task.id, entries)
+    except NightShiftError:
+        # All or nothing: drop the copies made before the file that failed.
+        for entry in entries[before:]:
+            attachments.detach(home, task.id, entries, entry["name"])
+        raise
+
+
 def ensure_identity(git: Git, repo: Path, home: Path) -> None:
     """Commits need a name and email. For NightShift's own GitHub clone, borrow the signed-in
     account's, with GitHub's noreply address, rather than stopping the first night over it."""
@@ -328,6 +390,39 @@ def execute(args: argparse.Namespace) -> int:
                 print(f"{mark} {item.label}: {item.detail}")
             print("Ready for tonight." if not readiness.blocking(checks) else "Fix the ✗ items before tonight.")
         return int(bool(readiness.blocking(checks)))
+    if args.command == "experiment":
+        from . import experiments
+        if args.action == "create":
+            arms = dict(item.split("=", 1) for item in args.arm if "=" in item)
+            if len(arms) != len(args.arm):
+                raise NightShiftError("Give each arm as NAME=MODEL.", "configuration")
+            plan = experiments.create(home, load(config_path), args.name, tasks_file=args.tasks,
+                                      acceptance=args.acceptance, start_commit=args.start_commit, arms=arms,
+                                      repeats=args.repeats, seed=args.seed, architect=args.architect,
+                                      budget_minutes=args.budget, context=args.context)
+            print(f"Experiment {args.name}: {len(plan['runs'])} runs from {plan['start_commit'][:10]}, in "
+                  f"{experiments.experiment_home(home, args.name)}")
+            return 0
+        folder = experiments.experiment_home(home, args.name)
+        if args.action == "run":
+            with keep_awake():
+                experiments.run(folder, hours=args.hours)
+            return 0
+        if args.action == "status":
+            print(json.dumps(experiments.status(folder), indent=2))
+            return 0
+        rows = experiments.export(folder)
+        if args.csv:
+            import csv, io
+            output = io.StringIO()
+            if rows:
+                writer = csv.DictWriter(output, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            print(output.getvalue(), end="")
+        else:
+            print(json.dumps(rows, indent=2))
+        return 0
     if args.command == "benchmark" and args.action == "list":
         print(json.dumps(benchmarks.suites(home), indent=2))
         return 0
@@ -399,17 +494,28 @@ def execute(args: argparse.Namespace) -> int:
         if args.command == "retries":
             execution = config.execution
             if args.attempts is not None:
-                if not 1 <= args.attempts <= 20:
-                    raise NightShiftError("Use 1 to 20 local attempts.", "configuration")
+                if not 0 <= args.attempts <= 20:
+                    raise NightShiftError("Use 0 to 20 local attempts (0 runs architects only).", "configuration")
                 execution.max_attempts = args.attempts
             if args.takeover is not None:
                 if not 0 <= args.takeover <= 5:
                     raise NightShiftError("Use 0 to 5 architect takeover attempts.", "configuration")
                 execution.architect_takeover = args.takeover
-            if args.attempts is not None or args.takeover is not None:
+            if args.rotate is not None:
+                execution.rotate_writers = args.rotate == "on"
+            if not execution.max_attempts and not execution.architect_takeover:
+                # Architects only, with nobody allowed to write: give them the default attempts.
+                execution.architect_takeover = 2
+            if args.attempts is not None or args.takeover is not None or args.rotate is not None:
                 save(config_path, config)
+            rotation = (" A failed written attempt passes to the next architect." if execution.rotate_writers
+                        else " The same architect keeps writing a step it started.")
+            if not execution.max_attempts:
+                print(f"Architects only: no local model; the architects write each step, "
+                      f"up to {execution.architect_takeover} attempts per step." + rotation)
+                return 0
             print(f"{execution.max_attempts} local attempts per step, then "
-                  + (f"{execution.architect_takeover} by the architect." if execution.architect_takeover
+                  + (f"{execution.architect_takeover} by the architect.{rotation}" if execution.architect_takeover
                      else "no architect takeover."))
             return 0
         if args.command == "benchmark":
@@ -433,6 +539,15 @@ def execute(args: argparse.Namespace) -> int:
                 config.validation.commands = [command_args(args.test)]
                 save(config_path, config)
                 print("Validation command saved.")
+                return 0
+            if args.action == "detect-validation":
+                if not config.project.repository:
+                    raise NightShiftError("Connect a project first.", "configuration")
+                found = readiness.detect(config, home, Runner())
+                if found["found"] and args.save:
+                    config.validation.commands = [found["command"]]
+                    save(config_path, config)
+                print(json.dumps(found))
                 return 0
             if args.action == "publishing":
                 config.execution.auto_push = args.mode != "off"
@@ -477,6 +592,9 @@ def execute(args: argparse.Namespace) -> int:
                 git.resolve_base(repo, source_ref)
             if getattr(args, "test", None) is not None:
                 config.validation.commands = [command_args(command) for command in args.test if command.strip()]
+            elif config.project.repository != str(repo):
+                # Another project's check would fail on every task here; detect-validation finds this one's.
+                config.validation.commands = []
             config.project.repository = str(repo)
             config.project.protected_branch = branch
             config.project.source_ref = source_ref
@@ -524,35 +642,69 @@ def execute(args: argparse.Namespace) -> int:
                 note = read_note(args.note) if args.note else args.brief or ""
                 steps = args.step if args.step is not None else note_steps(note)
                 task = db.add(args.description, config.project.repository, config.project.protected_branch,
-                              steps, base_ref=source, brief=note)
+                              steps, base_ref=source, brief=note, first=args.first)
+                if args.attach:
+                    try:
+                        task = attach_files(db, home, task, args.attach)
+                    except NightShiftError:
+                        # All or nothing: a task never waits in the queue missing a file it was given.
+                        db.remove(task.id)
+                        attachments.remove_all(home, task.id)
+                        raise
                 write_ledger(home, task)
                 print(task.id)
+            elif args.action == "suggest":
+                db.init()
+                if not config.project.repository:
+                    raise NightShiftError("Connect a project first.", "configuration")
+                suggestion = readiness.split_suggestion(config, home, Runner())
+                queued = {task.description for task in db.list(State.PENDING)}
+                if suggestion and suggestion["description"] in queued:
+                    suggestion = {**suggestion, "queued": True}
+                elif suggestion and args.add:
+                    task = db.add(suggestion["description"], config.project.repository,
+                                  config.project.protected_branch, suggestion["steps"], first=True)
+                    write_ledger(home, task)
+                    suggestion = {**suggestion, "queued": True, "task_id": task.id}
+                print(json.dumps(suggestion))
+            elif args.action == "attach":
+                task = attach_files(db, home, db.get(args.id), args.files)
+                write_ledger(home, task)
+                print(task.id)
+            elif args.action == "detach":
+                task = db.get(args.id)
+                if not db.editable(task):
+                    # Checked before anything is deleted, so a started task keeps its files.
+                    raise NightShiftError("Attachments can only change before a task starts.", "configuration")
+                remaining = attachments.detach(home, task.id, task.report.get("attachments", []), args.name)
+                write_ledger(home, db.set_attachments(task.id, remaining))
+                print(task.id)
+            elif args.action == "edit":
+                task = db.edit(args.id, args.description, args.step)
+                write_ledger(home, task)
+                print(task.id)
+            elif args.action == "order":
+                db.reorder(args.ids)
+                print("Queue reordered.")
             elif args.action == "remove":
+                task = db.get(args.id)
                 db.remove(args.id)
+                worktree = home / "worktrees" / task.id
+                if task.worktree and Path(task.worktree) == worktree and worktree.is_dir() and not worktree.is_symlink():
+                    # Its commits stay on the night branch; only the working copy goes.
+                    Git(Runner()).run(Path(task.repository), "worktree", "remove", "--force", "--", str(worktree))
                 (home / "ledgers" / f"{args.id}.md").unlink(missing_ok=True)
+                attachments.remove_all(home, args.id)
                 print(f"Removed {args.id}")
-            elif args.action == "retry":
+            elif args.action in {"retry", "backlog", "writeoff"}:
                 supervisor = Supervisor(db, config, home)
                 supervisor.recover()
                 task = db.get(args.id)
                 supervisor.allow(task)
-                if task.status not in {State.BLOCKED, State.INTERRUPTED} or task.checkpoint:
-                    raise NightShiftError(f"Task {task.id} cannot be requeued in state {task.status}.")
-                attempts = task.step_attempts
-                can_resume_review = attempts and attempts[-1].get("validated_tree")
-                if (len(attempts) >= config.execution.max_attempts + config.execution.architect_takeover
-                        and not can_resume_review):
-                    raise NightShiftError("Attempt limit exhausted. Inspect the worktree and task report.")
-                report = task.report
-                if error := report.pop("error", None):
-                    # Tell the architect the stop was dealt with, so it tries again instead of
-                    # re-reading the old failure and blocking on it.
-                    report["requeued"] = (f"The user requeued this task after it stopped ({error['kind']}: "
-                                          f"{error['message'][:300]}). They may have fixed the cause, such as a "
-                                          f"tool, sign-in or environment problem. Plan a fresh attempt; only block "
-                                          f"again if this attempt shows the same problem.")
-                write_ledger(home, db.update(task, State.PENDING, architect=None, report=report))
-                print(f"Requeued {task.id}")
+                target = {"retry": State.PENDING, "backlog": State.BACKLOG, "writeoff": State.WRITTEN_OFF}[args.action]
+                write_ledger(home, move_task(db, task, target))
+                print({"retry": "Requeued", "backlog": "Moved to the backlog:",
+                       "writeoff": "Wrote off"}[args.action] + f" {task.id}")
         elif args.command in {"report", "run"}:
             output = report_directory(home, config)
             supervisor = Supervisor(db, config, home, branch_name=getattr(args, "branch_name", ""))
@@ -613,6 +765,41 @@ def execute(args: argparse.Namespace) -> int:
             return int(any(task.status != State.COMPLETED for task in results)
                        or any(task.checkpoint for task in db.list(State.INTERRUPTED)))
     return 0
+
+
+def move_task(db: Database, task: Task, target: State) -> Task:
+    """Send a task that isn't running to the next night, the backlog, or the write-offs.
+
+    A stopped run is closed first: it moves to the task's history, so a requeued task starts
+    clean with its full number of attempts and the architect still sees the earlier ones."""
+    if task.status in ACTIVE or task.checkpoint or task.status == State.COMPLETED:
+        raise NightShiftError(f"Task {task.id} cannot be moved while it is {task.status.value}.", "configuration")
+    if task.status == target:
+        return task
+    if target == State.PENDING and task.status == State.PENDING:
+        return task
+    report = task.report
+    if task.status in UNFINISHED:
+        ran = [attempt for attempt in report.get("attempts", []) if attempt.get("run", 0) == task.run]
+        report.setdefault("previous_runs", []).append({
+            "ended_at": task.updated_at, "status": task.status.value, "error": report.get("error"),
+            "attempts": len(ran), "outcomes": [attempt.get("outcome", "unfinished") for attempt in ran],
+        })
+        for key in ("diff_stat", "patch", "review"):
+            report.pop(key, None)
+        report.pop("error", None)
+    if target == State.PENDING and report.get("previous_runs"):
+        last = report["previous_runs"][-1]
+        error = last.get("error") or {}
+        why = f" ({error.get('kind')}: {str(error.get('message', ''))[:300]})" if error else ""
+        # Tell the architect the stop was dealt with, so it tries again instead of
+        # re-reading the old failure and blocking on it.
+        report["requeued"] = (f"The user requeued this task after it stopped{why}. They may have fixed the "
+                              f"cause, such as a tool, sign-in or environment problem. Plan a fresh attempt; "
+                              f"only block again if this attempt shows the same problem.")
+    report["moves"] = [*report.get("moves", []), {"to": target.value, "from": task.status.value,
+                                                  "time": timestamp()}]
+    return db.update(task, target, architect=None, report=report)
 
 
 def start_shift(db: Database, config, supervisor: Supervisor, home: Path, *, kind: str = "shift",

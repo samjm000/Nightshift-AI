@@ -3,11 +3,13 @@
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const api = (name, ...args) => window.pywebview.api[name](...args);
+const RUNNING = ["planning", "implementing", "validating"];
 
 let state = null;
 let selectedId = "";
 let rendered = {};
 let lastHandover = null;
+let draggedTask = null;
 let sawRun = false;
 let overDismissed = true;
 
@@ -29,6 +31,14 @@ function inline(text) {
 }
 
 /* Renders the Markdown NightShift writes: headings, lists, checklists, tables, indented blocks. */
+// Attempt results, coloured so a failure stands out from work that passed or was kept.
+const OUTCOME_CLASS = {"failed": "bad", "timed out": "bad", "no changes": "bad", "kept, unfinished": "warn",
+                       "passed": "good", "in progress": "live"};
+function outcomeTag(text) {
+  return text.replace(/(^|· |: )(failed|timed out|no changes|kept, unfinished|passed|in progress)( ·|$)/,
+    (all, before, outcome, after) => `${before}<span class="outcome ${OUTCOME_CLASS[outcome]}">${outcome}</span>${after}`);
+}
+
 function markdown(source, {metaPrefixes = []} = {}) {
   const lines = source.replace(/\r/g, "").split("\n");
   const out = [];
@@ -72,7 +82,10 @@ function markdown(source, {metaPrefixes = []} = {}) {
       out.push(`<li class="check${done ? " done" : ""}"><span class="box">${done ? "✓" : ""}</span><span>${inline(match[3])}</span></li>`);
     } else if ((match = /^(\s*)- (.*)$/.exec(line))) {
       if (list !== "ul") { closeList(); out.push("<ul>"); list = "ul"; }
-      out.push(`<li${match[1] ? ' class="sub"' : ""}>${inline(match[2])}</li>`);
+      const attempt = /^Attempt \d+ · /.test(match[2]);
+      const failed = attempt && / · (failed|timed out|no changes) · /.test(match[2] + " · ");
+      out.push(`<li class="${[match[1] ? "sub" : "", attempt ? "attempt" : "", failed ? "failed" : ""].filter(Boolean).join(" ")}">${
+        attempt ? outcomeTag(inline(match[2])) : inline(match[2]).replace(/^Validation: exit ([1-9]\d*)/, 'Validation: <span class="outcome bad">exit $1</span>')}</li>`);
     } else if ((match = /^\d+\. (.*)$/.exec(line))) {
       if (list !== "ol") { closeList(); out.push("<ol>"); list = "ol"; }
       out.push(`<li>${inline(match[1])}</li>`);
@@ -83,6 +96,15 @@ function markdown(source, {metaPrefixes = []} = {}) {
       kv = kv || [];
       const value = match[1] === "State" ? `<span class="s-${escapeHtml(match[2])}">${inline(match[2])}</span>` : inline(match[2]);
       kv.push(`<dt>${escapeHtml(match[1].replace(" (UTC)", ""))}</dt><dd>${value}</dd>`);
+    } else if (/^Stopped: /.test(line)) {
+      closeList();
+      out.push(`<p class="stopped">${inline(line.slice(9))}</p>`);
+    } else if (/^Attempt \d+: /.test(line)) {
+      closeList();
+      out.push(`<p class="attempt-head">${outcomeTag(inline(line))}</p>`);
+    } else if (line === "Failing checks:") {
+      closeList();
+      out.push(`<p class="failing">Failing checks</p>`);
     } else if (/^(Token speed|Local model:)/.test(line)) {
       closeList();
       out.push(`<p class="note">${inline(line)}</p>`);
@@ -129,8 +151,10 @@ async function act(promise, {onOk} = {}) {
 function render() {
   const s = state;
   $("#demoBadge").hidden = !s.demo;
-  $("#projectName").textContent = s.project.connected ? s.project.name : "Connect a project";
-  $("#projectSource").textContent = s.project.connected ? s.project.source : "—";
+  // Top bar chips show short names; the tooltip has the full ones.
+  $("#projectName").textContent = s.project.connected ? s.project.name.split("/").pop() : "Connect a project";
+  $("#projectSource").textContent = s.project.connected ? s.project.source.replace(/^origin\//, "") : "—";
+  $("#projectChip").title = s.project.connected ? `${s.project.name}, starting from ${s.project.source}` : "Project and starting branch";
   $("#setupProject").textContent = s.project.connected ? s.project.name : "No project connected";
   $("#setupSource").textContent = s.project.connected ? `starts from ${s.project.source}` : "";
   const validation = $("#setupValidation");
@@ -140,11 +164,14 @@ function render() {
   }
   validation.disabled = !s.project.connected;
   $("#saveValidationBtn").disabled = !s.project.connected || !validation.value.trim();
+  if (!s.busy) $("#detectValidationBtn").disabled = !s.project.connected;
   if (document.activeElement !== $("#publishing")) $("#publishing").value = s.publishing;
   if (document.activeElement !== $("#attempts")) $("#attempts").value = s.retries.attempts;
   if (document.activeElement !== $("#takeover")) $("#takeover").value = s.retries.takeover;
+  $("#rotateWriters").checked = Boolean(s.retries.rotate);
   $("#connectBtn").textContent = s.project.connected && !s.demo ? "Change project" : "Connect GitHub";
-  $("#modelName").textContent = s.local.model || (s.demo ? "Demo coder" : "Set up coder");
+  $("#modelName").textContent = s.local.model ? s.local.model.split("/").pop() : (s.demo ? "Demo coder" : "Set up coder");
+  $("#modelChip").title = s.local.model ? `Local model: ${s.local.model}` : "Local model";
   $("#modelLed").classList.toggle("on", Boolean(s.local.model));
   $("#demoBtn").textContent = s.demo ? "Leave the demo" : "Try the demo";
   $("#demoBtn").hidden = s.project.connected && !s.demo;
@@ -208,23 +235,115 @@ function renderPill() {
 
 function renderArchitects() {
   const keys = [state.demo, ...state.architects.map(a => a.key)].join(",");
-  const list = $("#architects");
-  if (list.dataset.keys === keys) return;
-  list.dataset.keys = keys;
   const architects = state.architects.filter(a => state.demo || a.key !== "mock");
-  list.innerHTML = architects.length ? architects.map((a, index) => `
-    <li draggable="true" data-key="${a.key}">
-      <svg class="grip"><use href="#i-grip"/></svg>
-      <span class="rank">${index + 1}</span><span class="name">${escapeHtml(a.label)}</span>
-      ${index === 0 ? '<span class="primary-tag">first choice</span>' : ""}
-      ${a.key === "mock" ? "" : `<button class="x" title="Remove" data-remove="${a.key}"><svg><use href="#i-x"/></svg></button>`}
-    </li>`).join("") : '<li>Add an architect to plan and review real tasks.</li>';
+  $("#architectNames").textContent = architects.length ? architects.map(a => a.label).join(" → ") : "Add architect";
+  $("#architectChip").title = architects.length ? `Asked in this order: ${architects.map(a => a.label).join(", then ")}` : "Add an architect";
+  $("#architectLed").classList.toggle("on", architects.length > 0);
+  // The Setup list and the top bar's Architects dialog show the same order.
+  $$("[data-architects]").forEach(list => {
+    if (list.dataset.keys === keys) return;
+    list.dataset.keys = keys;
+    list.innerHTML = architects.length ? architects.map((a, index) => `
+      <li draggable="true" data-key="${a.key}">
+        <svg class="grip"><use href="#i-grip"/></svg>
+        <span class="rank">${index + 1}</span><span class="name">${escapeHtml(a.label)}</span>
+        ${index === 0 ? '<span class="primary-tag">first choice</span>' : ""}
+        ${a.key === "mock" ? "" : `<button class="x" title="Remove" data-remove="${a.key}"><svg><use href="#i-x"/></svg></button>`}
+      </li>`).join("") : '<li>Add an architect to plan and review real tasks.</li>';
+  });
 }
 
+async function taskDialog(taskId) {
+  const details = await api("task_details", taskId);
+  if (!details.ok || !details.editable) { say(details.message || "This task has started, so it can't be edited."); return; }
+  const modal = openModal("tpl-task");
+  const description = $('[name="description"]', modal);
+  const steps = $('[name="steps"]', modal);
+  description.value = details.description;
+  steps.value = details.steps.join("\n");
+  setTimeout(() => description.focus(), 30);
+  const files = $('[data-part="attachments"]', modal);
+  const showFiles = list => {
+    files.innerHTML = list.length ? list.map(file =>
+      `<span class="chip-file ${file.kind}">${escapeHtml(file.name)}<button title="Remove attachment" data-detach="${escapeHtml(file.name)}">×</button></span>`).join("")
+      : '<span class="hint">None yet. Screenshots, mock-ups, a screen recording of a bug, or notes all help.</span>';
+  };
+  showFiles(details.attachments);
+  const reload = async () => showFiles((await api("task_details", taskId)).attachments || []);
+  modal.addEventListener("click", async event => {
+    const name = event.target.closest("[data-detach]")?.dataset.detach;
+    if (name) {
+      const result = await api("detach_file", taskId, name);
+      if (result.ok) { reload(); refresh(); } else notice(modal, result.message, "error");
+      return;
+    }
+    const action = event.target.closest("[data-act]")?.dataset.act;
+    if (action === "close") closeModal();
+    if (action === "attach") {
+      let picked;
+      try { picked = await api("choose_attachments"); }
+      catch (error) { notice(modal, `Couldn't open the file picker: ${error}`, "error"); return; }
+      if (picked.message) notice(modal, picked.message, "error");
+      if (!picked.files?.length) return;
+      notice(modal, picked.files.some(file => file.kind === "video") ? "Attaching… videos take a moment to turn into frames." : "Attaching…");
+      const result = await api("attach_files", taskId, picked.files.map(file => file.path));
+      if (result.ok) { notice(modal, ""); reload(); refresh(); } else notice(modal, result.message, "error");
+    }
+    if (action === "save" || action === "remove") {
+      const result = await (action === "save" ? api("edit_task", taskId, description.value, steps.value) : api("remove_task", taskId));
+      if (result.ok) { closeModal(); say(action === "save" ? "Task saved." : "Task removed."); refresh(); }
+      else notice(modal, result.message, "error");
+    }
+  });
+}
+
+function architectsDialog() {
+  const modal = openModal("tpl-architects");
+  wireArchitectList($("[data-architects]", modal));
+  renderArchitects();
+  modal.addEventListener("click", event => {
+    const action = event.target.closest("[data-act]")?.dataset.act;
+    if (action === "close") closeModal();
+    if (action === "add") architectDialog();
+  });
+}
+
+// Architect order: drag to reorder, × to remove.
+function wireArchitectList(list) {
+  let dragged = null;
+  list.addEventListener("dragstart", event => { dragged = event.target.closest("li"); dragged?.classList.add("dragging"); });
+  list.addEventListener("dragend", () => { dragged?.classList.remove("dragging"); $$("li", list).forEach(li => li.classList.remove("over")); });
+  list.addEventListener("dragover", event => {
+    event.preventDefault();
+    const target = event.target.closest("li");
+    $$("li", list).forEach(li => li.classList.toggle("over", li === target && li !== dragged));
+  });
+  list.addEventListener("drop", event => {
+    event.preventDefault();
+    const target = event.target.closest("li");
+    if (!dragged || !target || target === dragged) return;
+    const keys = $$("li", list).map(li => li.dataset.key);
+    const from = keys.indexOf(dragged.dataset.key);
+    keys.splice(from, 1);
+    keys.splice(keys.indexOf(target.dataset.key) + (from <= keys.indexOf(target.dataset.key) ? 1 : 0), 0, dragged.dataset.key);
+    act(api("save_architects", keys));
+  });
+  list.addEventListener("click", event => {
+    const key = event.target.closest("[data-remove]")?.dataset.remove;
+    if (key) act(api("save_architects", state.architects.map(a => a.key).filter(k => k !== key)));
+  });
+}
+
+const SHELVED = ["backlog", "written_off"];
+const UNFINISHED = ["failed", "blocked", "interrupted"];
+let showWrittenOff = false;
+
 function renderTasks() {
-  const tasks = state.tasks;
+  // Redrawing mid-drag would drop the row being dragged; the next refresh catches up.
+  if (draggedTask) return;
+  const tasks = state.tasks.filter(task => !SHELVED.includes(task.status));
   $("#taskCount").textContent = tasks.length ? String(tasks.length) : "";
-  if (!state.selected || !tasks.some(t => t.id === selectedId)) selectedId = state.selected?.id || "";
+  if (!state.selected || !state.tasks.some(t => t.id === selectedId)) selectedId = state.selected?.id || "";
   const stepDots = task => task.step_lights.length
     ? `<span class="lights" aria-hidden="true">${task.step_lights.map(step =>
         `<i class="${step.light}" title="${escapeHtml(step.label)}: ${escapeHtml(step.description)}"></i>`).join("")}</span>`
@@ -235,22 +354,60 @@ function renderTasks() {
         <span class="desc">${escapeHtml(step.description)}</span>${step.commit ? `<code>${step.commit}</code>` : ""}</li>`).join("")}</ul>`
     : "";
   const html = tasks.length ? tasks.map((task, index) => `
-    <div class="task ${task.status}${task.id === selectedId ? " selected" : ""}" data-id="${task.id}">
+    <div class="task ${task.status}${task.id === selectedId ? " selected" : ""}" data-id="${task.id}"${
+      task.status === "pending" ? ' draggable="true" title="Drag to change the order"' : ""}>
       <span class="num">${index + 1}</span>
       <span class="title">${escapeHtml(task.title)}</span>
       <span class="meta">
         ${stepDots(task)}
         ${task.steps ? `<span>${task.done}/${task.steps}</span>` : ""}
         ${task.commit ? `<span title="Commit">${task.commit}</span>` : ""}
+        ${task.attachments ? `<span class="clip" title="${task.attachments} attachment${task.attachments > 1 ? "s" : ""}"><svg><use href="#i-clip"/></svg>${task.attachments}</span>` : ""}
         <span class="light ${task.light}">${escapeHtml(task.light_label)}</span>
+        ${UNFINISHED.includes(task.status) ? `<span class="fate">
+          <button data-fate="retry" data-fate-id="${task.id}" title="Run it again on the next night, from its last finished step">Next night</button>
+          <button data-fate="backlog" data-fate-id="${task.id}" title="Keep it for later">Backlog</button>
+          <button data-fate="writeoff" data-fate-id="${task.id}" title="Give up on it; it stays on record">Write off</button></span>` : ""}
+        ${task.editable ? `<button class="icon-btn edit-task" data-edit="${task.id}" title="Edit this task"><svg><use href="#i-edit"/></svg></button>` : ""}
+        ${RUNNING.includes(task.status) ? "" : `<button class="icon-btn remove-task" data-remove-task="${task.id}" title="Delete this task"><svg><use href="#i-trash"/></svg></button>`}
       </span>
     </div>${steps(task)}`).join("")
-    + `<div class="legend">${Object.entries(state.lights).map(([key, label]) =>
-        `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}</div>`
     : `<div class="empty"><svg><use href="#i-list"/></svg><strong>No tasks yet</strong>
        Type one above, or drop a Markdown note anywhere.<br>
        ${state.project.connected ? "" : "Connect a project first, or try the demo in Setup."}</div>`;
   setHtml($("#tasklist"), "tasks", html);
+  renderBacklog();
+  // The colour key sits in its own panel under the list, once a night has started on it.
+  const legend = $("#legend");
+  legend.hidden = !tasks.some(task => !task.editable);
+  setHtml(legend, "legend", `<span class="legend-title">Key</span>${Object.entries(state.lights).map(([key, label]) =>
+    `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}`);
+}
+
+// Work kept for later, and (on request) work written off. Neither runs until sent back to the queue.
+function renderBacklog() {
+  const parked = state.tasks.filter(task => task.status === "backlog");
+  const off = state.tasks.filter(task => task.status === "written_off");
+  const panel = $("#backlog");
+  panel.hidden = !parked.length && !off.length;
+  const row = task => `
+    <div class="task ${task.status}${task.id === selectedId ? " selected" : ""}" data-id="${task.id}">
+      <span class="num">${task.status === "backlog" ? "·" : "×"}</span>
+      <span class="title">${escapeHtml(task.title)}</span>
+      <span class="meta">
+        ${task.steps ? `<span>${task.done}/${task.steps}</span>` : ""}
+        <span class="fate">
+          <button data-fate="retry" data-fate-id="${task.id}" title="Put it back in the queue for the next night">Next night</button>
+          ${task.status === "backlog"
+            ? `<button data-fate="writeoff" data-fate-id="${task.id}" title="Give up on it; it stays on record">Write off</button>`
+            : `<button data-fate="backlog" data-fate-id="${task.id}" title="Keep it for later">Backlog</button>`}
+        </span>
+        <button class="icon-btn remove-task" data-remove-task="${task.id}" title="Delete this task"><svg><use href="#i-trash"/></svg></button>
+      </span>
+    </div>`;
+  setHtml(panel, "backlog", `<div class="backlog-head"><span>Backlog${parked.length ? ` · ${parked.length}` : ""}</span>
+      <span class="grow"></span>${off.length ? `<button data-toggle-off>${showWrittenOff ? "Hide" : "Show"} written off (${off.length})</button>` : ""}</div>
+    ${parked.map(row).join("")}${showWrittenOff ? off.map(row).join("") : ""}`);
 }
 
 function clock(seconds) {
@@ -271,6 +428,7 @@ function renderDash() {
     [d.pull_request ? `<a data-url="${escapeHtml(d.pull_request)}">${escapeHtml(d.latest_commit || "PR")}</a>`
       : escapeHtml(d.latest_commit || "—"), d.github_problem ? "Push failed" : "Latest commit", Boolean(d.github_problem)],
     [String(d.handovers), "Handovers"],
+    [d.local_share == null ? "—" : `${d.local_share}%`, "Local share"],
   ];
   setHtml($("#dash"), "dash", tiles.map(([value, label, problem], index) =>
     `<div${problem ? ' class="problem"' : ""} title="${index === 6 && d.github_problem ? escapeHtml(d.github_problem) : ""}">
@@ -281,13 +439,15 @@ function renderLedger() {
   const chosen = state.selected;
   const task = state.tasks.find(t => t.id === chosen?.id);
   $("#retryBtn").hidden = !chosen?.can_retry;
+  $("#backlogBtn").hidden = !chosen?.can_backlog;
+  $("#writeOffBtn").hidden = !chosen?.can_write_off;
   const steps = task?.steps || 0;
   $("#ledgerSteps").textContent = steps ? `${task.done} of ${steps} steps` : "";
   const fraction = steps ? task.done / steps : task?.status === "completed" ? 1 : 0;
   $("#progress").style.width = `${Math.round(fraction * 100)}%`;
   const html = chosen
     ? markdown(chosen.ledger.replace(/^# NightShift ledger · \w+\n\n/, "# "),
-        {metaPrefixes: ["Branch:", "Source:", "State:", "Architect:", "Updated", "Run time:", "Base revision:", "Commit:"]})
+        {metaPrefixes: ["Branch:", "Source:", "State:", "Architect:", "Updated", "Run time:", "Local model:", "Base revision:", "Commit:"]})
     : `<div class="empty"><svg><use href="#i-terminal"/></svg><strong>Nothing selected</strong>
        Pick a task to see its plan, attempts, validation and review.</div>`;
   setHtml($("#ledger"), "ledger", html);
@@ -333,11 +493,12 @@ function showFinale(f) {
   const all = f.total > 0 && f.done === f.total && !f.stopped;
   modal.classList.toggle("tada", all);
   $('[data-part="title"]', modal).textContent = all ? "Tada!" : f.stopped ? "Stopped" : "NightShift over";
-  const stuck = f.tasks.find(task => !task.done && task.status !== "pending");
+  const unfinished = f.tasks.filter(task => !task.done && task.status !== "pending");
   $('[data-part="lead"]', modal).textContent = all
     ? `Everything on the list is done${f.pushed != null ? " and on GitHub" : ""}.`
     : f.stopped ? "You stopped the night. Progress is saved; Retry carries on."
-    : stuck ? `Stopped at “${stuck.title}” so later tasks don't build on a broken change.`
+    : f.stopped_at ? `Stopped at “${f.stopped_at}”: its problem would have stopped every task after it.`
+    : unfinished.length ? `${unfinished.length} task${unfinished.length === 1 ? "" : "s"} didn't finish; the night carried on with the rest.`
     : "Here's how the night went.";
   $('[data-part="stats"]', modal).innerHTML = [
     [`${f.done}/${f.total}`, "tasks done"],
@@ -348,6 +509,9 @@ function showFinale(f) {
     `<li class="${task.done ? "ok" : task.status === "pending" ? "wait" : "bad"}"><span class="mark">${
       task.done ? "✓" : task.status === "pending" ? "·" : "!"}</span>${escapeHtml(task.title)}</li>`).join("")
     + (f.tasks.length > 12 ? `<li class="wait"><span class="mark">…</span>and ${f.tasks.length - 12} more</li>` : "");
+  const offload = $('[data-part="offload"]', modal);
+  offload.innerHTML = f.offload ? offloadCharts(f.offload) : "";
+  offload.hidden = !offload.innerHTML;
   $('[data-part="badges"]', modal).innerHTML = f.badges.map(name => `<span class="award">★ ${escapeHtml(name)}</span>`).join("");
   $('[data-act="pr"]', modal).hidden = !f.pull_request;
   $('[data-act="share"]', modal).hidden = !f.done;
@@ -363,6 +527,61 @@ function showFinale(f) {
     if (action === "share") { closeModal(); shareDialog(f.id); }
     if (action === "close") closeModal();
   });
+}
+
+/* How much of the night the local model carried: a donut of the accepted work by writer, and
+   bars for where the time went, including local attempts that were thrown away. */
+const OFFLOAD = {local: "#338ced", architect: "#e76624", checks: "#6b7280"};
+function offloadCharts(o) {
+  const s = o.seconds;
+  const total = Object.values(s).reduce((a, b) => a + b, 0);
+  const share = o.local_utilisation_percent;
+  if (share == null || !total) return "";
+  const hours = value => value >= 3600 ? `${(value / 3600).toFixed(1)} h` : `${Math.round(value / 60)} min`;
+  const pct = value => `${Math.round(100 * value / total)}%`;
+  const basis = o.local_code_percent != null
+    ? `${o.local_lines} of ${o.local_lines + o.architect_lines} lines changed` : "attempts that were kept";
+  // Donut: two arcs with a 2px surface gap where they meet.
+  const r = 46, c = 2 * Math.PI * r, localLen = c * share / 100;
+  const gap = share > 0 && share < 100 ? 2 : 0;
+  const arc = (length, offset, colour, label) => length > 0 ? `<circle r="${r}" cx="60" cy="60" fill="none" stroke="${colour}"
+      stroke-width="16" stroke-dasharray="${Math.max(0, length - gap)} ${c}" stroke-dashoffset="${-offset}"
+      transform="rotate(-90 60 60)"><title>${label}</title></circle>` : "";
+  const donut = `<svg viewBox="0 0 120 120" class="donut" role="img" aria-label="Local model wrote ${share}% of the accepted work">
+      <circle r="${r}" cx="60" cy="60" fill="none" stroke="var(--raised)" stroke-width="16"/>
+      ${arc(localLen, 0, OFFLOAD.local, `Local model: ${share}% (${basis})`)}
+      ${arc(c - localLen, localLen, OFFLOAD.architect, `Architects: ${Math.round((100 - share) * 10) / 10}%`)}
+      <text x="60" y="60" class="big">${Math.round(share)}%</text><text x="60" y="76" class="small">local</text></svg>`;
+  const rows = [
+    ["Local model · kept", s.local_kept, OFFLOAD.local, ""],
+    ["Local model · thrown away", s.local_wasted, OFFLOAD.local, "hatch"],
+    ["Architects · planning & review", s.architect_planning, OFFLOAD.architect, ""],
+    ["Architects · writing code", s.architect_writing, OFFLOAD.architect, ""],
+    ["Checks (tests)", s.checks, OFFLOAD.checks, ""],
+  ];
+  const widest = Math.max(...rows.map(row => row[1]), 1);
+  const bars = rows.map(([label, value, colour, style]) => `
+    <div class="bar-row" title="${label}: ${hours(value)} (${pct(value)} of the working time)">
+      <span class="bar-label">${label}</span>
+      <span class="bar-track"><i class="${style}" style="width:${Math.max(value ? 1.5 : 0, 100 * value / widest)}%;--c:${colour}"></i></span>
+      <span class="bar-value">${hours(value)}</span>
+    </div>`).join("");
+  const architects = s.architect_planning + s.architect_writing;
+  const verdict = s.local_wasted > architects
+    ? `The local model's thrown-away attempts took longer than all of the architects' work.`
+    : s.local_wasted > s.local_kept
+      ? `Most of the local model's time went on attempts that were thrown away.`
+      : `Most of the local model's time went into work that was kept.`;
+  return `<div class="offload-head">How much the local model carried</div>
+    <div class="offload-body">
+      <figure class="offload-share">${donut}
+        <figcaption><span class="key" style="--c:${OFFLOAD.local}"></span>Local model ${share}%<br>
+          <span class="key" style="--c:${OFFLOAD.architect}"></span>Architects ${Math.round((100 - share) * 10) / 10}%<br>
+          <small>of ${basis}; ${o.local_steps} of ${o.steps_with_attempts} steps with no takeover</small></figcaption>
+      </figure>
+      <div class="offload-time"><div class="time-head">Where the time went</div>${bars}</div>
+    </div>
+    <p class="offload-verdict">${verdict} ${o.attempts.local} local attempts, ${o.attempts.architect} written by architects.</p>`;
 }
 
 function shortDuration(seconds) {
@@ -428,45 +647,68 @@ function notice(modal, message, kind = "") {
 function projectDialog() {
   const modal = openModal("tpl-project");
   const repo = $('[name="repo"]', modal);
+  const list = $('[data-part="repos"]', modal);
   const branch = $('[name="branch"]', modal);
   const validation = $('[name="validation"]', modal);
+  const publish = $('[name="publish"]', modal);
   const connect = $('[data-act="connect"]', modal);
   let found = null;
   let polling = null;
-  let retryAfterSignIn = false;
+  let account = null;
+  let repositories = null;
+  // A repository to open again once sign-in finishes: probably private.
+  let pendingRepo = "";
+  let autoSignIn = true;
   validation.value = state.project.validation;
   if (state.project.connected && !state.demo && state.project.name.includes("/")) repo.value = state.project.name;
-  setTimeout(() => repo.focus(), 30);
-  const publish = $('[name="publish"]', modal);
   publish.checked = state.publishing !== "off" || !state.project.connected || state.demo;
-  const suggest = () => api("github_repositories").then(result => {
-    $("#repoSuggestions").innerHTML = (result.repositories || []).map(r =>
-      `<option value="${escapeHtml(r.name)}">${r.private ? "private" : "public"}</option>`).join("");
-  });
-  suggest();
-  let autoSignIn = true;
+  setTimeout(() => repo.focus(), 30);
 
-  const listed = result => {
-    if (!result.ok) {
-      if (result.cancelled) return;
-      const auth = /access failed|sign in|authentication|not found/i.test(result.message);
-      if (auth && autoSignIn) {
-        // Probably private: start GitHub sign-in straight away, then retry the lookup when it's done.
-        autoSignIn = false;
-        retryAfterSignIn = true;
-        $('[data-act="signin"]', modal).click();
-        return;
-      }
-      notice(modal, auth ? "Couldn't read that repository. Check the name, and that this GitHub account can see it." : result.message, "error");
-      return;
+  const typedRepo = text => /^[\w.-]+\/[\w.-]+$/.test(text) || /^(https:\/\/|git@)\S+$/.test(text);
+  const row = (name, title, detail, tag) =>
+    `<button class="repo" data-repo="${escapeHtml(name)}" role="option"><svg><use href="#i-repo"/></svg>` +
+    `<span class="text"><div class="name">${escapeHtml(title)}</div>${detail ? `<div class="desc">${escapeHtml(detail)}</div>` : ""}</span>` +
+    `${tag ? `<span class="tag">${tag}</span>` : ""}</button>`;
+
+  const render = () => {
+    if (repositories === null) { list.innerHTML = '<div class="empty-row">Loading your repositories…</div>'; return; }
+    const query = repo.value.trim();
+    const lower = query.toLowerCase();
+    const matches = repositories.filter(r =>
+      r.name.toLowerCase().includes(lower) || (r.description || "").toLowerCase().includes(lower));
+    let rows = matches.slice(0, 60).map(r => row(r.name, r.name, r.description, r.private ? "Private" : "Public")).join("");
+    if (typedRepo(query) && !repositories.some(r => r.name.toLowerCase() === lower)) {
+      rows = row(query, `Use ${query}`, "Any public repository, or a private one your GitHub account can see") + rows;
     }
-    found = result;
-    branch.innerHTML = result.branches.map(b =>
-      `<option value="${escapeHtml(b.ref)}"${b.ref === result.selected ? " selected" : ""}>${escapeHtml(b.label)}</option>`).join("");
-    branch.disabled = false;
-    connect.disabled = false;
-    notice(modal, "Choose the branch NightShift should start from.", "ok");
+    list.innerHTML = rows || `<div class="empty-row">${
+      !account ? "Type owner/name or paste a GitHub link to use a public repository."
+      : query ? "None of your repositories match. Paste owner/name or a link to use another one."
+      : "This GitHub account has no repositories it can push to."}</div>`;
   };
+
+  const showAccount = () => {
+    $('[data-part="led"]', modal).classList.toggle("on", !!account);
+    $('[data-part="who"]', modal).innerHTML = account
+      ? `Signed in to GitHub as <b>@${escapeHtml(account)}</b>`
+      : "Sign in to GitHub to pick from your repositories, including private ones.";
+    $('[data-act="signin"]', modal).hidden = !!account;
+  };
+
+  const load = async (tries = 3) => {
+    repositories = null;
+    render();
+    const result = await api("github_repositories");
+    if (result.ok === false && tries > 1) {
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      return load(tries - 1);
+    }
+    account = result.account || null;
+    repositories = result.repositories || [];
+    showAccount();
+    if (result.ok === false) $('[data-part="who"]', modal).textContent = "Couldn't reach GitHub. Check the connection, or sign in again.";
+    render();
+  };
+
   const busy = async (message, promise) => {
     notice(modal, message);
     $$("button", modal).forEach(b => b.disabled = true);
@@ -475,8 +717,48 @@ function projectDialog() {
       connect.disabled = !found;
     }
   };
+
+  const showChosen = (title, hint) => {
+    $('[data-part="chosen-name"]', modal).textContent = title;
+    $('[data-part="chosen-hint"]', modal).textContent = hint;
+    $('[data-part="pick"]', modal).hidden = true;
+    $('[data-part="chosen"]', modal).hidden = false;
+    $('[data-part="details"]', modal).hidden = false;
+  };
+
+  const opened = (result, title) => {
+    if (!result.ok) {
+      if (result.cancelled) return;
+      const auth = /access failed|sign in|authentication|not found/i.test(result.message);
+      if (auth && autoSignIn && !account) {
+        autoSignIn = false;
+        pendingRepo = title;
+        notice(modal, "That repository looks private. Sign in to GitHub to open it.");
+        $('[data-act="signin"]', modal).click();
+        return;
+      }
+      notice(modal, auth ? "Couldn't open that repository. Check the name, and that your GitHub account can see it." : result.message, "error");
+      return;
+    }
+    found = result;
+    branch.innerHTML = result.branches.map(b =>
+      `<option value="${escapeHtml(b.ref)}"${b.ref === result.selected ? " selected" : ""}>${escapeHtml(b.label)}</option>`).join("");
+    connect.disabled = false;
+    showChosen(title || result.repository, title ? `Starts from ${result.protected_branch} unless you choose another branch.`
+      : "A folder on this computer.");
+    notice(modal, "");
+    if (!validation.value) validation.focus();
+  };
+
+  const openRepository = async name => opened(await busy(`Opening ${name}…`, api("inspect_github", name)), name);
+
   const stopPolling = () => { if (polling) clearInterval(polling); polling = null; };
   $(".scrim").onclose = () => { stopPolling(); api("cancel_github_sign_in"); };
+
+  const signedIn = async () => {
+    await load();
+    if (pendingRepo) { const name = pendingRepo; pendingRepo = ""; await openRepository(name); }
+  };
 
   const pollSignIn = () => {
     polling = setInterval(async () => {
@@ -492,30 +774,37 @@ function projectDialog() {
       stopPolling();
       $('[data-part="device"]', modal).hidden = true;
       notice(modal, status.message || "", status.ok === false ? "error" : "ok");
-      if (status.ok !== false) {
-        suggest();
-        if (retryAfterSignIn && repo.value.trim()) { retryAfterSignIn = false; $('[data-act="find"]', modal).click(); }
-      }
+      if (status.ok !== false) signedIn();
     }, 700);
   };
 
-  repo.addEventListener("keydown", event => { if (event.key === "Enter") $('[data-act="find"]', modal).click(); });
+  repo.addEventListener("input", render);
+  repo.addEventListener("keydown", event => {
+    if (event.key === "Enter") $("[data-repo]", list)?.click();
+  });
   modal.addEventListener("click", async event => {
-    const action = event.target.dataset.act;
+    const picked = event.target.closest("[data-repo]");
+    if (picked) return openRepository(picked.dataset.repo);
+    const action = event.target.closest("[data-act]")?.dataset.act;
     if (!action) return;
     if (action === "close") closeModal();
-    if (action === "find") listed(await busy("Loading branches…", api("inspect_github", repo.value)));
-    if (action === "local") listed(await busy("Loading branches…", api("inspect_local")));
+    if (action === "local") opened(await busy("Opening folder…", api("inspect_local")));
+    if (action === "change") {
+      found = null;
+      connect.disabled = true;
+      $('[data-part="pick"]', modal).hidden = false;
+      $('[data-part="chosen"]', modal).hidden = true;
+      $('[data-part="details"]', modal).hidden = true;
+      notice(modal, "");
+      repo.focus();
+    }
     if (action === "signin" || action === "install") {
       const result = await busy(action === "install" ? "Downloading GitHub CLI…" : "Checking GitHub sign-in…",
         action === "install" ? api("install_github_cli").then(r => r.ok ? api("github_sign_in") : r) : api("github_sign_in"));
       $('[data-part="install"]', modal).hidden = !result.needs_install;
       notice(modal, result.message, result.ok === false ? "error" : result.account ? "ok" : "");
       if (result.pending) pollSignIn();
-      if (result.account) {
-        suggest();
-        if (retryAfterSignIn && repo.value.trim()) { retryAfterSignIn = false; listed(await busy("Loading branches…", api("inspect_github", repo.value))); }
-      }
+      if (result.account) signedIn();
     }
     if (action === "copycode") {
       navigator.clipboard?.writeText($('[data-part="code"]', modal).textContent);
@@ -526,6 +815,7 @@ function projectDialog() {
     }
     if (action === "cancelsignin") {
       stopPolling(); await api("cancel_github_sign_in");
+      pendingRepo = "";
       $('[data-part="device"]', modal).hidden = true; notice(modal, "Sign-in cancelled.");
     }
     if (action === "connect" && found) {
@@ -535,11 +825,14 @@ function projectDialog() {
         // The ready check confirms the push actually works before the night starts.
         const mode = publish.checked ? "pull-request" : "off";
         if (mode !== state.publishing) await api("set_publishing", mode);
-        closeModal(); say("Project connected."); refresh();
+        closeModal(); say("Project connected."); await refresh();
+        if (!validation.value.trim()) await detectValidation();
+        loadSuggestion();
       }
       else notice(modal, result.message, "error");
     }
   });
+  load();
 }
 
 function architectDialog() {
@@ -547,60 +840,127 @@ function architectDialog() {
   const modal = openModal("tpl-architect");
   const provider = $('[name="provider"]', modal);
   const add = $('[data-act="add"]', modal);
-  let tested = null;
   provider.innerHTML = state.available_architects.map(a => `<option value="${a.key}">${escapeHtml(a.label)}</option>`).join("");
   const cmd = $('[data-part="cmd"]', modal);
   const copy = $('[data-act="copylogin"]', modal);
+  const label = () => provider.selectedOptions[0].textContent;
+  const named = () => { add.textContent = `Test and add ${label()}`; };
+  // Antigravity only works with NightShift's rules in its own settings: show the choice.
+  const rules = $('[data-part="agy"]', modal);
+  const showRules = async () => {
+    rules.hidden = provider.value !== "agy";
+    if (rules.hidden) return;
+    const status = await api("antigravity_rules");
+    $('[data-part="agy-state"]', modal).textContent = status.profile === "editing"
+      ? "✓ Plan-and-take-over rules are in place." : status.profile === "planning"
+      ? "✓ Plan-only rules are in place." : "Not set up yet: choose one before Test and add.";
+  };
+  named();
+  showRules();
   provider.addEventListener("change", () => {
-    tested = null;
-    add.disabled = true;
+    named();
+    showRules();
     cmd.hidden = copy.hidden = true;
-    notice(modal, "If you’re already signed in, test the connection.");
+    notice(modal, "");
   });
   modal.addEventListener("click", async event => {
-    const action = event.target.dataset.act;
+    const action = event.target.closest("[data-act]")?.dataset.act;
     if (action === "close") closeModal();
     if (action === "copylogin") {
       try {
         await navigator.clipboard.writeText(cmd.textContent);
-        notice(modal, "Sign-in command copied.");
+        notice(modal, "Sign-in command copied. Paste it into Terminal, finish signing in, then come back and select Test and add.");
       } catch {
         notice(modal, "Select the sign-in command and copy it into your terminal.");
       }
     }
-    if (!["signin", "test", "add"].includes(action)) return;
-    const buttons = [provider, ...$$('[data-act="signin"], [data-act="test"]', modal)];
+    if (action === "agy-editing" || action === "agy-planning") {
+      const result = await api("antigravity_rules", action === "agy-editing" ? "editing" : "planning");
+      notice(modal, result.message, result.ok ? "ok" : "error");
+      showRules();
+      return;
+    }
+    if (!["signin", "add"].includes(action)) return;
+    const buttons = [provider, add, $('[data-act="signin"]', modal)];
     buttons.forEach(button => button.disabled = true);
-    add.disabled = true;
     try {
       if (action === "signin") {
         const result = await api("architect_sign_in", provider.value);
-        notice(modal, result.message, result.ok ? "" : "error");
+        notice(modal, result.ok ? `${result.message} When you’re signed in, select Test and add.` : result.message, result.ok ? "" : "error");
         if (result.command) {
           cmd.hidden = copy.hidden = false;
           cmd.textContent = result.command;
         }
       }
-      if (action === "test") {
-        notice(modal, "Testing…");
+      if (action === "add") {
+        // Only an architect that answers a test request joins the list.
         const key = provider.value;
-        const result = await api("check_architect", key);
-        notice(modal, result.message, result.ok ? "ok" : "error");
-        tested = result.ok ? key : null;
-      }
-      if (action === "add" && tested === provider.value) {
-        const keys = [...state.architects.map(a => a.key).filter(k => k !== "mock"), tested];
+        notice(modal, `Testing ${label()}… this can take up to a minute.`);
+        const checked = await api("check_architect", key);
+        if (!checked.ok) {
+          notice(modal, key === "agy" && /deny rules/.test(checked.message)
+            ? "Antigravity is signed in but needs NightShift's safety rules: choose one in step 2, then try again."
+            : `${checked.message} Sign in (step 2), then try again.`, "error");
+          return;
+        }
+        const keys = [...state.architects.map(a => a.key).filter(k => k !== "mock"), key];
         const result = await api("save_architects", keys);
-        if (result.ok) { closeModal(); say(`${provider.selectedOptions[0].textContent} added.`); refresh(); }
+        if (result.ok) { closeModal(); say(`${label()} works and was added.`); refresh(); }
         else notice(modal, result.message, "error");
       }
     } catch (error) {
       notice(modal, String(error), "error");
     } finally {
       buttons.forEach(button => button.disabled = false);
-      add.disabled = tested !== provider.value;
     }
   });
+}
+
+async function detectValidation() {
+  const status = $("#validationStatus");
+  status.textContent = "Finding how to check this project: trying its tests on an untouched copy…";
+  status.className = "notice setting";
+  status.hidden = false;
+  $("#detectValidationBtn").disabled = true;
+  const result = await api("detect_validation");
+  $("#detectValidationBtn").disabled = false;
+  status.textContent = result.message;
+  status.className = `notice setting ${result.ok ? "ok" : "error"}`;
+  say(result.ok ? "Check found." : "Couldn't find a check that passes.", !result.ok);
+  refresh();
+}
+
+/* ---------- suggested first task ---------- */
+
+let suggested = null;
+
+function suggestionKey() { return `nightshift.suggestion.${state?.project?.name || ""}`; }
+
+async function loadSuggestion() {
+  if (!state?.project?.connected || state.running) { $("#suggestion").hidden = true; return; }
+  const result = await api("suggestion", false);
+  suggested = result.ok ? result.suggestion : null;
+  let dismissed = "";
+  try { dismissed = localStorage.getItem(suggestionKey()) || ""; } catch {}
+  const box = $("#suggestion");
+  if (!suggested || suggested.queued || dismissed === suggested.description + suggested.files.map(f => f.name).join()) {
+    box.hidden = true; return;
+  }
+  const names = suggested.files.map(f => `${f.name.split("/").pop()} (${f.kb} KB)`);
+  $('[data-part="lead"]', box).textContent =
+    `${names.length} file${names.length === 1 ? " is" : "s are"} too big for ${suggested.model} to work on alongside others: `
+    + `${names.join(", ")}. Splitting them (one step each, done by the architect) lets the local model take on `
+    + `much more of the work from then on.`;
+  box.hidden = false;
+}
+
+async function addSuggestion() {
+  const result = await api("suggestion", true);
+  if (!result.ok || !result.suggestion?.queued) { say(result.message || "Couldn't add the task.", true); return; }
+  $("#suggestion").hidden = true;
+  selectedId = result.task_id || selectedId;
+  say("Added as the first task.");
+  refresh();
 }
 
 /* ---------- ready for tonight ---------- */
@@ -610,7 +970,7 @@ let startNight = null;
 function checkRows(checks) {
   const marks = {ok: "✓", warn: "!", fail: "✗"};
   const fixes = {connect_project: "Connect", github_sign_in: "Sign in to GitHub", detect_model: "Find model",
-    publishing: "Publishing…", architect_sign_in: "Sign in"};
+    publishing: "Publishing…", architect_sign_in: "Sign in", validation: "Change"};
   return checks.map(check => {
     const [fix, key] = check.fix.split(":");
     const label = fixes[fix];
@@ -627,6 +987,7 @@ async function fixCheck(fix) {
   if (action === "connect_project") projectDialog();
   if (action === "github_sign_in") { projectDialog(); setTimeout(() => $('[data-act="signin"]')?.click(), 60); }
   if (action === "detect_model" || action === "publishing") showTab("setup");
+  if (action === "validation") { showTab("setup"); setTimeout(() => $("#setupValidation")?.focus(), 60); }
   if (action === "architect_sign_in") {
     if (key) {
       const result = await api("architect_sign_in", key);
@@ -681,10 +1042,10 @@ async function renderHistory() {
   const compare = data.compare;
   const pct = value => value === "unavailable" ? "—" : escapeHtml(value);
   $("#compare").innerHTML = compare.length
-    ? `<table><tr><th>Group</th><th>Shifts</th><th>Completion</th><th>First pass</th><th>Retry rate</th><th>Tokens/s</th><th>Interventions</th><th>Per step</th></tr>${
+    ? `<table><tr><th>Group</th><th>Shifts</th><th>Completion</th><th>First pass</th><th>Retry rate</th><th title="Share of accepted code the local model wrote itself">Local share</th><th>Tokens/s</th><th>Interventions</th><th>Per step</th></tr>${
       compare.map(row => `<tr><td>${escapeHtml(row.group)}</td><td>${row.shifts}</td>
         <td>${row.completion_percent ?? "—"}%</td><td>${row.first_pass_percent ?? "—"}%</td>
-        <td>${row.retry_rate_percent ?? "—"}%</td><td>${row.tokens_per_second ?? "—"}</td>
+        <td>${row.retry_rate_percent ?? "—"}%</td><td>${row.local_utilisation_percent ?? "—"}%</td><td>${row.tokens_per_second ?? "—"}</td>
         <td>${row.corrective_interventions ?? "—"}</td><td>${row.average_successful_subtask_seconds != null ? clock(row.average_successful_subtask_seconds) : "—"}</td></tr>`).join("")}</table>`
     : `<p class="hint">Finished shifts appear here, grouped for comparison.</p>`;
   $("#shifts").innerHTML = shifts.length
@@ -820,7 +1181,11 @@ async function shareDialog(shiftId) {
 
 async function importFile(file) {
   if (!file) return;
-  if (file.size > 24000) { say("Task notes must be 24 KB or smaller.", true); return; }
+  if (/\.(png|jpe?g|gif|webp|mp4|mov|m4v|webm|zip)$/i.test(file.name)) {
+    say("To give a task pictures, videos or a zip, use the paperclip next to Add. This upload is for task notes.", true);
+    return;
+  }
+  if (file.size > 24000) { say("Task notes must be 24 KB or smaller. For bigger files, use the paperclip next to Add.", true); return; }
   const text = await file.text();
   await act(api("add_note", file.name, text), {onOk: result => { selectedId = result.task_id || selectedId; }});
 }
@@ -832,14 +1197,27 @@ function wire() {
   $("#connectBtn").addEventListener("click", projectDialog);
   $("#projectChip").addEventListener("click", projectDialog);
   $("#modelChip").addEventListener("click", () => showTab("setup"));
+  $("#architectChip").addEventListener("click", architectsDialog);
   $("#addArchitectBtn").addEventListener("click", architectDialog);
   $("#demoBtn").addEventListener("click", () => act(api(state?.demo ? "leave_demo" : "start_demo"),
     {onOk: result => { selectedId = result.task_id || ""; rendered = {}; lastHandover = null; }}));
-  $("#detectBtn").addEventListener("click", () => act(api("detect_model", $("#endpoint").value)));
+  $("#detectBtn").addEventListener("click", async () => {
+    await act(api("detect_model", $("#endpoint").value));
+    loadSuggestion();  // A different model or context changes which files are too big.
+  });
   const validation = $("#setupValidation");
   validation.addEventListener("input", () => {
     $("#saveValidationBtn").disabled = !validation.value.trim();
     $("#validationStatus").hidden = true;
+  });
+  $("#detectValidationBtn").addEventListener("click", detectValidation);
+  $("#suggestion").addEventListener("click", event => {
+    const action = event.target.closest("[data-act]")?.dataset.act;
+    if (action === "add") addSuggestion();
+    if (action === "dismiss" && suggested) {
+      try { localStorage.setItem(suggestionKey(), suggested.description + suggested.files.map(f => f.name).join()); } catch {}
+      $("#suggestion").hidden = true;
+    }
   });
   $("#saveValidationBtn").addEventListener("click", async () => {
     const result = await act(api("set_validation", validation.value));
@@ -871,22 +1249,52 @@ function wire() {
   });
   $("#publishing").addEventListener("change", event => act(api("set_publishing", event.target.value)));
   const saveRetries = () => {
-    const attempts = Math.min(20, Math.max(1, parseInt($("#attempts").value, 10) || 5));
+    const typed = parseInt($("#attempts").value, 10);
+    const attempts = Math.min(20, Math.max(0, Number.isNaN(typed) ? 5 : typed));
     const takeover = Math.min(5, Math.max(0, parseInt($("#takeover").value, 10) || 0));
     act(api("set_retries", attempts, takeover));
   };
   $("#attempts").addEventListener("change", saveRetries);
   $("#takeover").addEventListener("change", saveRetries);
+  $("#rotateWriters").addEventListener("change", event => act(api("set_rotation", event.target.checked)));
   document.addEventListener("click", event => {
     const link = event.target.closest("a[data-url]");
     if (link) { event.preventDefault(); api("open_link", link.dataset.url); }
   });
   $("#endpoint").addEventListener("input", () => state && render());
 
+  // Files picked with the paperclip wait here and go with the next task added.
+  let staged = [];
+  const showStaged = () => {
+    const box = $("#staged");
+    box.hidden = !staged.length;
+    box.innerHTML = staged.length ? `<span class="hint">Attached to this task:</span>` + staged.map((file, index) =>
+      `<span class="chip-file ${file.kind}">${escapeHtml(file.name)}<button title="Don't attach" data-unstage="${index}">×</button></span>`).join("") : "";
+  };
+  $("#attachBtn").addEventListener("click", async () => {
+    let result;
+    try { result = await api("choose_attachments"); }
+    catch (error) { say(`Couldn't open the file picker: ${error}`, true); return; }
+    if (result.message) say(result.message, !result.ok);
+    const names = new Set(staged.map(file => file.path));
+    staged = [...staged, ...(result.files || []).filter(file => !names.has(file.path))];
+    showStaged();
+    $("#newTask").focus();
+  });
+  $("#staged").addEventListener("click", event => {
+    const index = event.target.closest("[data-unstage]")?.dataset.unstage;
+    if (index !== undefined) { staged.splice(Number(index), 1); showStaged(); }
+  });
   const addTask = () => {
     const input = $("#newTask");
-    if (!input.value.trim()) { input.focus(); return; }
-    act(api("add_task", input.value), {onOk: result => { input.value = ""; selectedId = result.task_id || selectedId; }});
+    if (!input.value.trim()) {
+      input.focus();
+      if (staged.length) say("Describe the task, then add it: the attachments go with it.");
+      return;
+    }
+    act(api("add_task", input.value, staged.map(file => file.path)), {onOk: result => {
+      input.value = ""; staged = []; showStaged(); readyToAdd(); selectedId = result.task_id || selectedId;
+    }});
   };
   // Pasting several lines queues one task per line, in order: a list of features and fixes.
   $("#newTask").addEventListener("paste", event => {
@@ -896,15 +1304,97 @@ function wire() {
     act(api("add_tasks", text), {onOk: result => { selectedId = result.task_id || selectedId; }});
   });
   $("#addTaskBtn").addEventListener("click", addTask);
+  // Edit a queued task: its pencil, or double-click the row.
+  $("#tasklist").addEventListener("click", event => {
+    const id = event.target.closest("[data-edit]")?.dataset.edit;
+    if (id) { event.stopPropagation(); taskDialog(id); }
+  }, true);
+  // Delete any task that isn't running. What it committed stays on the night branch.
+  for (const where of ["#tasklist", "#backlog"]) $(where).addEventListener("click", event => {
+    const id = event.target.closest("[data-remove-task]")?.dataset.removeTask;
+    if (!id) return;
+    event.stopPropagation();
+    const task = state.tasks.find(item => item.id === id);
+    const kept = task?.commit || task?.done ? " What it already committed stays on the night branch." : "";
+    if (confirm(`Delete “${task?.title || "this task"}”?${kept}`)) act(api("remove_task", id));
+  }, true);
+  // Drag waiting tasks to change the order they run in, even during a night.
+  const list = $("#tasklist");
+  const dropSpot = event => {
+    const target = event.target.closest(".task[draggable=true]");
+    if (!target || target === draggedTask) return null;
+    const box = target.getBoundingClientRect();
+    return {target, after: event.clientY > box.top + box.height / 2};
+  };
+  const clearMarks = () => $$(".task", list).forEach(row => row.classList.remove("over-before", "over-after"));
+  list.addEventListener("dragstart", event => {
+    draggedTask = event.target.closest?.(".task[draggable=true]") || null;
+    if (!draggedTask) return;
+    draggedTask.classList.add("dragging");
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", draggedTask.dataset.id);
+  });
+  list.addEventListener("dragend", () => {
+    draggedTask?.classList.remove("dragging");
+    draggedTask = null;
+    clearMarks();
+    refresh();
+  });
+  list.addEventListener("dragover", event => {
+    if (!draggedTask) return;
+    event.preventDefault();
+    const spot = dropSpot(event);
+    clearMarks();
+    spot?.target.classList.add(spot.after ? "over-after" : "over-before");
+  });
+  list.addEventListener("drop", event => {
+    if (!draggedTask) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const spot = dropSpot(event);
+    const moved = draggedTask.dataset.id;
+    if (!spot) return;
+    const ids = state.tasks.filter(task => task.status === "pending").map(task => task.id).filter(id => id !== moved);
+    ids.splice(ids.indexOf(spot.target.dataset.id) + (spot.after ? 1 : 0), 0, moved);
+    act(api("reorder_tasks", ids));
+  });
+  $("#tasklist").addEventListener("dblclick", event => {
+    const row = event.target.closest(".task");
+    if (row && state.tasks.find(task => task.id === row.dataset.id)?.editable) taskDialog(row.dataset.id);
+  });
   $("#newTask").addEventListener("keydown", event => { if (event.key === "Enter") addTask(); });
+  // The Add button lights up once there's something to add.
+  const readyToAdd = () => $("#addTaskBtn").classList.toggle("primary", Boolean($("#newTask").value.trim()));
+  $("#newTask").addEventListener("input", readyToAdd);
   $("#noteBtn").addEventListener("click", () => $("#noteInput").click());
   $("#noteInput").addEventListener("change", event => { importFile(event.target.files[0]); event.target.value = ""; });
 
   $("#tasklist").addEventListener("click", event => {
     const row = event.target.closest(".task");
-    if (row) { selectedId = row.dataset.id; rendered.tasks = null; refresh(); }
+    if (row) { selectedId = row.dataset.id; rendered.tasks = null; rendered.backlog = null; refresh(); }
   });
   $("#retryBtn").addEventListener("click", () => act(api("retry_task", state.selected.id)));
+  $("#backlogBtn").addEventListener("click", () => act(api("backlog_task", state.selected.id)));
+  $("#writeOffBtn").addEventListener("click", () => {
+    if (confirm("Write this task off? It leaves the queue but stays on record; you can bring it back from the backlog panel."))
+      act(api("write_off_task", state.selected.id));
+  });
+  // Next night, backlog or write off, from a task's own row in the queue or the backlog panel.
+  for (const where of ["#tasklist", "#backlog"]) {
+    $(where).addEventListener("click", event => {
+      const button = event.target.closest("[data-fate]");
+      if (!button) return;
+      event.stopPropagation();
+      const {fate, fateId} = button.dataset;
+      if (fate === "writeoff" && !confirm("Write this task off? It leaves the queue but stays on record.")) return;
+      act(api({retry: "retry_task", backlog: "backlog_task", writeoff: "write_off_task"}[fate], fateId));
+    }, true);
+  }
+  $("#backlog").addEventListener("click", event => {
+    if (event.target.closest("[data-toggle-off]")) { showWrittenOff = !showWrittenOff; renderBacklog(); return; }
+    const row = event.target.closest(".task");
+    if (row) { selectedId = row.dataset.id; rendered.tasks = null; rendered.backlog = null; refresh(); }
+  });
 
   const branchInput = $("#branchName");
   branchInput.addEventListener("input", () => {
@@ -940,30 +1430,7 @@ function wire() {
     if (id) shareDialog(id);
   });
 
-  // Architect order: drag to reorder, × to remove.
-  const list = $("#architects");
-  let dragged = null;
-  list.addEventListener("dragstart", event => { dragged = event.target.closest("li"); dragged?.classList.add("dragging"); });
-  list.addEventListener("dragend", () => { dragged?.classList.remove("dragging"); $$("li", list).forEach(li => li.classList.remove("over")); });
-  list.addEventListener("dragover", event => {
-    event.preventDefault();
-    const target = event.target.closest("li");
-    $$("li", list).forEach(li => li.classList.toggle("over", li === target && li !== dragged));
-  });
-  list.addEventListener("drop", event => {
-    event.preventDefault();
-    const target = event.target.closest("li");
-    if (!dragged || !target || target === dragged) return;
-    const keys = $$("li", list).map(li => li.dataset.key);
-    const from = keys.indexOf(dragged.dataset.key);
-    keys.splice(from, 1);
-    keys.splice(keys.indexOf(target.dataset.key) + (from <= keys.indexOf(target.dataset.key) ? 1 : 0), 0, dragged.dataset.key);
-    act(api("save_architects", keys));
-  });
-  list.addEventListener("click", event => {
-    const key = event.target.closest("[data-remove]")?.dataset.remove;
-    if (key) act(api("save_architects", state.architects.map(a => a.key).filter(k => k !== key)));
-  });
+  wireArchitectList($("#architects"));
 
   // Drop a note anywhere in the window.
   let depth = 0;
@@ -982,8 +1449,9 @@ function wire() {
   document.addEventListener("keydown", event => { if (event.key === "Escape") closeModal(); });
 }
 
-window.addEventListener("pywebviewready", () => {
+window.addEventListener("pywebviewready", async () => {
   wire();
-  refresh();
+  await refresh();
   setInterval(refresh, 1000);
+  loadSuggestion();
 });

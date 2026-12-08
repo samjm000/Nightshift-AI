@@ -8,6 +8,7 @@ from time import monotonic
 from .briefs import night_branch
 from .config import Config
 from .database import Database, timestamp
+from . import attachments
 from .errors import NightShiftError
 from .executors.aider import AiderExecutor
 from .executors.architect import editor_for
@@ -21,6 +22,16 @@ from .providers.registry import architect_for
 from .reporting import executor_tokens, render_ledger, write_ledger
 from .tasks import ACTIVE, State, Task
 from .test_runner import validate
+
+
+# Stops that would hit every task, not just this one.
+STOPS_NIGHT = {"authentication", "rate_limit", "dependency", "inference", "configuration", "transient", "runtime",
+               "interrupted"}
+FAILURES_IN_A_ROW = 3
+# The most original file text shown to a takeover editor.
+ORIGINALS_LIMIT = 300_000
+# The most steps an architect may split one task into.
+MAX_SPLIT = 8
 
 
 class Supervisor:
@@ -107,16 +118,37 @@ class Supervisor:
         # A requeued task resumes the night it belongs to unless this run names a branch.
         if pending and not self.named_branch and (branch := pending[0].report.get("branch")):
             self.night_branch = branch
-        for task in pending[:limit]:
+        ran = set()
+        while len(completed) < limit:
+            # Read the queue afresh each time, so tasks moved or removed during the night count.
+            task = next((item for item in self.db.list(State.PENDING) if item.id not in ran), None)
+            if task is None:
+                break
             try:
                 self.runner.remaining(60)
             except NightShiftError:
                 break
+            ran.add(task.id)
             completed.append(self.run_task(task))
-            # Later tasks build on this one, so the night stops until it is resolved.
-            if completed[-1].status != State.COMPLETED:
+            if self.stops_night(completed):
                 break
         return completed
+
+    @staticmethod
+    def stops_night(run: list[Task]) -> bool:
+        """A task that fails on its own commits nothing, so the next one starts from the last good
+        commit and the night carries on. A problem every task would hit (signed out, the model
+        server down, a missing tool) ends it, and so do three failures in a row: something
+        is wrong that more tasks won't fix."""
+        last = run[-1]
+        if last.status == State.COMPLETED:
+            return False
+        if last.status == State.INTERRUPTED or last.checkpoint:
+            return True
+        if last.report.get("error", {}).get("kind") in STOPS_NIGHT:
+            return True
+        return len(run) >= FAILURES_IN_A_ROW and all(
+            task.status != State.COMPLETED for task in run[-FAILURES_IN_A_ROW:])
 
     def preflight_overnight(self) -> None:
         project = self.config.project
@@ -202,10 +234,37 @@ class Supervisor:
             task = self.update(task, worktree=str(root), base_commit=base, report=report)
         if not root.exists():
             self.git.create(task, root)
+        self.git.link_dependencies(Path(task.repository), root)
+        task = self.catch_up(task, root)
         self.git.guard(task, root)
         while task.status == State.PLANNING:
             task = self.execute_step(task, root)
         return task
+
+    def catch_up(self, task: Task, root: Path) -> Task:
+        """A retried task whose night branch has moved on, because later tasks committed while it
+        waited, continues from the branch's latest commit; otherwise it could never commit."""
+        repo = Path(task.repository)
+        tip = self.git.tip(repo, task.branch)
+        base = task.base_commit
+        if (task.checkpoint or not tip or not base or tip == base or self.git.head(root) != base
+                or not self.git.is_ancestor(repo, base, tip)):
+            return task
+        kept = self.git.move_onto(root, tip)
+        report = task.report
+        # Trees recorded against the old base no longer describe the worktree.
+        for attempt in report.get("attempts", []):
+            attempt.pop("validated_tree", None)
+            attempt.pop("kept_tree", None)
+        completed = [step for step in report.get("steps", []) if step.get("completed_at")]
+        if completed:
+            completed[-1]["tree"] = self.git.run(root, "rev-parse", f"{tip}^{{tree}}").strip()
+        note = ("Other tasks committed to the night branch while this one waited, so it now continues "
+                "from the branch's latest commit"
+                + (", with its unfinished changes carried across." if kept else
+                   "; its unfinished changes didn't apply there and were dropped, so plan from the files as they are."))
+        report["requeued"] = f"{report.get('requeued', '')} {note}".strip()
+        return self.update(task, base_commit=tip, report=redact(report))
 
     def execute_step(self, task: Task, root: Path) -> Task:
         previous = task.step_attempts
@@ -222,31 +281,88 @@ class Supervisor:
         if note := task.report.get("requeued"):
             feedback["requeued"] = note
         local_limit = self.config.execution.max_attempts
-        limit = local_limit + self.config.execution.architect_takeover
-        for attempt_number in range(len(previous) + 1, limit + 1):
+        takeovers = self.config.execution.architect_takeover
+        limit = local_limit + takeovers
+        # Local attempts in a row that changed nothing or ran out of time: another would likely do the same.
+        idle = 0
+        untouched = self.git.run(root, "rev-parse", f"{accepted_tree}^{{tree}}").strip()
+        # Work the architect found unfinished stays in place, so the next attempt builds on it.
+        kept = [item["kept_tree"] for item in previous if item.get("kept_tree")]
+        if kept:
+            untouched = kept[-1]
+        # Earlier runs' attempts stay in the handover, but a retry gets the full number again.
+        for attempt_number in range(len(task.run_attempts) + 1, limit + 1):
             # The local model gets the first attempts; after that the architect writes the change itself.
             takeover = attempt_number > local_limit
-            writer = self.takeover_by(task.architect) if takeover else None
+            # With rotation on, each written attempt that fails passes to the next architect that can
+            # edit; otherwise the same one keeps the step and builds on what it learned.
+            written = (sum(item.get("by", "").startswith("architect:") for item in task.run_attempts)
+                       if self.config.execution.rotate_writers else 0)
+            writer = self.takeover_by(task.architect, written) if takeover else None
+            if takeover and writer is None and local_limit == 0:
+                raise NightShiftError("Architects only needs an architect that can edit files in the list: "
+                                      "Claude Code, Codex, or a recent Antigravity.", "configuration")
             if takeover and writer is None:
                 raise NightShiftError(
                     f"The local model used all {local_limit} attempts, and none of tonight's architects can "
                     f"take over (only Claude Code and Codex can edit files). Add one of them to the architect list.",
                     "attempt_limit")
             number = task.attempts + 1
+            # A task's first plan may split it into steps, each planned to fit the local model.
+            can_split = ((not takeover or local_limit == 0) and not previous and attempt_number == 1
+                         and not task.report.get("steps")
+                         and not task.report.get("pinned_base"))
             request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
-                                   if takeover else feedback)
+                                   if takeover else feedback, can_split=can_split)
             task, decision = self.ask_architect(task, request)
-            plan = self.plan(decision, root, previous_plan)
+            if decision.status == "blocked":
+                # Nobody can answer overnight: once more, asking for a best guess unless a guess can't help.
+                task = self.record_assumptions(task, decision)
+                task, decision = self.ask_architect(task, replace(request, feedback={
+                    **request.feedback, "outcome": "blocked_once", "detail": decision.summary,
+                }))
+            task = self.record_assumptions(task, decision)
+            task = self.take_steps(task, decision, can_split)
+            if decision.status == "completed" and task.next_step is not None and not self.git.changed_paths(root):
+                # The architect found this step already done by the code as it is: nothing to change.
+                return self.skip_step(task, root, decision)
+            plan = self.plan(decision, root, previous_plan, accepted_tree)
+            too_large = "" if takeover else self.executor.too_large(plan, root)
+            if too_large:
+                # One more plan, told it didn't fit, before the architect writes it instead.
+                task, decision = self.ask_architect(task, replace(request, feedback={
+                    **request.feedback, "outcome": "too_large", "detail": too_large, "plan": asdict(plan),
+                }))
+                task = self.record_assumptions(task, decision)
+                task = self.take_steps(task, decision, can_split)
+                plan = self.plan(decision, root, previous_plan, accepted_tree)
+                too_large = self.executor.too_large(plan, root)
+            skipped = too_large or ("The local model changed nothing or ran out of time in its last two "
+                                    "attempts." if idle >= 2 and not takeover else "")
+            if skipped:
+                # Another local attempt would only spend the attempt, so the architect writes this one.
+                writer = self.takeover_by(task.architect, written)
+                if writer is None:
+                    raise NightShiftError(f"{skipped} None of tonight's architects can take over (only Claude "
+                                          f"Code and Codex can edit files).", "attempt_limit")
+                takeover = True
+            used = sum(item.get("by", "").startswith("architect:") for item in task.run_attempts)
+            if takeover and used >= takeovers:
+                raise NightShiftError(f"{skipped or ('Architects only.' if not local_limit else 'The local model used all its attempts.')} The architect has "
+                                      f"already written {used} attempts on this step.", "attempt_limit")
             report = task.report
             attempts = report.setdefault("attempts", [])
-            attempt = {"number": number, "step": task.next_step, "started_at": timestamp(), "plan": asdict(plan),
+            attempt = {"number": number, "step": task.next_step, "run": task.run, "started_at": timestamp(),
+                       "plan": asdict(plan),
                        "by": f"architect:{writer}" if takeover else "local"}
+            if skipped:
+                attempt["skipped_local"] = skipped
             attempts.append(attempt)
             report.pop("requeued", None)
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
             if takeover:
                 editor = self.editor(writer)
-                editor.feedback = feedback
+                editor.feedback = {**feedback, "originals": self.originals(root, plan, accepted_tree)}
                 result = editor.implement(plan, root)
             else:
                 result = self.executor.implement(plan, root)
@@ -258,16 +374,21 @@ class Supervisor:
             task = self.update(task, State.VALIDATING, report=redact(report))
             self.git.guard(task, root)
             tree = self.stage_step(root, set(plan.files), accepted_tree, accepted_paths)
+            # Nothing to check when the step is still untouched: the reply explains why, for the next plan.
+            changed = tree != untouched
+            idle = idle + 1 if not takeover and (result.timed_out or (result.ok and not changed)) else 0
             passed = False
-            if result.ok:
+            if result.ok and changed:
+                before = self.git.untracked(root)
                 tests = validate(self.runner, root, self.config.validation.commands, self.config.validation.timeout_seconds)
+                self.git.remove_new(root, before)
                 attempt["tests"] = [asdict(test) for test in tests]
                 task = self.update(task, report=redact(report))
                 self.git.guard(task, root)
                 if self.stage_step(root, set(plan.files), accepted_tree, accepted_paths) != tree:
                     raise NightShiftError("Validation changed the proposed files.", "permission")
                 passed = all(test.ok for test in tests)
-            attempt["outcome"] = "passed" if passed else "failed"
+            attempt["outcome"] = "passed" if passed else "failed" if changed or not result.ok else "no_changes"
             attempt["finished_at"] = timestamp()
             if passed:
                 attempt["validated_tree"] = tree
@@ -279,15 +400,54 @@ class Supervisor:
                 task = self.update(task, State.PLANNING)
         raise NightShiftError("Attempt limit exhausted; inspect the attempt results.", "attempt_limit")
 
-    def takeover_by(self, lead: str | None) -> str | None:
+    def originals(self, root: Path, plan: Plan, accepted_tree: str) -> dict[str, str]:
+        """The plan's files as they were before this step's attempts, where those attempts changed
+        them: a takeover editor can only see the files as the local model left them, so without
+        these it can't put back what an attempt deleted."""
+        kept, budget = {}, ORIGINALS_LIMIT
+        for name in plan.files:
+            try:
+                text = self.git.run(root, "show", f"{accepted_tree}:{name}", output_limit=budget + 1)
+            except NightShiftError:
+                continue  # new in this step
+            path = root / name
+            current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+            if text == current or len(text) > budget:
+                continue
+            kept[name] = text
+            budget -= len(text)
+        return kept
+
+    def record_assumptions(self, task: Task, decision: Decision) -> Task:
+        """Keep the architect's guesses about an unclear task, for the morning report."""
+        report = task.report
+        kept = report.setdefault("assumptions", [])
+        new = [{"step": task.next_step, "text": text} for text in decision.assumptions
+               if text not in {item["text"] for item in kept}]
+        if not new:
+            return task
+        kept.extend(new)
+        return self.update(task, report=redact(report))
+
+    def take_steps(self, task: Task, decision: Decision, can_split: bool) -> Task:
+        """Record the steps an architect split a task into; its plan is for the first of them."""
+        steps = decision.steps
+        if not (can_split and decision.status == "implement" and 2 <= len(steps) <= MAX_SPLIT
+                and all(len(step) <= 1000 for step in steps)) or task.report.get("steps"):
+            return task
+        report = task.report
+        report["steps"] = [{"description": step} for step in steps]
+        report["split_by"] = task.architect
+        return self.update(task, report=redact(report))
+
+    def takeover_by(self, lead: str | None, turn: int = 0) -> str | None:
         """Who writes a takeover change: the leading architect if it can edit files, otherwise the
-        first architect after it in your order that can (Antigravity and Grok only plan)."""
+        first after it in your order that can (Grok, and Antigravity before its edit mode, only plan).
+        Later turns on the same step go round the editing architects in order."""
         names = list(self.architects)
         start = names.index(lead) if lead in names else 0
-        for name in names[start:] + names[:start]:
-            if self.editor(name) is not None:
-                return name
-        return None
+        editors = [name for name in names[start:] + names[:start] if self.editor(name) is not None]
+        return editors[turn % len(editors)] if editors else None
 
     def editor(self, name: str | None) -> Executor | None:
         """The architect's own file editor for a takeover, if it has one."""
@@ -316,6 +476,7 @@ class Supervisor:
         plan, tree = Plan(**attempt["plan"]), attempt["validated_tree"]
         if self.stage_step(root, set(plan.files), accepted_tree, accepted_paths) != tree:
             raise NightShiftError("Validated files changed before review.", "permission")
+        attempt["lines"] = self.lines_changed(root, report, attempt, accepted_tree, tree)
         report["diff_stat"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat")
         report["patch"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", output_limit=32_000)
         patch = (self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv",
@@ -326,7 +487,17 @@ class Supervisor:
             **self.feedback(attempt), "patch": redact(patch),
         })
         task, review = self.ask_architect(task, request)
+        task = self.record_assumptions(task, review)
         report = task.report
+        left = (self.config.execution.max_attempts + self.config.execution.architect_takeover
+                - len(task.run_attempts))
+        if review.status in {"implement", "failed"} and left > 0:
+            # Passing but unfinished or not right yet: keep the work and plan what's left, rather than
+            # throwing away a change that passed its checks.
+            latest = report["attempts"][-1]
+            latest.pop("validated_tree")
+            latest.update(outcome="incomplete", review=review.summary, kept_tree=tree)
+            return self.update(task, State.PLANNING, report=redact(report))
         if review.status != "completed":
             raise self.decision_error(review, "Architect declined validation results.")
         report["review"] = review.summary
@@ -343,6 +514,36 @@ class Supervisor:
         # The checkpoint lets a restart finish the commit (and push) without redoing the work.
         checkpoint = {"tree": tree, "auto_commit": auto_commit, "step": step}
         task = self.update(task, checkpoint=checkpoint, report=redact(report))
+        return self.finish(task, root)
+
+    def lines_changed(self, root: Path, report: dict, attempt: dict, accepted_tree: str, tree: str) -> dict | None:
+        """Lines this attempt itself added and removed, counted from the work kept before it on this
+        step, so the local model and the architect are each credited only with what they wrote."""
+        base = next((earlier["kept_tree"] for earlier in reversed(report["attempts"][:-1])
+                     if earlier.get("step") == attempt.get("step") and earlier.get("run", 0) == attempt.get("run", 0)
+                     and earlier.get("kept_tree")), accepted_tree)
+        try:
+            numstat = self.git.run(root, "diff", "--numstat", "--no-ext-diff", "--no-textconv", base, tree)
+        except NightShiftError:
+            return None
+        added = removed = 0
+        for line in numstat.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():  # binary files show "-"
+                added, removed = added + int(parts[0]), removed + int(parts[1])
+        return {"added": added, "removed": removed}
+
+    def skip_step(self, task: Task, root: Path, decision: Decision) -> Task:
+        """Mark a step the code already satisfies as done, with no change and no commit."""
+        report = task.report
+        step = task.next_step
+        tree = self.git.run(root, "write-tree").strip()
+        report["steps"][step - 1].update(
+            completed_at=timestamp(), architect=task.architect, files=[], tree=tree,
+            review=decision.summary, unchanged=True,
+        )
+        checkpoint = {"tree": tree, "auto_commit": self.config.execution.auto_commit, "step": step}
+        task = self.update(task, State.VALIDATING, checkpoint=checkpoint, report=redact(report))
         return self.finish(task, root)
 
     def finish(self, task: Task, root: Path) -> Task:
@@ -425,23 +626,30 @@ class Supervisor:
             else:
                 started = monotonic()
                 try:
-                    decision = connection.adapter.decide(replace(
-                        request, handovers=task.report.get("handovers", []), ledger=render_ledger(task),
-                    ))
+                    asked = replace(request, handovers=task.report.get("handovers", []), ledger=render_ledger(task))
+                    try:
+                        decision = connection.adapter.decide(asked)
+                    except NightShiftError as exc:
+                        # A garbled reply is usually a one-off: ask the same architect once more
+                        # before handing the task to the next one.
+                        if exc.kind != "protocol":
+                            raise
+                        decision = connection.adapter.decide(asked)
                     # Benchmarks count architect calls: a repair plan after a failed attempt is a
                     # corrective intervention; first plans and reviews are routine.
                     report = task.report
                     report.setdefault("architect_calls", []).append({
                         "architect": connection.name, "phase": task.status.value, "step": request.step,
                         "attempt": request.attempt, "seconds": round(monotonic() - started, 2),
-                        "corrective": request.feedback.get("outcome") == "failed"
+                        "corrective": request.feedback.get("outcome") in {"failed", "no_changes"}
                         and task.status == State.PLANNING,
                         "time": timestamp(),
                     })
                     task = self.update(task, report=report)
                     return task, decision
                 except NightShiftError as exc:
-                    if exc.kind not in {"rate_limit", "authentication", "dependency", "transient", "timeout"}:
+                    if exc.kind not in {"rate_limit", "authentication", "dependency", "transient", "timeout",
+                                        "protocol"}:
                         raise
                     failure = exc
                     reason = exc.kind
@@ -459,7 +667,7 @@ class Supervisor:
             task = self.update(task, architect=successor, report=redact(report))
         raise AssertionError("Architect selection did not terminate")
 
-    def plan(self, decision: Decision, root: Path, previous: Plan | None) -> Plan:
+    def plan(self, decision: Decision, root: Path, previous: Plan | None, accepted_tree: str) -> Plan:
         plan = decision.plan
         if decision.status != "implement" or plan is None:
             raise self.decision_error(decision, "Architect did not provide an implementation plan.")
@@ -469,17 +677,24 @@ class Supervisor:
             safe_path(root, name)
             if not shareable(name):
                 raise NightShiftError(f"Restricted plan path: {name!r}", "permission")
-        if previous and set(previous.files) - set(plan.files):
-            raise NightShiftError("Repair plan omitted a prior planned path.", "protocol")
+        # A repair plan that drops a file an earlier attempt edited doesn't want those edits:
+        # put the file back as it was before the step, so nothing sits outside the plan.
+        if previous:
+            for name in sorted((set(previous.files) - set(plan.files)) & self.git.changed_paths(root)):
+                self.git.restore(root, accepted_tree, name)
         return plan
 
     def request(self, task: Task, root: Path, number: int, previous: Plan | None,
-                feedback: dict) -> ArchitectRequest:
+                feedback: dict, *, can_split: bool = False) -> ArchitectRequest:
         step = task.next_step
         description = task.report["steps"][step - 1]["description"] if step is not None else task.description
+        # The task's attachments go with every plan and review for it, each step included.
+        attached_text, images = attachments.for_prompt(self.home, task.id, task.report.get("attachments", []))
+        brief = "\n\n".join(part for part in (task.report.get("brief", ""), attached_text) if part)
+        images = [(label, str(path)) for label, path in images]
         if all(isinstance(connection.adapter, MockArchitect) for connection in self.architects.values()):
             return ArchitectRequest(description, number, [], {}, previous, feedback, step=step,
-                                    brief=task.report.get("brief", ""))
+                                    brief=brief, images=images, can_split=can_split)
         tracked = [name for name in self.git.tracked(root) if shareable(name)]
         needles = set(description.lower().split())
         tracked.sort(key=lambda name: (
@@ -506,7 +721,23 @@ class Supervisor:
             except (NightShiftError, OSError, UnicodeError):
                 continue
         return ArchitectRequest(redact(description), number, tracked[:600], redact(excerpts),
-                                previous, redact(feedback), step=step, brief=redact(task.report.get("brief", "")))
+                                previous, redact(feedback), step=step, brief=redact(brief), images=images,
+                                local_model=self.local_model(root, tracked), can_split=can_split)
+
+    def local_model(self, root: Path, tracked: list[str]) -> dict:
+        """What the local model can hold, for plans that fit it: the limit and the larger files."""
+        limit = self.executor.plan_limit_bytes()
+        if not limit:
+            return {}
+        sizes = []
+        for name in tracked:
+            path = root / name
+            if path.is_file() and not path.is_symlink():
+                sizes.append((path.stat().st_size, name))
+        sizes.sort(reverse=True)
+        larger = {name: round(size / 1024) for size, name in sizes[:40] if size >= max(4096, limit // 8)}
+        return {"model": self.config.executor.model, "plan_files_limit_kb": limit // 1024,
+                "larger_files_kb": larger}
 
     @staticmethod
     def feedback(attempt: dict) -> dict:
@@ -514,11 +745,14 @@ class Supervisor:
             return {**result, "stdout": result["stdout"][-1800:], "stderr": result["stderr"][-1800:]}
 
         executor = attempt.get("executor")
-        return {
+        feedback = {
             "outcome": attempt.get("outcome", "interrupted"),
             "executor": compact(executor) if executor else None,
             "tests": [compact(test) for test in attempt.get("tests", [])],
         }
+        if attempt.get("review"):
+            feedback["review"] = attempt["review"]
+        return feedback
 
 
 def shareable(name: str) -> bool:

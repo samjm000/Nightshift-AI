@@ -87,6 +87,83 @@ def render_overnight(home: Path, tasks: list[Task]) -> str:
     return f"OVERNIGHT BATCHES\n{runs}\n\nTASK ACTIVITY\n{render_activity(tasks)}"
 
 
+STEP_PREFIX = re.compile(r"^(?:step\s+\d+\s*[:.\-–]\s*)+", re.IGNORECASE)
+FAILURE_LINE = re.compile(r"FAIL|ERROR|Error|Traceback|assert", re.IGNORECASE)
+
+
+def assumption_lines(task: Task, indent: str = "") -> list[str]:
+    """The guesses the architect made where the task was unclear, by step."""
+    lines = []
+    for item in task.report.get("assumptions", []):
+        where = f"Step {item['step']}: " if item.get("step") else ""
+        text = STEP_PREFIX.sub("", " ".join(item["text"].split())) if item.get("step") else " ".join(item["text"].split())
+        lines.append(f"{indent}- {where}{text}")
+    return lines
+
+
+def failure_excerpt(output: str, limit: int = 400) -> str:
+    """The lines of a check's output that say what failed, not the passing lines after them."""
+    wanted = [line.rstrip() for line in output.splitlines()
+              if FAILURE_LINE.search(line) and not line.lstrip().startswith(("passed", "PASS"))]
+    if not wanted:
+        return output.strip()[-limit:]
+    excerpt = "\n".join(wanted)
+    return excerpt if len(excerpt) <= limit else excerpt[:limit].rstrip() + " …"
+
+
+OUTCOMES = {"passed": "passed", "failed": "failed", "no_changes": "no changes", "incomplete": "kept, unfinished"}
+STOP_LABELS = {"attempt_limit": "out of attempts", "runtime": "night's time limit reached", "protocol": "unreadable architect reply",
+               "interrupted": "interrupted", "authentication": "signed out", "rate_limit": "usage limit",
+               "timeout": "timed out", "inference": "local model unavailable"}
+# Lines in a check's output that say what went wrong: Godot parse and script errors, failing tests, tracebacks.
+PROBLEM = re.compile(r"(Parse Error|SCRIPT ERROR|ERROR:|^FAIL|FAILED|Error:|Traceback|AssertionError|Exception)")
+
+
+def outcome_label(attempt: dict) -> str:
+    if (attempt.get("executor") or {}).get("timed_out") and attempt.get("outcome") != "passed":
+        return "timed out"
+    return OUTCOMES.get(attempt.get("outcome"), attempt.get("outcome") or "in progress")
+
+
+def attempt_writer(attempt: dict) -> str:
+    by = attempt.get("by", "local")
+    return "local model" if by == "local" else f"architect ({by.split(':', 1)[1]})"
+
+
+def attempt_time(attempt: dict) -> str:
+    seconds = (attempt.get("executor") or {}).get("duration_seconds")
+    return f" · {format_elapsed(seconds)}" if seconds else ""
+
+
+def failing_lines(attempt: dict, limit: int = 8) -> list[str]:
+    """The few output lines that say why validation failed, without repeats."""
+    found = []
+    for test in attempt.get("tests", []):
+        if test.get("returncode") == 0 and not test.get("timed_out"):
+            continue
+        for line in (test.get("stdout", "") + "\n" + test.get("stderr", "")).splitlines():
+            line = " ".join(line.split())[:240]
+            if line and PROBLEM.search(line) and line not in found:
+                found.append(line)
+                if len(found) == limit:
+                    return found
+    return found
+
+
+def attempt_cause(attempt: dict) -> str:
+    if attempt.get("outcome") in {"passed", None}:
+        return ""
+    if attempt.get("outcome") == "incomplete":
+        return ""
+    if (attempt.get("executor") or {}).get("timed_out"):
+        return "ran out of time"
+    if attempt.get("outcome") == "no_changes":
+        return "edited nothing"
+    problems = failing_lines(attempt, 20)
+    specific = next((line for line in problems if re.search(r"Parse Error|SCRIPT ERROR|^FAIL:", line)), None)
+    return (specific or (problems[0] if problems else ""))[:160]
+
+
 def render_ledger(task: Task) -> str:
     lines = [
         f"# NightShift ledger · {task.id}",
@@ -100,6 +177,9 @@ def render_ledger(task: Task) -> str:
         f"Updated (UTC): {task.updated_at}",
         f"Run time: {format_elapsed(task.report.get('elapsed_seconds', 0))}",
     ]
+    from .metrics import utilisation, utilisation_line  # metrics imports this module
+    if used := utilisation_line(utilisation([task])):
+        lines.append(f"Local model: {used}")
     if task.base_commit:
         lines.append(f"Base revision: {task.base_commit}")
     if task.commit_sha:
@@ -118,22 +198,47 @@ def render_ledger(task: Task) -> str:
                 lines.append(f"  - Reviewed by {step['architect']} at {step['completed_at']} ({verification}).")
                 lines.append(f"  - Files: {', '.join(step['files'])}")
                 lines.append(f"  - Review: {' '.join(step['review'].split())[:500]}")
-    attempts = task.report.get("attempts", [])
+    if guesses := assumption_lines(task):
+        lines.extend(["", "## Assumptions made for you", "",
+                      "The task was unclear here, so the architect went with its best guess:", "", *guesses])
+    attempts = [attempt for attempt in task.report.get("attempts", []) if attempt.get("run", 0) == task.run]
     if attempts:
+        ran = [item for item in attempts if item.get("run", 0) == task.run]
+        if len(ran) > 1:
+            lines.extend(["", "## Attempts this run", ""])
+            for item in ran:
+                lines.append(f"- Attempt {item['number']} · {attempt_writer(item)} · {outcome_label(item)}"
+                             f"{attempt_time(item)}" + (f" · {cause}" if (cause := attempt_cause(item)) else ""))
         lines.extend(["", "## Latest attempt", ""])
         attempt = attempts[-1]
         by = attempt.get("by", "local")
         writer = "the local model" if by == "local" else f"written by the architect ({by.split(':', 1)[1]}) after the local model's attempts"
-        lines.append(f"Attempt {attempt['number']}: {attempt.get('outcome', 'in progress')} · {writer}")
+        lines.append(f"Attempt {attempt['number']}: {outcome_label(attempt)} · {writer}")
         lines.append(attempt["plan"]["summary"][:1000])
+        if (attempt.get("executor") or {}).get("timed_out"):
+            lines.append("- Ran out of time before finishing its edit.")
         for test in attempt.get("tests", []):
             lines.append(f"- Validation: exit {test['returncode']}" + (" (timeout)" if test["timed_out"] else ""))
+        if problems := failing_lines(attempt):
+            lines.extend(["", "Failing checks:", "", *("    " + line for line in problems), ""])
+        if review := attempt.get("review"):
+            lines.append(f"- Review: kept, but unfinished. {' '.join(review.split())[:1000]}")
     if handovers := task.report.get("handovers"):
         lines.extend(["", "## Architect handovers", ""])
         for event in handovers:
             lines.append(f"- {event['time']}: {event['from']} → {event['to']} ({event['reason']})")
     if error := task.report.get("error"):
-        lines.extend(["", f"Blocked or interrupted work: {error['kind']} · {error['message'][:1000]}"])
+        lines.extend(["", "## Why it stopped", "", f"Stopped: {STOP_LABELS.get(error['kind'], error['kind'])} · "
+                      f"{error['message'][:1000]}"])
+    if runs := task.report.get("previous_runs"):
+        lines.extend(["", "## Previous runs", "",
+                      "Retried by you. Their attempts are kept for the architect, and this run starts afresh.", ""])
+        for index, run in enumerate(runs, 1):
+            outcomes = ", ".join(run["outcomes"]) or "no attempts"
+            lines.append(f"- Run {index}: {run['status']} at {run['ended_at']} · {run['attempts']} "
+                         f"attempt{'s' * (run['attempts'] != 1)} ({outcomes})")
+            if error := run.get("error"):
+                lines.append(f"  - {error['kind']}: {' '.join(error['message'].split())[:600]}")
     return redact("\n".join(lines)) + "\n"
 
 
@@ -253,7 +358,8 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
                     ahead: int | None = None, stopped: str = "", published=None) -> str:
     """The end-of-night handover: what was done, what went wrong, and where the time went."""
     done = [task for task in run if task.status == "completed"]
-    blocker = next((task for task in run if task.status != "completed"), None)
+    # The night stopped early only if the last task failed with others still waiting; otherwise it carried on.
+    blocker = run[-1] if run and run[-1].status != "completed" and waiting else None
     span = (datetime.fromisoformat(finished) - datetime.fromisoformat(started)).total_seconds()
     lines = ["# NightShift over", "",
              f"Branch: `{branch}`" + (f" · {ahead} commit{'s' * (ahead != 1)} to review" if ahead is not None else ""),
@@ -283,7 +389,7 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
             attempt = (task.report.get("attempts") or [{}])[-1]
             for test in attempt.get("tests", []):
                 if test["returncode"] != 0 or test["timed_out"]:
-                    tail = (test["stderr"].strip() or test["stdout"].strip())[-400:]
+                    tail = failure_excerpt(f"{test['stdout']}\n{test['stderr']}")
                     problems.append(f"  - Validation `{' '.join(test['argv'])}` exited {test['returncode']}"
                                     + (" (timed out)" if test["timed_out"] else "")
                                     + (f":\n\n    " + tail.replace("\n", "\n    ") if tail else ""))
@@ -305,9 +411,15 @@ def render_handover(run: list[Task], waiting: list[Task], branch: str, started: 
     if published is not None and published.problem:
         problems.append(f"- **GitHub**: {published.problem} The branch is still on this computer.")
     if waiting and blocker:
-        problems.append(f"- Not started, waiting on the task above: "
+        problems.append(f"- Not started, because the night stopped at the task above: "
                         + "; ".join(" ".join(task.description.split()) for task in waiting[:10]))
     lines.extend(["", "## Problems", "", *(problems or ["None."])])
+    guessed = [(task, lines_) for task in run if (lines_ := assumption_lines(task, "  "))]
+    if guessed:
+        lines.extend(["", "## Assumptions to check", "",
+                      "Where a task was unclear, the architect made its best guess instead of stopping:", ""])
+        for task, items in guessed:
+            lines.extend([f"- **{' '.join(task.description.split())}**", *items])
     lines.extend(["", "## Where the time went", "",
                   "| Task | Total | Architect | Executor | Validation | Tokens/s |", "|---|---|---|---|---|---|"])
     measured = []
@@ -339,13 +451,17 @@ def write_handover(output: Path, content: str, finished: str) -> Path:
     return path
 
 
-LIGHTS = {"grey": "Queued", "red": "Working", "amber": "Done, not yet on GitHub",
-          "green": "On GitHub", "blocked": "Failed or blocked"}
+LIGHTS = {"grey": "Queued", "red": "Working", "amber": "Completed",
+          "green": "On GitHub", "blocked": "Failed or blocked", "parked": "Backlog", "off": "Written off"}
 
 
 def task_light(task: Task, pushing: bool) -> str:
     """The dashboard light. Green only when GitHub has the task's last commit, never on a model's say-so."""
     status = task.status
+    if status == "backlog":
+        return "parked"
+    if status == "written_off":
+        return "off"
     if status in {"failed", "blocked", "interrupted"}:
         return "blocked"
     if status in {"planning", "implementing", "validating"}:
@@ -392,5 +508,8 @@ def render_progress(tasks: list[Task], branch: str) -> str:
         for step in step_lights(task, True):
             commit = f" `{step['commit']}`" if step["commit"] else ""
             lines.append(f"  - {LIGHTS[step['light']]} · {step['description']}{commit}")
+        if guesses := assumption_lines(task, "  "):
+            lines.append("  - Assumptions to check:")
+            lines.extend("  " + line for line in guesses)
     lines.extend(["", "Opened as a draft by NightShift AI. Nothing is merged automatically."])
     return redact("\n".join(lines)) + "\n"

@@ -190,6 +190,216 @@ class Workspace(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
         self.assertIn("first → second", write_reports(self.home / "reports", [task]).read_text())
 
+    def test_garbled_reply_is_asked_again_then_handed_to_the_next_architect(self):
+        self.add()
+        calls = []
+
+        class Garbled(MockArchitect):
+            def decide(self, request):
+                calls.append("garbled")
+                raise NightShiftError("Antigravity returned no valid structured decision.", "protocol")
+
+        class Once(MockArchitect):
+            def __init__(self):
+                super().__init__()
+                self.failed = False
+
+            def decide(self, request):
+                calls.append("once")
+                if not self.failed:
+                    self.failed = True
+                    raise NightShiftError("Codex returned no valid structured decision.", "protocol")
+                return super().decide(request)
+
+        task = self.run_one(architects=[ArchitectConnection("agy", Garbled()), ArchitectConnection("codex", Once())])
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(calls[:4], ["garbled", "garbled", "once", "once"])
+        self.assertEqual([event["reason"] for event in task.report["handovers"]], ["protocol"])
+
+    def test_unfinished_task_goes_to_backlog_write_off_and_back_to_the_next_night(self):
+        class Fails(MockArchitect):
+            def decide(self, request):
+                raise NightShiftError("Plan rejected", "planning")
+
+        self.config.execution.max_attempts = 1
+        save(self.home / "config.yaml", self.config)
+        item = self.add()
+        stopped = self.run_one(architect=Fails())
+        self.assertIn(stopped.status, {State.FAILED, State.BLOCKED})
+        home = ["--home", str(self.home)]
+        self.assertEqual(main([*home, "task", "backlog", item.id]), 0)
+        parked = self.db.get(item.id)
+        self.assertEqual(parked.status, State.BACKLOG)
+        self.assertNotIn("error", parked.report)
+        self.assertEqual(len(parked.report["previous_runs"]), 1)
+        # A night never picks up backlog or written-off work.
+        self.assertEqual(Supervisor(self.db, self.config, self.home).run(5), [])
+        self.assertEqual(main([*home, "task", "writeoff", item.id]), 0)
+        self.assertEqual(self.db.get(item.id).status, State.WRITTEN_OFF)
+        self.assertEqual(main([*home, "task", "retry", item.id]), 0)
+        requeued = self.db.get(item.id)
+        self.assertEqual(requeued.status, State.PENDING)
+        self.assertIn("Plan rejected", requeued.report["requeued"])
+        self.assertEqual(len(requeued.report["previous_runs"]), 1)
+        self.assertEqual(self.run_one().status, State.COMPLETED)
+
+    def test_local_model_utilisation_counts_the_lines_it_wrote(self):
+        from nightshift.metrics import utilisation
+        from nightshift.reporting import render_ledger
+        self.add()
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.report["attempts"][-1]["lines"], {"added": 1, "removed": 0})
+        figures = utilisation([task])
+        self.assertEqual(figures["local_utilisation_percent"], 100.0)
+        self.assertEqual((figures["local_lines"], figures["architect_lines"]), (1, 0))
+        self.assertIn("Local model: wrote 100% of the accepted code", render_ledger(task))
+        # An architect takeover is credited to the architect, and failed attempts count for no one.
+        task.report["attempts"] += [
+            {"step": None, "by": "architect:claude", "outcome": "passed", "lines": {"added": 2, "removed": 1}},
+            {"step": None, "by": "local", "outcome": "failed", "lines": {"added": 50, "removed": 0}},
+        ]
+        figures = utilisation([task])
+        self.assertEqual(figures["local_utilisation_percent"], 25.0)
+        self.assertEqual(figures["local_pass_percent"], 50.0)
+        self.assertEqual(figures["local_steps"], 0)
+
+    def test_ledger_names_what_broke_in_each_attempt_and_why_the_task_stopped(self):
+        from nightshift.reporting import render_ledger
+        item = self.add()
+        report = {"attempts": [
+            {"number": 1, "step": None, "by": "local", "plan": {"summary": "First go"}, "outcome": "failed",
+             "executor": {"duration_seconds": 60, "timed_out": False},
+             "tests": [{"returncode": 1, "timed_out": False, "stderr": "",
+                        "stdout": "ok tests/a.gd\nSCRIPT ERROR: Parse Error: Identifier \"x\" not declared\n"}]},
+            {"number": 2, "step": None, "by": "local", "plan": {"summary": "Second go"}, "outcome": "failed",
+             "executor": {"duration_seconds": 900, "timed_out": True}},
+        ], "error": {"kind": "attempt_limit", "message": "Attempt limit exhausted."}}
+        ledger = render_ledger(self.db.update(item, report=report))
+        self.assertIn('Attempt 1 · local model · failed · 1m 0.0s · SCRIPT ERROR: Parse Error: Identifier "x"', ledger)
+        self.assertIn("Attempt 2 · local model · timed out", ledger)
+        self.assertIn("Stopped: out of attempts · Attempt limit exhausted.", ledger)
+
+    def test_architects_only_writes_every_change_without_the_local_model(self):
+        class NoLocalModel(MockExecutor):
+            def implement(self, plan, worktree):
+                raise AssertionError("The local model was used in architects-only mode.")
+
+        self.config.execution.max_attempts = 0
+        self.config.execution.architect_takeover = 2
+        self.add()
+        task = self.run_one(executor=NoLocalModel())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertTrue(all(attempt["by"].startswith("architect:") for attempt in task.report["attempts"]))
+
+    def test_a_failed_written_attempt_passes_to_the_next_architect_only_with_rotation_on(self):
+        class Wrong(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / plan.files[0]).write_text("wrong\n")
+                return Result(["wrong"], 0, "", "", False, 0)
+
+        self.config.execution.max_attempts = 0
+        self.config.execution.architect_takeover = 2
+        architects = lambda: [ArchitectConnection("first", MockArchitect()), ArchitectConnection("second", MockArchitect())]
+        # Off by default: the first architect keeps the step.
+        self.add()
+        task = self.run_one(architects=architects(), editors={"first": Wrong(), "second": MockExecutor()})
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["architect:first", "architect:first"])
+        self.config.execution.rotate_writers = True
+        self.add()
+        task = self.run_one(architects=architects(), editors={"first": Wrong(), "second": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["architect:first", "architect:second"])
+
+    def test_architects_only_needs_at_least_one_architect_attempt(self):
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["--home", str(self.home), "retries", "--attempts=0", "--takeover=0"]), 0)
+        self.assertIn("Architects only", out.getvalue())
+        self.assertEqual(load(self.home / "config.yaml").execution.architect_takeover, 2)
+
+    def test_offload_splits_the_night_by_who_did_the_work(self):
+        from nightshift.metrics import offload
+        item = self.add()
+        report = {"attempts": [
+            {"step": None, "by": "local", "outcome": "failed", "started_at": "2026-12-08T01:00:00",
+             "executor": {"duration_seconds": 600}},
+            {"step": None, "by": "local", "outcome": "passed", "started_at": "2026-12-08T01:20:00",
+             "executor": {"duration_seconds": 300}, "lines": {"added": 30, "removed": 0},
+             "tests": [{"duration_seconds": 20}]},
+            {"step": None, "by": "architect:codex", "outcome": "passed", "started_at": "2026-12-08T02:00:00",
+             "executor": {"duration_seconds": 120}, "lines": {"added": 10, "removed": 0}},
+            {"step": None, "by": "local", "outcome": "failed", "started_at": "2026-12-07T01:00:00",
+             "executor": {"duration_seconds": 9999}},
+        ], "architect_calls": [{"seconds": 90, "time": "2026-12-08T01:10:00"}]}
+        task = self.db.update(item, report=report)
+        figures = offload([task], "2026-12-08T00:00:00", "2026-12-08T06:00:00")
+        self.assertEqual(figures["seconds"], {"local_kept": 300, "local_wasted": 600, "architect_planning": 90,
+                                              "architect_writing": 120, "checks": 20})
+        self.assertEqual(figures["local_utilisation_percent"], 75.0)
+        self.assertEqual(figures["attempts"], {"local": 2, "architect": 1})
+
+    def test_experiment_runs_each_arm_on_its_own_branch_and_scores_hidden_tests(self):
+        from nightshift import experiments
+        tests = self.repo / "tests"
+        tests.mkdir()
+        (tests / "__init__.py").write_text("")
+        (tests / "test_base.py").write_text("import unittest\nclass Base(unittest.TestCase):\n"
+                                            "    def test_ok(self):\n        pass\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "Tests")
+        self.config.validation.commands = [[sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."]]
+        self.config.architect.order = ["mock"]
+        self.config.executor.provider = "mock"
+        (self.root / "tasks.json").write_text(json.dumps([{"description": "Demo task"}]))
+        hidden = self.root / "acceptance" / "1" / "tests"
+        hidden.mkdir(parents=True)
+        (hidden / "test_accept.py").write_text(
+            "import unittest\nfrom pathlib import Path\nclass Accept(unittest.TestCase):\n"
+            "    def test_file(self):\n        self.assertEqual(Path('nightshift-demo.txt').read_text(), 'Demo task\\n')\n")
+        plan = experiments.create(self.home, self.config, "pilot", tasks_file=self.root / "tasks.json",
+                                  acceptance=self.root / "acceptance", start_commit="main",
+                                  arms={"local": "mock-model", "control": "none"}, repeats=2, seed=7,
+                                  architect="mock", budget_minutes=30, context=8192)
+        self.assertEqual(sorted(entry["id"] for entry in plan["runs"]),
+                         ["control-r1", "control-r2", "local-r1", "local-r2"])
+        self.assertEqual({entry["arm"] for entry in plan["runs"][:2]}, {"local", "control"})
+        home = experiments.experiment_home(self.home, "pilot")
+        loaded = []
+        bench = lambda folder, suite: main(["--home", str(folder), "benchmark", "run", suite])
+        with contextlib.redirect_stdout(io.StringIO()):
+            finished = experiments.run(home, load_model=lambda model, context: loaded.append(model),
+                                       benchmark=bench, say=lambda text: None)
+        self.assertEqual(len(finished), 4)
+        self.assertEqual(sorted(loaded), ["mock-model", "mock-model", "none", "none"])
+        self.assertTrue(all(entry["score"]["tasks_passed"] == 1 for entry in finished))
+        self.assertEqual(len({entry["branch"] for entry in finished}), 4)
+        # The hidden test never reached a branch: it was only copied in for scoring.
+        clone = Path(load(home / "config.yaml").project.repository)
+        for entry in finished:
+            self.assertNotIn("tests/test_accept.py", git(clone, "ls-tree", "-r", "--name-only", entry["branch"]))
+        rows = experiments.export(home)
+        self.assertEqual({row["arm"] for row in rows}, {"local", "control"})
+        control = [row for row in rows if row["arm"] == "control"]
+        self.assertTrue(all(row["local_share_percent"] in (None, 0.0) for row in control))
+        self.assertEqual(experiments.status(home)["done"], 4)
+        # A run that committed nothing is scored on the untouched snapshot, which fails the hidden test.
+        untouched = experiments.score(home, experiments.read_plan(home), {"id": "empty", "branch": None}, Runner())
+        self.assertEqual(untouched["tasks_passed"], 0)
+        # The user's own settings are untouched.
+        self.assertEqual(self.config.project.repository, str(self.repo))
+
+    def test_waiting_task_can_be_parked_and_returned_without_a_run_record(self):
+        item = self.add()
+        home = ["--home", str(self.home)]
+        save(self.home / "config.yaml", self.config)
+        self.assertEqual(main([*home, "task", "backlog", item.id]), 0)
+        self.assertEqual(main([*home, "task", "retry", item.id]), 0)
+        task = self.db.get(item.id)
+        self.assertEqual(task.status, State.PENDING)
+        self.assertNotIn("previous_runs", task.report)
+        self.assertNotIn("requeued", task.report)
+
     def test_configured_codex_agy_grok_queue_hands_off_validated_work(self):
         self.config.architect.order = ["codex", "agy", "grok"]
         self.add()
@@ -304,7 +514,7 @@ class Workspace(unittest.TestCase):
         self.assertEqual(git(self.repo, "show", "nightshift/tonight:nightshift-demo.txt"), "Second fix")
         self.assertEqual(git(self.repo, "rev-parse", "main"), self.base)
 
-    def test_unresolved_task_stops_the_night(self):
+    def test_a_failed_task_doesnt_stop_the_night(self):
         class FailsBroken(MockExecutor):
             def implement(self, plan, worktree):
                 if "Broken" in plan.instructions:
@@ -315,11 +525,60 @@ class Workspace(unittest.TestCase):
         self.config.execution.architect_takeover = 0
         self.db.add("Good fix", str(self.repo), "main")
         self.db.add("Broken fix", str(self.repo), "main")
-        later = self.db.add("Later fix", str(self.repo), "main")
+        self.db.add("Later fix", str(self.repo), "main")
         done = Supervisor(self.db, self.config, self.home, executor=FailsBroken()).run(3)
-        self.assertEqual([task.status for task in done], [State.COMPLETED, State.FAILED])
+        self.assertEqual([task.status for task in done], [State.COMPLETED, State.FAILED, State.COMPLETED])
+        # The failed task left nothing behind: the later one built on the good one.
+        self.assertEqual(git(self.repo, "log", "--format=%s", f"main..{done[0].branch}").splitlines(),
+                         ["Later fix", "Good fix"])
+
+    def test_a_problem_every_task_would_hit_stops_the_night(self):
+        class SignedOut(MockArchitect):
+            def decide(self, request):
+                raise NightShiftError("Claude Code is signed out.", "authentication")
+
+        self.db.add("First", str(self.repo), "main")
+        later = self.db.add("Second", str(self.repo), "main")
+        done = Supervisor(self.db, self.config, self.home, architect=SignedOut()).run(3)
+        self.assertEqual(len(done), 1)
         self.assertEqual(self.db.get(later.id).status, State.PENDING)
-        self.assertEqual(git(self.repo, "log", "--format=%s", f"main..{done[0].branch}").splitlines(), ["Good fix"])
+        from nightshift.reporting import render_handover
+        handover = render_handover(done, [self.db.get(later.id)], "nightshift/x", done[0].created_at,
+                                   done[0].updated_at)
+        self.assertIn('stopped at "First"', handover)
+        self.assertIn("Not started, because the night stopped at the task above: Second", handover)
+
+    def test_three_failures_in_a_row_stop_the_night(self):
+        class AlwaysBroken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["mock"], 9, "", "broken", False, 0)
+
+        self.config.validation.commands = []
+        self.config.execution.architect_takeover = 0
+        self.config.execution.max_attempts = 1
+        for name in ("One", "Two", "Three", "Four"):
+            self.db.add(name, str(self.repo), "main")
+        done = Supervisor(self.db, self.config, self.home, executor=AlwaysBroken()).run(4)
+        self.assertEqual(len(done), 3)
+        self.assertEqual(len(self.db.list(State.PENDING)), 1)
+
+    def test_codex_takeover_sees_the_files_and_can_patch_them(self):
+        from nightshift.executors.architect import CodexEditor
+        runner = Runner()
+        editor = CodexEditor(Config().architect.for_provider("codex"), runner)
+        (self.repo / "app.py").write_text("def answer():\n    return 41\n")
+        seen = {}
+
+        def response(argv, cwd, _timeout, **kwargs):
+            seen.update(argv=argv, prompt=kwargs["input_text"])
+            return Result(argv, 0, "Done.", "", False, 1)
+
+        with patch.object(runner, "run", side_effect=response):
+            self.assertTrue(editor.implement(Plan("Fix", "Return 42", ["app.py", "new.py"]), self.repo).ok)
+        self.assertIn("=== app.py ===\ndef answer():\n    return 41", seen["prompt"])
+        self.assertIn("=== new.py (does not exist yet; create it) ===", seen["prompt"])
+        self.assertIn("include_apply_patch_tool=true", seen["argv"])
+        self.assertEqual(seen["argv"][seen["argv"].index("shell_tool") - 1], "--disable")
 
     def test_requeued_task_resumes_its_night_branch(self):
         class OfflineOnce(MockArchitect):
@@ -356,11 +615,12 @@ class Workspace(unittest.TestCase):
         handover = (self.home / "nightshift-reports" / "handover.md").read_text()
         self.assertTrue(handover.startswith("# NightShift over"))
         self.assertIn("Branch: `nightshift/fri`", handover)
-        self.assertIn("0 of 1 task completed, stopped at \"Demo task\"", handover)
+        # A task failing on its own doesn't stop the night: the next one still ran.
+        self.assertIn("Result: 0 of 2 tasks completed\n", handover)
         self.assertIn("tests broke", handover)
-        self.assertIn("Queued fix", handover)
         self.assertIn("| Demo task |", handover)
-        self.assertEqual(self.db.get(queued.id).status, State.PENDING)
+        self.assertIn("| Queued fix |", handover)
+        self.assertEqual(self.db.get(queued.id).status, State.FAILED)
         self.assertEqual(len(list((self.home / "nightshift-reports" / "handovers").iterdir())), 1)
 
     def test_handover_reports_local_model_token_speed(self):
@@ -493,6 +753,410 @@ class Workspace(unittest.TestCase):
         self.assertNotIn("autonomous", metrics["badges"])
         self.assertIn("comeback", metrics["badges"])
 
+    def test_plan_too_big_for_the_local_model_goes_straight_to_the_architect(self):
+        class SmallContext(MockExecutor):
+            ran = 0
+
+            def too_large(self, plan, worktree):
+                return "The plan's files need about 40,000 tokens of context and the model has 16,384."
+
+            def implement(self, plan, worktree):
+                SmallContext.ran += 1
+                return super().implement(plan, worktree)
+
+        self.add()
+        task = self.run_one(executor=SmallContext(), editors={"mock": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(SmallContext.ran, 0)
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["architect:mock"])
+        self.assertIn("16,384", task.report["attempts"][0]["skipped_local"])
+
+    def test_architect_can_split_a_big_task_into_steps(self):
+        seen = []
+
+        class Splitting(MockArchitect):
+            def decide(self, request):
+                seen.append((request.step, request.can_split))
+                decision = super().decide(request)
+                if request.can_split:
+                    return Decision(decision.status, decision.summary, decision.plan,
+                                    ["Add the walk map", "Use it for the player"])
+                return decision
+
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(architect=Splitting())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual([step["description"] for step in task.report["steps"]],
+                         ["Add the walk map", "Use it for the player"])
+        self.assertTrue(all(step.get("commit") for step in task.report["steps"]))
+        self.assertEqual([attempt["step"] for attempt in task.report["attempts"]], [1, 2])
+        # Only the first plan may split; steps aren't split again.
+        self.assertEqual(seen[0], (None, True))
+        self.assertTrue(all(not can_split for _, can_split in seen[1:]))
+
+    def test_a_step_the_code_already_does_is_marked_done_without_a_change(self):
+        class AlreadyDone(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if request.can_split:
+                    return Decision(decision.status, decision.summary, decision.plan,
+                                    ["Add the walk map", "Show damage numbers", "Use it for the player"])
+                if request.step == 2 and not request.feedback:
+                    return Decision("completed", "hit_feedback.gd already shows them.", None)
+                return decision
+
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(architect=AlreadyDone())
+        self.assertEqual(task.status, State.COMPLETED)
+        steps = task.report["steps"]
+        self.assertTrue(steps[1]["unchanged"])
+        self.assertIsNone(steps[1]["commit"])
+        self.assertTrue(steps[0]["commit"] and steps[2]["commit"])
+        self.assertEqual([attempt["step"] for attempt in task.report["attempts"]], [1, 3])
+
+    def test_plan_too_big_for_the_local_model_is_replanned_first(self):
+        class Fitting(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if decision.plan and request.feedback.get("outcome") != "too_large" and request.attempt == 1:
+                    return Decision("implement", "Big", Plan("Big", "Everything", [*decision.plan.files, "big.gd"]))
+                return decision
+
+        class SmallContext(MockExecutor):
+            ran = 0
+
+            def too_large(self, plan, worktree):
+                return "Too big." if "big.gd" in plan.files else ""
+
+            def implement(self, plan, worktree):
+                SmallContext.ran += 1
+                return super().implement(plan, worktree)
+
+        self.add()
+        task = self.run_one(architect=Fitting(), executor=SmallContext())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(SmallContext.ran, 1)
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["local"])
+        self.assertEqual(task.report["attempts"][0]["plan"]["files"], ["nightshift-demo.txt"])
+
+    def test_plans_are_told_how_much_the_local_model_can_hold(self):
+        from nightshift.executors.aider import file_budget
+        (self.repo / "main.gd").write_text("x" * 40_000)
+        (self.repo / "small.gd").write_text("x" * 100)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "Files")
+
+        class Budgeted(MockExecutor):
+            def plan_limit_bytes(self):
+                return file_budget([], 49_152)
+
+        supervisor = Supervisor(self.db, self.config, self.home, executor=Budgeted())
+        budget = supervisor.local_model(self.repo, ["main.gd", "small.gd", "README.md"])
+        self.assertEqual(budget["plan_files_limit_kb"], file_budget([], 49_152) // 1024)
+        self.assertEqual(budget["larger_files_kb"], {"main.gd": 39})
+        self.assertEqual(Supervisor(self.db, self.config, self.home).local_model(self.repo, ["main.gd"]), {})
+
+    def test_suggests_splitting_files_too_big_for_the_local_model_and_queues_it_first(self):
+        from nightshift.executors.aider import file_budget
+        (self.repo / "main.gd").write_text("x" * 40_000)
+        (self.repo / "small.gd").write_text("x" * 1_000)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "Files")
+        self.config.executor.provider = "aider"
+        self.config.executor.model = "gemma"
+        save(self.home / "config.yaml", self.config)
+        waiting = self.db.add("Make the game more varied", str(self.repo), "main")
+        details = {"context_window": 49_152}
+        with patch("nightshift.readiness.model_details", return_value=details):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(main(["--home", str(self.home), "task", "suggest"]), 0)
+            suggestion = json.loads(output.getvalue())
+            self.assertEqual([item["name"] for item in suggestion["files"]], ["main.gd"])
+            self.assertEqual(len(suggestion["steps"]), 1)
+            self.assertIn("Split main.gd (39 KB)", suggestion["steps"][0])
+            self.assertEqual(suggestion["target_kb"], file_budget([], 49_152, 900) // 2 // 1024)
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["--home", str(self.home), "task", "suggest", "--add"])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                main(["--home", str(self.home), "task", "suggest"])
+            self.assertTrue(json.loads(output.getvalue())["queued"])
+        queue = self.db.list(State.PENDING)
+        self.assertEqual([task.description for task in queue][1:], [waiting.description])
+        self.assertEqual(len(queue[0].report["steps"]), 1)
+        # Nothing too big for a model with room and time: no suggestion.
+        self.config.executor.timeout_seconds = 36_000
+        with patch("nightshift.readiness.model_details", return_value={"context_window": 262_144}):
+            from nightshift import readiness
+            self.assertIsNone(readiness.split_suggestion(self.config, self.home, Runner()))
+
+    def test_aider_is_told_which_file_is_which_and_edits_by_search_and_replace(self):
+        from nightshift.executors.aider import aider_message, edit_args, shown_names
+        (self.repo / "scripts" / "arena").mkdir(parents=True)
+        self.assertEqual(shown_names(self.repo, ["scripts/arena/main.gd"]), {"scripts/arena/main.gd": "main.gd"})
+        self.assertEqual(shown_names(self.repo, ["scripts/arena/a.gd", "scripts/b.gd"]),
+                         {"scripts/arena/a.gd": "arena/a.gd", "scripts/b.gd": "b.gd"})
+        self.assertEqual(shown_names(self.repo, ["scripts/a.gd", "tests/b.gd"]), {})
+        message = aider_message(self.repo, ["scripts/arena/main.gd"],
+                                "Edit only scripts/arena/main.gd. Keep `scripts/arena/main.gd.uid` and res://scripts/arena/main.gd.")
+        self.assertIn("Edit only main.gd. Keep `scripts/arena/main.gd.uid`", message)
+        self.assertIn("res://scripts/arena/main.gd", message)
+        self.assertIn("Name files in your edits exactly as: main.gd.", message)
+        self.assertEqual(edit_args([]), ["--edit-format", "diff"])
+        self.assertEqual(edit_args(["--edit-format", "whole"]), ["--edit-format", "whole"])
+
+    def test_an_unclear_task_gets_a_best_guess_the_user_can_check(self):
+        seen = []
+
+        class Unsure(MockArchitect):
+            def decide(self, request):
+                seen.append(request.feedback.get("outcome"))
+                if request.attempt == 1 and request.feedback.get("outcome") is None:
+                    return Decision("blocked", "Which colour should the button be?")
+                decision = super().decide(request)
+                if decision.status == "implement":
+                    return Decision(decision.status, decision.summary, decision.plan,
+                                    assumptions=["The button is the game's accent purple."])
+                return decision
+
+        self.add()
+        task = self.run_one(architect=Unsure())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(seen[:2], [None, "blocked_once"])
+        self.assertEqual(task.report["assumptions"], [{"step": None, "text": "The button is the game's accent purple."}])
+        from nightshift.reporting import render_handover, render_ledger, render_progress
+        self.assertIn("## Assumptions made for you", render_ledger(task))
+        self.assertIn("accent purple", render_handover([task], [], task.branch, task.created_at, task.updated_at))
+        self.assertIn("Assumptions to check", render_progress([task], task.branch))
+
+    def test_reports_show_what_failed_and_drop_a_repeated_step_number(self):
+        from nightshift.reporting import assumption_lines, failure_excerpt
+        output = ("FAILED  tests/test_enemy.gd\nGodot Engine v4.7\nPASS: loads\nFAIL: shield blocks frontal hit\n"
+                  "passed  tests/test_a.gd\npassed  tests/test_b.gd\nFailed: tests/test_enemy.gd")
+        excerpt = failure_excerpt(output)
+        self.assertIn("FAIL: shield blocks frontal hit", excerpt)
+        self.assertNotIn("passed", excerpt)
+        self.assertNotIn("PASS: loads", excerpt)
+        self.assertEqual(failure_excerpt("all good\nnothing to see"), "all good\nnothing to see")
+        self.add()
+        task = self.db.list()[0]
+        task.report["assumptions"] = [{"step": 5, "text": "Step 5: Step 5: Charge on every 2nd attack."},
+                                      {"step": None, "text": "Step 2 of the brief is optional."}]
+        self.assertEqual(assumption_lines(task), ["- Step 5: Charge on every 2nd attack.",
+                                                  "- Step 2 of the brief is optional."])
+
+    def test_a_task_that_cant_be_guessed_is_still_blocked(self):
+        class NeedsSecret(MockArchitect):
+            def decide(self, request):
+                return Decision("blocked", "This needs the payment provider's API key.")
+
+        self.add()
+        later = self.db.add("Later fix", str(self.repo), "main")
+        done = Supervisor(self.db, self.config, self.home, architect=NeedsSecret()).run(2)
+        self.assertEqual(done[0].status, State.BLOCKED)
+        self.assertIn("API key", done[0].report["error"]["message"])
+        # One task blocking doesn't hold up the next.
+        self.assertEqual(done[1].id, later.id)
+
+    def test_decisions_with_and_without_steps_parse(self):
+        from nightshift.providers.contract import SCHEMA, parse_decision
+        plan = {"status": "implement", "summary": "S", "instructions": "I", "files": ["a.py"]}
+        self.assertEqual(parse_decision(plan).steps, [])
+        self.assertEqual(parse_decision({**plan, "steps": ["One", " ", "Two"]}).steps, ["One", "Two"])
+        self.assertIn("steps", SCHEMA["required"])
+        self.assertIn("assumptions", SCHEMA["required"])
+        self.assertEqual(parse_decision({**plan, "steps": [], "assumptions": ["Blue", ""]}).assumptions, ["Blue"])
+        with self.assertRaises(ValueError):
+            parse_decision({**plan, "steps": "One"})
+
+    def test_local_model_that_changes_nothing_twice_hands_over(self):
+        class Idle(MockExecutor):
+            ran = 0
+
+            def implement(self, plan, worktree):
+                Idle.ran += 1
+                return Result(["aider"], 0, "Please provide the content of the files.", "", False, 0)
+
+        self.add()
+        task = self.run_one(executor=Idle(), editors={"mock": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(Idle.ran, 2)
+        self.assertEqual([attempt.get("outcome") for attempt in task.report["attempts"]],
+                         ["no_changes", "no_changes", "passed"])
+        # Nothing to validate when nothing changed.
+        self.assertNotIn("tests", task.report["attempts"][0])
+        self.assertIn("changed nothing", task.report["attempts"][2]["skipped_local"])
+
+    def test_local_model_that_times_out_twice_hands_over(self):
+        class Slow(MockExecutor):
+            ran = 0
+
+            def implement(self, plan, worktree):
+                Slow.ran += 1
+                return Result(["aider"], -9, "", "", True, 900)
+
+        self.add()
+        task = self.run_one(executor=Slow(), editors={"mock": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(Slow.ran, 2)
+        self.assertIn("ran out of time", task.report["attempts"][2]["skipped_local"])
+
+    def test_takeover_plan_that_blocks_gets_a_second_ask(self):
+        seen = []
+
+        class ReadOnly(MockArchitect):
+            def decide(self, request):
+                seen.append(request.feedback.get("outcome"))
+                if request.feedback.get("takeover") and request.feedback.get("outcome") != "blocked_once":
+                    return Decision("blocked", "This session has a read-only workspace.")
+                return super().decide(request)
+
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["aider"], 1, "", "boom", False, 0)
+
+        self.config.execution.max_attempts = 1
+        self.add()
+        task = self.run_one(architect=ReadOnly(), executor=Broken(), editors={"mock": MockExecutor()})
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertIn("blocked_once", seen)
+
+    def test_a_passing_but_unfinished_change_is_kept_and_continued(self):
+        reviews = []
+
+        class Partial(MockArchitect):
+            def decide(self, request):
+                if request.feedback.get("outcome") == "passed":
+                    reviews.append(request.feedback.get("review"))
+                    if len(reviews) == 1:
+                        return Decision("failed", "The star is there but the map isn't interactive yet.")
+                return super().decide(request)
+
+        class Adding(MockExecutor):
+            ran = 0
+
+            def implement(self, plan, worktree):
+                Adding.ran += 1
+                (worktree / "nightshift-demo.txt").write_text("Demo task\n" * Adding.ran)
+                return Result(["mock"], 0, "", "", False, 0)
+
+        self.config.validation.commands = [[sys.executable, "-c", "import pathlib; pathlib.Path('nightshift-demo.txt').read_text()"]]
+        self.add()
+        task = self.run_one(architect=Partial(), executor=Adding())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        attempts = task.report["attempts"]
+        self.assertEqual([attempt["outcome"] for attempt in attempts], ["incomplete", "passed"])
+        self.assertIn("map isn't interactive", attempts[0]["review"])
+        self.assertTrue(task.commit_sha)
+
+    def test_a_retried_task_continues_from_work_committed_after_it_failed(self):
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / "nightshift-demo.txt").write_text("half done\n")
+                return Result(["aider"], 1, "", "boom", False, 0)
+
+        self.config.execution.max_attempts, self.config.execution.architect_takeover = 1, 0
+        self.config.validation.commands = [[sys.executable, "-c", "pass"]]
+        first = self.add()
+        self.assertEqual(self.run_one(executor=Broken()).status, State.FAILED)
+        later = self.db.add("Later task", str(self.repo), "main")
+        done = self.run_one()
+        self.assertEqual((done.id, done.status), (later.id, State.COMPLETED))
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "task", "retry", first.id]), 0)
+        retried = self.run_one()
+        self.assertEqual((retried.id, retried.status), (first.id, State.COMPLETED), retried.report.get("error"))
+        branch = retried.branch
+        self.assertEqual(git(self.repo, "rev-parse", branch), retried.commit_sha)
+        self.assertEqual(git(self.repo, "rev-parse", f"{retried.commit_sha}^"), done.commit_sha)
+
+    def test_a_takeover_sees_files_as_they_were_before_the_step(self):
+        class Plans(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if decision.status == "implement":
+                    return Decision("implement", "Edit the readme", Plan("Edit", "Demo task", ["README.md"]))
+                return decision
+
+        class Damaging(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / "README.md").write_text("mangled\n")
+                return Result(["aider"], 0, "", "", False, 0)
+
+        seen = {}
+
+        class Watching(MockExecutor):
+            def implement(self, plan, worktree):
+                seen.update(self.feedback.get("originals", {}))
+                (worktree / "README.md").write_text("Example\nDemo task\n")
+                return Result(["mock"], 0, "", "", False, 0)
+
+        self.config.execution.max_attempts = 1
+        self.config.validation.commands = [[sys.executable, "-c",
+                                            "from pathlib import Path; assert 'Demo' in Path('README.md').read_text()"]]
+        self.add()
+        task = self.run_one(architect=Plans(), executor=Damaging(), editors={"mock": Watching()})
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual(seen, {"README.md": "Example\n"})
+        from nightshift.executors.architect import takeover_prompt
+        self.assertIn("=== README.md (original) ===\nExample", takeover_prompt(Plan("s", "i", ["README.md"]),
+                                                                              {"originals": seen}))
+
+    def test_files_the_checks_leave_behind_are_not_part_of_the_change(self):
+        # Godot writes a .uid file beside each new script the first time it runs it.
+        self.config.validation.commands = [[sys.executable, "-c",
+                                            "import pathlib; pathlib.Path('nightshift-demo.txt.uid').write_text('uid')"]]
+        self.add()
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertNotIn("nightshift-demo.txt.uid", git(self.repo, "ls-tree", "-r", "--name-only", task.commit_sha))
+
+    def test_a_failed_task_can_be_retried(self):
+        class Unplanned(MockArchitect):
+            calls = 0
+
+            def decide(self, request):
+                Unplanned.calls += 1
+                if Unplanned.calls == 1:
+                    return Decision("implement", "No files", Plan("No files", "Do it", []))
+                return super().decide(request)
+
+        item = self.add()
+        self.assertEqual(self.run_one(architect=Unplanned()).status, State.FAILED)
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "task", "retry", item.id]), 0)
+        self.assertEqual(self.run_one(architect=Unplanned()).status, State.COMPLETED)
+
+    def test_retry_moves_the_last_run_to_history_and_starts_afresh(self):
+        class Broken(MockExecutor):
+            def implement(self, plan, worktree):
+                return Result(["aider"], 1, "", "boom", False, 0)
+
+        self.config.execution.max_attempts, self.config.execution.architect_takeover = 2, 0
+        item = self.add()
+        failed = self.run_one(executor=Broken())
+        self.assertEqual(failed.status, State.FAILED)
+        save(self.home / "config.yaml", self.config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--home", str(self.home), "task", "retry", item.id]), 0)
+        from nightshift.reporting import render_ledger
+        retried = self.db.get(item.id)
+        self.assertNotIn("error", retried.report)
+        self.assertEqual(retried.run_attempts, [])
+        ledger = render_ledger(retried)
+        self.assertNotIn("## Latest attempt", ledger)
+        self.assertIn("## Previous runs", ledger)
+        self.assertIn("Run 1: failed", ledger)
+        # The full number of attempts again, even though the first run used them all.
+        task = self.run_one()
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual([attempt["run"] for attempt in task.report["attempts"]], [0, 0, 1])
+
     def test_planning_only_lead_hands_the_takeover_to_an_editing_architect(self):
         class Broken(MockExecutor):
             def implement(self, plan, worktree):
@@ -570,6 +1234,37 @@ class Workspace(unittest.TestCase):
         task = self.run_one(architect=RepairingArchitect(), executor=RepairingExecutor())
         self.assertEqual(task.status, State.COMPLETED)
         self.assertEqual(task.attempts, 2)
+
+    def test_a_repair_plan_that_drops_an_edited_file_puts_it_back(self):
+        class Narrowing(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if decision.plan and request.attempt == 1:
+                    decision.plan.files.append("notes.txt")
+                return decision
+
+        class FirstAttemptFails(MockExecutor):
+            calls, touch = 0, False
+
+            def implement(self, plan, worktree):
+                self.calls += 1
+                if self.calls == 1:
+                    if self.touch:
+                        (worktree / "notes.txt").write_text("draft\n")
+                    return Result(["mock"], 1, "", "", False, 0)
+                return super().implement(plan, worktree)
+
+        self.add()
+        self.assertEqual(self.run_one(architect=Narrowing(), executor=FirstAttemptFails()).status, State.COMPLETED)
+        # A second task, building on the first, that edits notes.txt before its repair plan drops it.
+        self.db.add("Second task", str(self.repo), "main")
+        self.config.validation.commands = [[sys.executable, "-c", "pass"]]
+        editor = FirstAttemptFails()
+        editor.touch = True
+        task = self.run_one(architect=Narrowing(), executor=editor)
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertFalse(Path(task.worktree, "notes.txt").exists())
+        self.assertNotIn("notes.txt", git(self.repo, "ls-tree", "-r", "--name-only", task.commit_sha))
 
     def test_recovery_detects_commit_made_before_db_write(self):
         self.add()
@@ -828,6 +1523,41 @@ class Workspace(unittest.TestCase):
             checks = readiness.check(self.config, self.home)
         self.assertIn("architects", [item.key for item in readiness.blocking(checks)])
 
+    def test_readiness_runs_the_validation_command_on_the_untouched_project(self):
+        from nightshift import readiness
+        runner = Runner()
+        self.config.validation.commands = [[sys.executable, "-c",
+            "import pathlib, sys; sys.exit(pathlib.Path('README.md').read_text() != 'Example\\n')"]]
+        self.assertEqual(readiness.baseline(self.config, self.home, runner)[0], "ok")
+        # A pass is remembered for that commit and command.
+        with patch("nightshift.readiness.validate", side_effect=AssertionError("ran again")):
+            self.assertEqual(readiness.baseline(self.config, self.home, runner)[0], "ok")
+        self.config.validation.commands = [[sys.executable, "-c", "import sys; print('no tests here'); sys.exit(3)"]]
+        state, detail = readiness.baseline(self.config, self.home, runner)
+        self.assertEqual(state, "fail")
+        self.assertIn("before any change", detail)
+        self.assertIn("exit 3: no tests here", detail)
+        # The project's own checkout is left alone.
+        self.assertEqual(git(self.repo, "worktree", "list").count("\n"), 0)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_readiness_warns_when_the_biggest_file_wont_fit_the_model(self):
+        from nightshift import readiness
+        (self.repo / "main.gd").write_text("x" * 60_000)
+        git(self.repo, "add", "main.gd")
+        git(self.repo, "commit", "-qm", "Big file")
+        executor = self.config.executor
+
+        def warning(window):
+            return readiness.context_warning(self.repo, executor, window, Runner(), self.home)
+
+        # Too big for the context: load more.
+        self.assertIn("at least 49,152", warning(16_384))
+        # Fits the context, but can't be written back within an attempt: split it.
+        self.assertIn("more than the model can rewrite in one 15-minute attempt", warning(262_144))
+        executor.timeout_seconds = 3_600
+        self.assertEqual(warning(262_144), "")
+
     def test_readiness_proves_push_access_without_changing_github(self):
         from nightshift import readiness
         origin = self.root / "origin.git"
@@ -983,7 +1713,7 @@ class Components(unittest.TestCase):
     def test_invalid_yaml_values(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"
-            for content in ("execution: {max_attempts: 0}", "execution: {pull_request: true}",
+            for content in ("execution: {max_attempts: 0, architect_takeover: 0}", "execution: {pull_request: true}",
                             "execution: {auto_push: true, auto_commit: false}",
                             "executor: {provider: aider}", "validation: {commands: ['a && b']}",
                             "executor: {base_url: 'https://example.com/v1'}", "wrong: {}", "[broken"):
@@ -998,6 +1728,7 @@ class Components(unittest.TestCase):
         self.assertNotIn("example-secret-value", value)
         self.assertNotIn("keyvalue", value)
         for kind, message in [("authentication", "401 Unauthorized"), ("rate_limit", "429 rate limit"),
+                              ("authentication", "Failed to authenticate: OAuth session expired and could not be refreshed"),
                               ("transient", "503 network error"), ("permission", "permission denied")]:
             self.assertEqual(adapter_failure(Result(["test"], 1, "", message, False, 0), "Test").kind, kind)
 

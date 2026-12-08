@@ -62,6 +62,21 @@ class WindowBridge(unittest.TestCase):
         self.assertFalse(self.api.set_validation("git status && git diff")["ok"])
         self.assertEqual(self.api.state()["project"]["validation"], "git status --short")
 
+    def test_detect_finds_and_saves_a_check_that_passes(self):
+        self.connect()
+        result = self.api.detect_validation()
+        self.assertFalse(result["ok"])
+        self.assertIn("no tests or build files", result["message"])
+        (self.repo / "tool.py").write_text("print('hi')\n")
+        subprocess.run(["git", "add", "tool.py"], cwd=self.repo, check=True)
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "Tool"],
+                       cwd=self.repo, check=True)
+        result = self.api.detect_validation()
+        self.assertTrue(result["ok"], result["message"])
+        self.assertIn("Python syntax check", result["message"])
+        self.assertIn("not wrong behaviour", result["message"])
+        self.assertEqual(self.api.state()["project"]["validation"], "nightshift:python-syntax")
+
     def test_tasks_notes_and_a_night_end_with_a_handover(self):
         self.connect()
         added = self.api.add_task("Fix the login bug")
@@ -93,6 +108,40 @@ class WindowBridge(unittest.TestCase):
         self.assertFalse(self.api.add_note("empty.md", "   \n")["ok"])
         self.assertFalse(self.api.add_note("big.md", "x" * 30_000)["ok"])
         self.assertFalse(self.api.start_night("!!!")["ok"])
+
+    def test_queued_tasks_can_be_edited_until_they_start(self):
+        self.connect()
+        task_id = self.api.add_task("Add a pause menu")["message"].strip()
+        self.assertTrue(self.api.state("")["tasks"][0]["editable"])
+        self.assertTrue(self.api.edit_task(task_id, "Add a pause menu with resume", "1. Draw the menu\n\n- Wire up resume")["ok"])
+        details = self.api.task_details(task_id)
+        self.assertEqual(details["description"], "Add a pause menu with resume")
+        self.assertEqual(details["steps"], ["Draw the menu", "Wire up resume"])
+        self.assertTrue(self.api.edit_task(task_id, "Add a pause menu", "")["ok"])
+        self.assertEqual(self.api.task_details(task_id)["steps"], [])
+        self.assertFalse(self.api.edit_task(task_id, "  ", "")["ok"])
+        task = self.api.db.get(task_id)
+        self.api.db.update(task, attempts=1)
+        self.assertFalse(self.api.task_details(task_id)["editable"])
+        self.assertFalse(self.api.edit_task(task_id, "Something else", "")["ok"])
+        self.assertTrue(self.api.remove_task(task_id)["ok"])
+
+    def test_waiting_tasks_can_be_reordered_and_any_idle_task_deleted(self):
+        self.connect()
+        ids = [self.api.add_task(title)["message"].strip() for title in ("One", "Two", "Three")]
+        self.assertTrue(self.api.reorder_tasks([ids[2], ids[0], ids[1]])["ok"])
+        self.assertEqual([task["title"] for task in self.api.state()["tasks"]], ["Three", "One", "Two"])
+        self.assertFalse(self.api.reorder_tasks([ids[0], "nope"])["ok"])
+        self.api.start_night("tue")
+        self.wait_for_run()
+        # Ran in the new order, and a task that ran (with its worktree) can still be deleted.
+        self.assertEqual(git(self.repo, "log", "--format=%s", "-3", "nightshift/tue").splitlines(), ["Two", "One", "Three"])
+        worktree = self.home / "worktrees" / ids[0]
+        self.assertTrue(worktree.is_dir())
+        self.assertTrue(self.api.remove_task(ids[0])["ok"])
+        self.assertFalse(worktree.exists())
+        self.assertEqual([task["title"] for task in self.api.state()["tasks"]], ["Three", "Two"])
+        self.assertIn("One", git(self.repo, "log", "--format=%s", "nightshift/tue"))
 
     def test_one_command_at_a_time(self):
         self.connect()
@@ -127,7 +176,7 @@ class WindowBridge(unittest.TestCase):
         state = self.api.state()
         task = state["tasks"][0]
         # Committed but publishing is off: amber, never green, because GitHub doesn't have it.
-        self.assertEqual((task["light"], task["light_label"]), ("amber", "Done, not yet on GitHub"))
+        self.assertEqual((task["light"], task["light_label"]), ("amber", "Completed"))
         dashboard = state["dashboard"]
         self.assertEqual(dashboard["branch"], "nightshift/sat")
         self.assertEqual((dashboard["completed"], dashboard["outstanding"]), (1, 0))
@@ -198,9 +247,9 @@ class WindowBridge(unittest.TestCase):
         self.assertFalse(finale["stopped"])
 
     def test_retry_settings_from_the_window(self):
-        self.assertEqual(self.api.state()["retries"], {"attempts": 5, "takeover": 2})
+        self.assertEqual(self.api.state()["retries"], {"attempts": 5, "takeover": 2, "rotate": False})
         self.assertTrue(self.api.set_retries(8, 0)["ok"])
-        self.assertEqual(self.api.state()["retries"], {"attempts": 8, "takeover": 0})
+        self.assertEqual(self.api.state()["retries"], {"attempts": 8, "takeover": 0, "rotate": False})
         self.assertFalse(self.api.set_retries(50, 1)["ok"])
         self.assertFalse(self.api.set_retries("x", 1)["ok"])
 

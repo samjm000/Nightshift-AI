@@ -7,7 +7,7 @@ from statistics import mean
 from . import hardware
 from .config import ARCHITECT_LABELS, Config
 from .inference.lmstudio import model_details
-from .metrics import BADGES
+from .metrics import BADGES, offload_lines, utilisation_line
 from .process import redact
 
 UNAVAILABLE = "unavailable"
@@ -17,11 +17,13 @@ def settings_snapshot(config: Config, architects: list[str], tasks: list, start_
     """What a shift ran with, so a benchmark can be reproduced and compared."""
     executor = config.executor
     details = {}
-    if executor.provider == "aider" and executor.model:
+    architects_only = config.execution.max_attempts == 0 and executor.provider != "mock"
+    if executor.provider == "aider" and executor.model and not architects_only:
         details = model_details(executor.base_url, executor.model, os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY"))
     return {
         "architects": architects,
-        "model": executor.model if executor.provider == "aider" else "mock",
+        "model": "none (architects only)" if architects_only
+        else executor.model if executor.provider == "aider" else "mock",
         "model_server": details.get("server"),
         "quantization": details.get("quantization"),
         "context_window": details.get("context_window") or (executor.context_window or None),
@@ -113,6 +115,7 @@ def render_summary(metrics: dict, settings: dict, hardware_info: dict, kind: str
              + (f" ({subtasks['completed']}/{subtasks['assigned']} steps)" if subtasks['assigned'] != tasks['assigned'] else ""),
              f"- Completion rate: {show(metrics['completion_percent'], '%')}",
              f"- First-pass success: {show(metrics['first_pass_percent'], '%')}",
+             "- Local model utilisation: " + (utilisation_line(metrics) or UNAVAILABLE),
              f"- Retries: {metrics['retries']}",
              f"- Corrective architect interventions: {metrics['corrective_interventions']}"
              + (f" (the architect wrote {metrics['rescued_by_architect']} step"
@@ -122,6 +125,9 @@ def render_summary(metrics: dict, settings: dict, hardware_info: dict, kind: str
                                                  else f"{metrics['commits']} (local only)"),
              "- Estimated electricity cost: "
              + (f"{metrics['currency']}{cost:.2f} ({metrics['energy_source']})" if cost is not None else UNAVAILABLE)]
+    if seconds := metrics.get("offload_seconds"):
+        if spent := offload_lines({"seconds": seconds}):
+            lines.extend(["", "### Where the time went", "", *spent])
     if badges := metrics.get("badges"):
         lines.extend(["", "Badges: " + ", ".join(f"**{BADGES[key][0]}**" for key in badges)])
     lines.extend(["", "### Benchmark", "",
@@ -183,7 +189,8 @@ CSV_FIELDS = [
     ("subtasks_assigned", lambda s: s["metrics"].get("subtasks", {}).get("assigned")),
     ("subtasks_completed", lambda s: s["metrics"].get("subtasks", {}).get("completed")),
     *((key, (lambda key: lambda s: s["metrics"].get(key))(key)) for key in (
-        "completion_percent", "first_pass_percent", "test_pass_percent", "commits", "pushed_commits",
+        "completion_percent", "first_pass_percent", "local_utilisation_percent", "local_steps_percent",
+        "test_pass_percent", "commits", "pushed_commits",
         "attempts", "retries", "retry_rate_percent", "model_failures", "environment_failures",
         "architect_calls", "corrective_interventions", "handovers", "local_inference_seconds",
         "architect_seconds", "retry_seconds", "idle_seconds", "tokens_per_second", "peak_memory_gb",
@@ -228,6 +235,7 @@ def compare(shifts: list[dict], by: str = "model", kind: str | None = None) -> l
 
     return [{"group": group, "shifts": len(items),
              **{key: average(items, key) for key in ("completion_percent", "first_pass_percent", "retry_rate_percent",
+                                                     "local_utilisation_percent",
                                                      "tokens_per_second", "corrective_interventions",
                                                      "average_successful_subtask_seconds", "electricity_cost")}}
             for group, items in sorted(rows.items())]
@@ -244,6 +252,7 @@ def share_summary(shift: dict) -> dict:
         "completion": show(metrics.get("completion_percent"), "%"),
         "first_pass": show(metrics.get("first_pass_percent"), "%"),
         "retry_rate": show(metrics.get("retry_rate_percent"), "%"),
+        "local_share": show(metrics.get("local_utilisation_percent"), "%"),
         "interventions": show(metrics.get("corrective_interventions")),
         "tokens_per_second": show(metrics.get("tokens_per_second")),
         "tasks": f"{metrics.get('subtasks', {}).get('completed', 0)}/{metrics.get('subtasks', {}).get('assigned', 0)}",

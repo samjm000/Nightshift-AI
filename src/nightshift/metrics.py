@@ -4,11 +4,14 @@ A unit of work is a checklist step, or the whole task when it has no checklist. 
 was not measured is None, which reports show as "unavailable"; nothing here is estimated by a
 model. Badges follow mechanically from these numbers.
 """
+from dataclasses import replace
 from datetime import datetime
 
 from .reporting import task_tokens
 from .tasks import Task
 
+# Attempts that ended without passing: tests failed, or the model edited nothing.
+FAILED = {"failed", "no_changes"}
 # Why an attempt or task stopped: the model's doing, or the environment's.
 MODEL_KINDS = {"attempt_limit", "protocol", "architect", "permission"}
 ENVIRONMENT_KINDS = {"inference", "dependency", "transient", "timeout", "rate_limit", "authentication",
@@ -37,6 +40,103 @@ def percent(part: float, whole: float) -> float | None:
     return round(100 * part / whole, 1) if whole else None
 
 
+# Attempts whose work was kept: passed and accepted, or passed and kept to build on.
+KEPT = {"passed", "incomplete"}
+
+
+def utilisation(tasks: list[Task]) -> dict:
+    """How much of the work the local model did itself, rather than the architect writing it.
+
+    Counted from accepted work only: lines changed by attempts that passed validation, credited
+    to whoever wrote each attempt. Older records without line counts fall back to counting kept
+    attempts."""
+    attempts = [attempt for task in tasks for attempt in task.report.get("attempts", [])]
+    is_local = lambda attempt: attempt.get("by", "local") == "local"
+    kept = [attempt for attempt in attempts if attempt.get("outcome") in KEPT]
+    size = lambda attempt: (attempt.get("lines") or {}).get("added", 0) + (attempt.get("lines") or {}).get("removed", 0)
+    measured = [attempt for attempt in kept if attempt.get("lines") is not None]
+    local_lines = sum(size(attempt) for attempt in measured if is_local(attempt))
+    all_lines = sum(size(attempt) for attempt in measured)
+    done = [unit for task in tasks for unit in units(task) if unit["done"] and unit["attempts"]]
+    local_attempts = [attempt for attempt in attempts if is_local(attempt)]
+    code_percent = percent(local_lines, all_lines) if measured and all_lines else None
+    kept_percent = percent(sum(1 for attempt in kept if is_local(attempt)), len(kept))
+    return {
+        "local_utilisation_percent": code_percent if code_percent is not None else kept_percent,
+        "local_code_percent": code_percent,
+        "local_lines": local_lines if measured else None,
+        "architect_lines": all_lines - local_lines if measured else None,
+        "local_kept_percent": kept_percent,
+        "local_steps": sum(1 for unit in done if all(is_local(attempt) for attempt in unit["attempts"])),
+        "steps_with_attempts": len(done),
+        "local_steps_percent": percent(sum(1 for unit in done if all(is_local(a) for a in unit["attempts"])), len(done)),
+        "local_pass_percent": percent(sum(1 for attempt in local_attempts if attempt.get("outcome") in KEPT),
+                                      len(local_attempts)),
+    }
+
+
+def within(time: str | None, start: str | None, end: str | None) -> bool:
+    return bool(time) and (not start or time >= start) and (not end or time <= end)
+
+
+def offload(tasks: list[Task], start: str | None = None, end: str | None = None) -> dict:
+    """Who did the night's work, for the finish screen's charts: the accepted code by writer, and
+    where the time went, including local attempts that were thrown away. Only attempts and
+    architect calls between start and end count, so a retried task's earlier nights don't."""
+    attempts = [attempt for task in tasks for attempt in task.report.get("attempts", [])
+                if within(attempt.get("started_at"), start, end)]
+    calls = [call for task in tasks for call in task.report.get("architect_calls", [])
+             if within(call.get("time"), start, end)]
+    picked = [replace(task, report={**task.report, "attempts": [a for a in task.report.get("attempts", [])
+                                                                 if a in attempts]}) for task in tasks]
+    figures = utilisation(picked)
+    run_time = lambda attempt: (attempt.get("executor") or {}).get("duration_seconds", 0) or 0
+    local = [attempt for attempt in attempts if attempt.get("by", "local") == "local"]
+    return {
+        **figures,
+        "seconds": {
+            "local_kept": round(sum(run_time(a) for a in local if a.get("outcome") in KEPT), 1),
+            "local_wasted": round(sum(run_time(a) for a in local if a.get("outcome") not in KEPT), 1),
+            "architect_planning": round(sum(call.get("seconds", 0) for call in calls), 1),
+            "architect_writing": round(sum(run_time(a) for a in attempts if a.get("by", "local") != "local"), 1),
+            "checks": round(sum(test.get("duration_seconds", 0) for a in attempts for test in a.get("tests", [])), 1),
+        },
+        "attempts": {"local": len(local), "architect": len(attempts) - len(local)},
+    }
+
+
+def offload_lines(figures: dict) -> list[str]:
+    """The same, in words, for the morning report."""
+    seconds = figures["seconds"]
+    total = sum(seconds.values())
+    if not total:
+        return []
+    hours = lambda value: f"{value / 3600:.1f} h"
+    share = lambda value: f"{round(100 * value / total)}%"
+    return [
+        f"- Local model, work kept: {hours(seconds['local_kept'])} ({share(seconds['local_kept'])})",
+        f"- Local model, attempts thrown away: {hours(seconds['local_wasted'])} ({share(seconds['local_wasted'])})",
+        f"- Architects planning and reviewing: {hours(seconds['architect_planning'])} ({share(seconds['architect_planning'])})",
+        f"- Architects writing code: {hours(seconds['architect_writing'])} ({share(seconds['architect_writing'])})",
+        f"- Checks (tests): {hours(seconds['checks'])} ({share(seconds['checks'])})",
+    ]
+
+
+def utilisation_line(figures: dict) -> str:
+    """One readable sentence, or empty when nothing was attempted."""
+    share = figures.get("local_utilisation_percent")
+    if share is None:
+        return ""
+    basis = (f"{share:g}% of the accepted code ({figures['local_lines']} of "
+             f"{figures['local_lines'] + figures['architect_lines']} lines changed)"
+             if figures.get("local_code_percent") is not None else f"{share:g}% of the accepted attempts")
+    steps = (f"; {figures['local_steps']} of {figures['steps_with_attempts']} finished steps with no architect takeover"
+             if figures.get("steps_with_attempts") else "")
+    passing = (f"; {figures['local_pass_percent']:g}% of its attempts passed"
+               if figures.get("local_pass_percent") is not None else "")
+    return f"wrote {basis}{steps}{passing}"
+
+
 def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: str = "",
                   pushing: bool = False, resources: dict | None = None, settings: dict | None = None,
                   benchmarking=None) -> dict:
@@ -61,7 +161,7 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
     code_errors = sum(1 for attempt in local if (result := attempt.get("executor"))
                       and result["returncode"] != 0 and not result["timed_out"])
     executor_timeouts = sum(1 for attempt in attempts if (attempt.get("executor") or {}).get("timed_out"))
-    failed_tests = sum(1 for attempt in attempts if attempt.get("outcome") == "failed"
+    failed_tests = sum(1 for attempt in attempts if attempt.get("outcome") in FAILED
                        and (attempt.get("executor") or {}).get("returncode") == 0)
     # Each stop is in the timeline once, with the error that caused it.
     errors = [event["error"] for task in tasks for event in task.report.get("timeline", []) if event.get("error")]
@@ -79,7 +179,7 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
     validation_seconds = sum(test.get("duration_seconds", 0) for test in tests)
     architect_seconds = sum(call.get("seconds", 0) for call in calls) + takeover_seconds
     retry_seconds = sum(seconds_between(attempt.get("started_at"), attempt.get("finished_at"))
-                        for attempt in attempts if attempt.get("outcome") == "failed")
+                        for attempt in attempts if attempt.get("outcome") in FAILED)
     working = sum(task.report.get("elapsed_seconds", 0) for task in tasks)
     task_seconds = [{"task": task.id, "seconds": round(task.report.get("elapsed_seconds", 0), 1)} for task in tasks]
 
@@ -103,7 +203,7 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
         if unit["done"] and ((index if task.report.get("steps") else None), task.id) not in corrected_units)
     first_pass = sum(1 for unit in done_units if len(unit["attempts"]) == 1
                      and unit["attempts"][0].get("outcome") == "passed")
-    recovered = sum(1 for unit in done_units if any(a.get("outcome") == "failed" for a in unit["attempts"]))
+    recovered = sum(1 for unit in done_units if any(a.get("outcome") in FAILED for a in unit["attempts"]))
     resumed_after_handover = any(task.status == "completed" and task.report.get("handovers") for task in tasks)
 
     metrics = {
@@ -158,6 +258,8 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
         "recovered_units": recovered,
         "resumed_after_handover": resumed_after_handover,
     }
+    metrics.update(utilisation(tasks))
+    metrics["offload_seconds"] = offload(tasks, started, finished)["seconds"]
     if benchmarking is None or getattr(benchmarking, "badges", True):
         metrics["badges"] = badges(metrics, pushing=pushing)
     return metrics

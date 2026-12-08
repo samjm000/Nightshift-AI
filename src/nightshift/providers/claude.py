@@ -1,3 +1,4 @@
+import base64
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,11 +7,12 @@ from ..config import ArchitectSettings, invalid
 from ..errors import NightShiftError
 from ..process import Runner, adapter_failure, require_flags
 from .base import Architect, ArchitectRequest, Decision
-from .contract import SCHEMA, build_prompt, parse_decision
+from ..attachments import IMAGE_TYPES
+from .contract import SCHEMA, build_prompt, parse_decision, result_event
 
 FLAGS = ["--print", "--output-format", "--json-schema", "--tools", "--strict-mcp-config",
          "--mcp-config", "--setting-sources", "--permission-mode", "--no-session-persistence",
-         "--disable-slash-commands"]
+         "--disable-slash-commands", "--input-format", "--verbose"]
 OPTIONS = {"--model", "--effort", "--fallback-model", "--max-budget-usd"}
 
 
@@ -29,22 +31,26 @@ class ClaudeArchitect(Architect):
         self.checked = True
 
     def decide(self, request: ArchitectRequest) -> Decision:
-        prompt = build_prompt(request)
+        prompt = build_prompt(request, images_shown=bool(request.images))
+        # Pictures only travel in Claude's streamed message format, which also streams the reply.
+        streamed = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
         with TemporaryDirectory(prefix="nightshift-claude-") as directory:
             cwd = Path(directory)
             if not self.checked:
                 self.check(cwd)
             command = [
-                self.settings.executable, "--print", "--output-format", "json", "--json-schema", json.dumps(SCHEMA),
+                self.settings.executable, "--print",
+                *(streamed if request.images else ["--output-format", "json"]), "--json-schema", json.dumps(SCHEMA),
                 "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                 "--setting-sources", "", "--permission-mode", "plan", "--no-session-persistence",
                 "--disable-slash-commands", *self.settings.args,
             ]
-            result = self.runner.run(command, cwd, self.settings.timeout_seconds, input_text=prompt)
+            message = message_with_images(prompt, request.images) if request.images else prompt
+            result = self.runner.run(command, cwd, self.settings.timeout_seconds, input_text=message)
         if not result.ok:
             raise adapter_failure(result, "Claude")
         try:
-            response = json.loads(result.stdout)
+            response = result_event(result.stdout, "type") if request.images else json.loads(result.stdout)
             if not isinstance(response, dict):
                 raise ValueError
             if response.get("is_error"):
@@ -52,3 +58,13 @@ class ClaudeArchitect(Architect):
             return parse_decision(response["structured_output"])
         except (KeyError, TypeError, ValueError) as exc:
             raise NightShiftError("Claude returned no valid structured decision.", "protocol") from exc
+
+
+def message_with_images(prompt: str, images: list[tuple[str, str]]) -> str:
+    """One stream-json user message: the prompt, then each picture in order."""
+    content = [{"type": "text", "text": prompt}]
+    for _, path in images:
+        data = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+        media = IMAGE_TYPES[Path(path).suffix.lower()]
+        content.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}})
+    return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"

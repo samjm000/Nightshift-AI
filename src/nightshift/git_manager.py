@@ -1,5 +1,6 @@
 import re
 import shlex
+import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -8,6 +9,9 @@ from .github_auth import credential_environment
 from .managed_tools import find_github_cli
 from .process import Runner, redact
 from .tasks import Task
+
+# Installed packages a worktree borrows from the project: never in Git, too big to copy.
+LINKED = ("node_modules",)
 
 # Nothing NightShift runs may stop and wait for a person: no password, passphrase or
 # credential-manager prompt. A missing credential fails at once and is reported instead.
@@ -59,7 +63,9 @@ class Git:
         self.home = home
 
     def run(self, cwd: Path, *args: str, output_limit: int = 256_000) -> str:
-        command = ["git", "-c", "core.hooksPath=/dev/null"]
+        # useConfigOnly: macOS Git otherwise invents user@host.local, so identity checks pass and
+        # unattended commits are pushed under an address that isn't the user's.
+        command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "user.useConfigOnly=true"]
         if args[0] in {"clone", "fetch", "push", "remote"} and (gh := find_github_cli(self.home)):
             command.extend(["-c", f"credential.https://github.com.helper=!{shlex.quote(gh)} auth git-credential"])
         result = self.runner.run(
@@ -194,11 +200,76 @@ class Git:
             raise NightShiftError("Git path listing exceeds the supported size.", "configuration")
         return list(dict.fromkeys(output.split("\0")[:-1]))
 
-    def stage(self, path: Path, allowed: set[str], *, editable: set[str] | None = None) -> str:
-        output = self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+    @staticmethod
+    def link_dependencies(repo: Path, path: Path) -> None:
+        """Point a fresh worktree at the project's installed packages, so its tests can run there.
+        The link is never part of a change: status() leaves it out."""
+        for name in LINKED:
+            source, target = repo / name, path / name
+            if source.is_dir() and not source.is_symlink() and not (target.exists() or target.is_symlink()):
+                try:
+                    target.symlink_to(source, target_is_directory=True)
+                except OSError:
+                    pass  # Windows without symlink rights: the tests show what's missing.
+
+    def status(self, path: Path) -> list[str]:
+        links = [f":(exclude,top){name}" for name in LINKED if (path / name).is_symlink()]
+        output = self.run(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
+                          *(["--", ".", *links] if links else []))
         if output and not output.endswith("\0"):
             raise NightShiftError("Changed path listing exceeds the supported size.", "configuration")
-        records = output.split("\0")[:-1]
+        return output.split("\0")[:-1]
+
+    def changed_paths(self, path: Path) -> set[str]:
+        return {record[3:] for record in self.status(path)}
+
+    def move_onto(self, path: Path, tip: str) -> bool:
+        """Put the worktree on `tip`, carrying its uncommitted changes across. False when they don't
+        apply there; the worktree is then on `tip` without them."""
+        links = [f":(exclude,top){name}" for name in LINKED if (path / name).is_symlink()]
+        self.run(path, "add", "-A", "--", ".", *links)
+        patch = self.run(path, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD",
+                         output_limit=50_000_000)
+
+        def reset() -> None:
+            self.run(path, "reset", "-q", "--hard", tip)
+            self.run(path, "clean", "-fdq", "--", ".", *links)
+
+        reset()
+        if not patch.strip():
+            return True
+        with tempfile.TemporaryDirectory(prefix="nightshift-move-") as directory:
+            saved = Path(directory) / "changes.patch"
+            saved.write_text(patch, encoding="utf-8")
+            try:
+                self.run(path, "apply", "--3way", "--index", str(saved))
+            except NightShiftError:
+                reset()
+                return False
+        return True
+
+    def restore(self, path: Path, tree: str, name: str) -> None:
+        """Put one file back as it is in `tree`, or remove it if `tree` doesn't have it."""
+        target = safe_path(path, name)
+        if self.run(path, "ls-tree", "--name-only", tree, "--", f":(literal){name}").strip():
+            self.run(path, "checkout", tree, "--", f":(literal){name}")
+        else:
+            self.run(path, "rm", "-q", "--cached", "--ignore-unmatch", "--", f":(literal){name}")
+            target.unlink(missing_ok=True)
+
+    def untracked(self, path: Path) -> set[str]:
+        return {record[3:] for record in self.status(path) if record.startswith("??")}
+
+    def remove_new(self, path: Path, before: set[str]) -> list[str]:
+        """Delete untracked files that appeared since `before`: what running the checks left behind,
+        such as the .uid files Godot writes for new scripts, which aren't part of the change."""
+        removed = sorted(self.untracked(path) - before)
+        for name in removed:
+            safe_path(path, name).unlink(missing_ok=True)
+        return removed
+
+    def stage(self, path: Path, allowed: set[str], *, editable: set[str] | None = None) -> str:
+        records = self.status(path)
         changed = {record[3:] for record in records}
         if changed - allowed:
             raise NightShiftError(f"Changes outside planned files: {sorted(changed - allowed)}", "permission")
