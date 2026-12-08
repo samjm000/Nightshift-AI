@@ -131,7 +131,9 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--branch-name", default="",
                      help="Name of the branch all of this run's tasks commit to (default: nightshift/<date>)")
     retries = sub.add_parser("retries", help="Show or set attempts per step: local model first, then the architect")
-    retries.add_argument("--attempts", type=int, help="Local model attempts per step (1-20)")
+    retries.add_argument("--attempts", type=int, help="Local model attempts per step (0-20; 0 runs architects only)")
+    retries.add_argument("--rotate", choices=["on", "off"],
+                         help="After a failed written attempt, hand the step to the next architect (on) or keep it (off)")
     retries.add_argument("--takeover", type=int, help="Architect attempts after that (0-5; 0 turns takeover off)")
     ready = sub.add_parser("ready", help="Check everything a night needs, now, while you're awake")
     ready.add_argument("--live", action="store_true", help="Also send each architect one tiny test request")
@@ -444,17 +446,21 @@ def execute(args: argparse.Namespace) -> int:
                 if not 0 <= args.takeover <= 5:
                     raise NightShiftError("Use 0 to 5 architect takeover attempts.", "configuration")
                 execution.architect_takeover = args.takeover
+            if args.rotate is not None:
+                execution.rotate_writers = args.rotate == "on"
             if not execution.max_attempts and not execution.architect_takeover:
                 # Architects only, with nobody allowed to write: give them the default attempts.
                 execution.architect_takeover = 2
-            if args.attempts is not None or args.takeover is not None:
+            if args.attempts is not None or args.takeover is not None or args.rotate is not None:
                 save(config_path, config)
+            rotation = (" A failed written attempt passes to the next architect." if execution.rotate_writers
+                        else " The same architect keeps writing a step it started.")
             if not execution.max_attempts:
                 print(f"Architects only: no local model; the architects write each step, "
-                      f"up to {execution.architect_takeover} attempts per step.")
+                      f"up to {execution.architect_takeover} attempts per step." + rotation)
                 return 0
             print(f"{execution.max_attempts} local attempts per step, then "
-                  + (f"{execution.architect_takeover} by the architect." if execution.architect_takeover
+                  + (f"{execution.architect_takeover} by the architect.{rotation}" if execution.architect_takeover
                      else "no architect takeover."))
             return 0
         if args.command == "benchmark":

@@ -294,8 +294,10 @@ class Supervisor:
         for attempt_number in range(len(task.run_attempts) + 1, limit + 1):
             # The local model gets the first attempts; after that the architect writes the change itself.
             takeover = attempt_number > local_limit
-            # Each written attempt that fails passes to the next architect that can edit: fresh eyes.
-            written = sum(item.get("by", "").startswith("architect:") for item in task.run_attempts)
+            # With rotation on, each written attempt that fails passes to the next architect that can
+            # edit; otherwise the same one keeps the step and builds on what it learned.
+            written = (sum(item.get("by", "").startswith("architect:") for item in task.run_attempts)
+                       if self.config.execution.rotate_writers else 0)
             writer = self.takeover_by(task.architect, written) if takeover else None
             if takeover and writer is None and local_limit == 0:
                 raise NightShiftError("Architects only needs an architect that can edit files in the list: "

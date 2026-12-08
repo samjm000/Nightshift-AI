@@ -68,6 +68,9 @@ class Execution:
     # change itself (0 turns the takeover off) before the step is given up.
     max_attempts: int = 5
     architect_takeover: int = 2
+    # When an architect's written attempt fails: False keeps the same architect on the step, so it
+    # builds on what it learned; True passes the next attempt to the next architect that can edit.
+    rotate_writers: bool = False
     max_tasks_per_run: int = 5
     max_runtime_minutes: int = 360
     auto_commit: bool = True

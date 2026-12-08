@@ -292,7 +292,7 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.COMPLETED)
         self.assertTrue(all(attempt["by"].startswith("architect:") for attempt in task.report["attempts"]))
 
-    def test_a_failed_written_attempt_passes_to_the_next_architect(self):
+    def test_a_failed_written_attempt_passes_to_the_next_architect_only_with_rotation_on(self):
         class Wrong(MockExecutor):
             def implement(self, plan, worktree):
                 (worktree / plan.files[0]).write_text("wrong\n")
@@ -300,10 +300,14 @@ class Workspace(unittest.TestCase):
 
         self.config.execution.max_attempts = 0
         self.config.execution.architect_takeover = 2
+        architects = lambda: [ArchitectConnection("first", MockArchitect()), ArchitectConnection("second", MockArchitect())]
+        # Off by default: the first architect keeps the step.
         self.add()
-        task = self.run_one(architects=[ArchitectConnection("first", MockArchitect()),
-                                        ArchitectConnection("second", MockArchitect())],
-                            editors={"first": Wrong(), "second": MockExecutor()})
+        task = self.run_one(architects=architects(), editors={"first": Wrong(), "second": MockExecutor()})
+        self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["architect:first", "architect:first"])
+        self.config.execution.rotate_writers = True
+        self.add()
+        task = self.run_one(architects=architects(), editors={"first": Wrong(), "second": MockExecutor()})
         self.assertEqual(task.status, State.COMPLETED)
         self.assertEqual([attempt["by"] for attempt in task.report["attempts"]], ["architect:first", "architect:second"])
 

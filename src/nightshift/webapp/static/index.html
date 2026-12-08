@@ -194,6 +194,10 @@
               <input type="number" class="field compact num" id="takeover" min="0" max="5" step="1">
             </div>
             <div class="setting">
+              <div><div class="label">Pass a failed attempt to the next architect</div><div class="hint">Off: the architect that started writing a step keeps it, building on its own plan. On: each failed written attempt goes to the next architect in your order, for a fresh look.</div></div>
+              <input type="checkbox" id="rotateWriters">
+            </div>
+            <div class="setting">
               <div><label class="label" for="setupValidation">Validation command</label><div class="hint">Runs in the task worktree after each change. A failed check blocks the commit.</div></div>
               <div class="row">
                 <input class="field compact mono" id="setupValidation" placeholder="e.g. python -m pytest -q" spellcheck="false">
