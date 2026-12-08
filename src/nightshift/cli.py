@@ -155,6 +155,28 @@ def parser() -> argparse.ArgumentParser:
     bench_run.add_argument("--overnight", action="store_true", help="With the full readiness check")
     bench_actions.add_parser("list", help="Saved suites")
     history.add_argument("--yes", action="store_true", help="Confirm --delete")
+    experiment = sub.add_parser("experiment", help="Run a benchmark suite many times with different local "
+                                "models, scored by hidden acceptance tests").add_subparsers(dest="action", required=True)
+    create = experiment.add_parser("create", help="Set up an experiment in its own folder")
+    create.add_argument("name")
+    create.add_argument("--tasks", type=Path, required=True, help="JSON list of tasks: description, optional steps")
+    create.add_argument("--acceptance", type=Path, required=True,
+                        help="Folder with one subfolder per task (1, 2, ...) laid out like the repository")
+    create.add_argument("--start-commit", required=True, help="The snapshot every run starts from")
+    create.add_argument("--arm", action="append", required=True, metavar="NAME=MODEL",
+                        help="One arm per local model; MODEL 'none' runs architects only")
+    create.add_argument("--repeats", type=int, default=3)
+    create.add_argument("--seed", type=int, default=20261208)
+    create.add_argument("--architect", default="codex")
+    create.add_argument("--budget", type=int, default=180, help="Minutes each run may take")
+    create.add_argument("--context", type=int, default=65536)
+    experiment_run = experiment.add_parser("run", help="Run waiting runs in order, carrying on where it stopped")
+    experiment_run.add_argument("name")
+    experiment_run.add_argument("--hours", type=float, default=0, help="Start no run that wouldn't finish in time")
+    experiment.add_parser("status").add_argument("name")
+    experiment_export = experiment.add_parser("export", help="One row per finished run")
+    experiment_export.add_argument("name")
+    experiment_export.add_argument("--csv", action="store_true")
     sub.add_parser("status")
     sub.add_parser("report")
     sub.add_parser("log", help="Read recent task timing and execution activity")
@@ -368,6 +390,39 @@ def execute(args: argparse.Namespace) -> int:
                 print(f"{mark} {item.label}: {item.detail}")
             print("Ready for tonight." if not readiness.blocking(checks) else "Fix the ✗ items before tonight.")
         return int(bool(readiness.blocking(checks)))
+    if args.command == "experiment":
+        from . import experiments
+        if args.action == "create":
+            arms = dict(item.split("=", 1) for item in args.arm if "=" in item)
+            if len(arms) != len(args.arm):
+                raise NightShiftError("Give each arm as NAME=MODEL.", "configuration")
+            plan = experiments.create(home, load(config_path), args.name, tasks_file=args.tasks,
+                                      acceptance=args.acceptance, start_commit=args.start_commit, arms=arms,
+                                      repeats=args.repeats, seed=args.seed, architect=args.architect,
+                                      budget_minutes=args.budget, context=args.context)
+            print(f"Experiment {args.name}: {len(plan['runs'])} runs from {plan['start_commit'][:10]}, in "
+                  f"{experiments.experiment_home(home, args.name)}")
+            return 0
+        folder = experiments.experiment_home(home, args.name)
+        if args.action == "run":
+            with keep_awake():
+                experiments.run(folder, hours=args.hours)
+            return 0
+        if args.action == "status":
+            print(json.dumps(experiments.status(folder), indent=2))
+            return 0
+        rows = experiments.export(folder)
+        if args.csv:
+            import csv, io
+            output = io.StringIO()
+            if rows:
+                writer = csv.DictWriter(output, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            print(output.getvalue(), end="")
+        else:
+            print(json.dumps(rows, indent=2))
+        return 0
     if args.command == "benchmark" and args.action == "list":
         print(json.dumps(benchmarks.suites(home), indent=2))
         return 0

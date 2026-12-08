@@ -339,6 +339,56 @@ class Workspace(unittest.TestCase):
         self.assertEqual(figures["local_utilisation_percent"], 75.0)
         self.assertEqual(figures["attempts"], {"local": 2, "architect": 1})
 
+    def test_experiment_runs_each_arm_on_its_own_branch_and_scores_hidden_tests(self):
+        from nightshift import experiments
+        tests = self.repo / "tests"
+        tests.mkdir()
+        (tests / "__init__.py").write_text("")
+        (tests / "test_base.py").write_text("import unittest\nclass Base(unittest.TestCase):\n"
+                                            "    def test_ok(self):\n        pass\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "Tests")
+        self.config.validation.commands = [[sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."]]
+        self.config.architect.order = ["mock"]
+        self.config.executor.provider = "mock"
+        (self.root / "tasks.json").write_text(json.dumps([{"description": "Demo task"}]))
+        hidden = self.root / "acceptance" / "1" / "tests"
+        hidden.mkdir(parents=True)
+        (hidden / "test_accept.py").write_text(
+            "import unittest\nfrom pathlib import Path\nclass Accept(unittest.TestCase):\n"
+            "    def test_file(self):\n        self.assertEqual(Path('nightshift-demo.txt').read_text(), 'Demo task\\n')\n")
+        plan = experiments.create(self.home, self.config, "pilot", tasks_file=self.root / "tasks.json",
+                                  acceptance=self.root / "acceptance", start_commit="main",
+                                  arms={"local": "mock-model", "control": "none"}, repeats=2, seed=7,
+                                  architect="mock", budget_minutes=30, context=8192)
+        self.assertEqual(sorted(entry["id"] for entry in plan["runs"]),
+                         ["control-r1", "control-r2", "local-r1", "local-r2"])
+        self.assertEqual({entry["arm"] for entry in plan["runs"][:2]}, {"local", "control"})
+        home = experiments.experiment_home(self.home, "pilot")
+        loaded = []
+        bench = lambda folder, suite: main(["--home", str(folder), "benchmark", "run", suite])
+        with contextlib.redirect_stdout(io.StringIO()):
+            finished = experiments.run(home, load_model=lambda model, context: loaded.append(model),
+                                       benchmark=bench, say=lambda text: None)
+        self.assertEqual(len(finished), 4)
+        self.assertEqual(sorted(loaded), ["mock-model", "mock-model", "none", "none"])
+        self.assertTrue(all(entry["score"]["tasks_passed"] == 1 for entry in finished))
+        self.assertEqual(len({entry["branch"] for entry in finished}), 4)
+        # The hidden test never reached a branch: it was only copied in for scoring.
+        clone = Path(load(home / "config.yaml").project.repository)
+        for entry in finished:
+            self.assertNotIn("tests/test_accept.py", git(clone, "ls-tree", "-r", "--name-only", entry["branch"]))
+        rows = experiments.export(home)
+        self.assertEqual({row["arm"] for row in rows}, {"local", "control"})
+        control = [row for row in rows if row["arm"] == "control"]
+        self.assertTrue(all(row["local_share_percent"] in (None, 0.0) for row in control))
+        self.assertEqual(experiments.status(home)["done"], 4)
+        # A run that committed nothing is scored on the untouched snapshot, which fails the hidden test.
+        untouched = experiments.score(home, experiments.read_plan(home), {"id": "empty", "branch": None}, Runner())
+        self.assertEqual(untouched["tasks_passed"], 0)
+        # The user's own settings are untouched.
+        self.assertEqual(self.config.project.repository, str(self.repo))
+
     def test_waiting_task_can_be_parked_and_returned_without_a_run_record(self):
         item = self.add()
         home = ["--home", str(self.home)]
