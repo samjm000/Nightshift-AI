@@ -118,10 +118,13 @@ class Supervisor:
 
     def run(self, limit: int) -> list[Task]:
         self.recover()
+        self.refresh_source()
         completed = []
         pending = self.db.list(State.PENDING)
-        # A requeued task resumes the night it belongs to unless this run names a branch.
-        if pending and not self.named_branch and (branch := pending[0].report.get("branch")):
+        # A requeued task resumes the night it belongs to unless this run names a branch, or that
+        # night's work has already been merged: then it joins tonight's branch, which has it.
+        if (pending and not self.named_branch and (branch := pending[0].report.get("branch"))
+                and not self.merged(pending[0])):
             self.night_branch = branch
         ran = set()
         while len(completed) < limit:
@@ -134,6 +137,8 @@ class Supervisor:
             except NightShiftError:
                 break
             ran.add(task.id)
+            if self.merged(task):
+                task = self.rehome(task)
             completed.append(self.run_task(task))
             if self.stops_night(completed):
                 break
@@ -223,6 +228,53 @@ class Supervisor:
             attempts[-1]["finished_at"] = timestamp()
         return self.update(task, state if state != task.status else None, report=redact(report))
 
+    def refresh_source(self) -> None:
+        """Start from GitHub's latest: a pull request merged since the last night is then part of
+        tonight's starting point, and tasks from its branch move to tonight's. Offline, the night
+        starts from what it last saw."""
+        project = self.config.project
+        if not project.repository or not (project.source_ref or "").startswith("refs/remotes/origin/"):
+            return
+        try:
+            Git(self.runner, self.home).fetch_origin(Path(project.repository))
+        except NightShiftError as exc:
+            self.fetch_problem = str(exc)
+
+    def merged(self, task: Task) -> bool:
+        """The task belongs to an earlier night's branch whose work is all in the source branch now
+        (its pull request was merged, or the branch was deleted afterwards). A branch that still has
+        unmerged commits keeps its tasks, since they build on those commits."""
+        branch = task.report.get("branch")
+        if not branch or branch == self.night_branch or task.checkpoint or task.status != State.PENDING:
+            return False
+        repo = Path(task.repository)
+        try:
+            source = (self.git.resolve_base(repo, task.base_ref) if task.base_ref
+                      else self.git.base(repo, task.protected_branch))
+            tip = self.git.tip(repo, branch)
+            return tip is None or self.git.is_ancestor(repo, tip, source)
+        except NightShiftError:
+            return False
+
+    def rehome(self, task: Task) -> Task:
+        """Move a task off a merged branch onto tonight's: its finished steps are in tonight's
+        starting point already, so it carries on from its next step in a fresh worktree."""
+        old = task.report["branch"]
+        if task.worktree:
+            try:
+                self.git.run(Path(task.repository), "worktree", "remove", "--force", task.worktree)
+            except NightShiftError:
+                pass
+        report = task.report
+        report["branch"] = self.night_branch
+        report["rebase_steps"] = True
+        report["moved_branch"] = [*report.get("moved_branch", []),
+                                  {"from": old, "to": self.night_branch, "time": timestamp()}]
+        note = (f"Its earlier branch {old} has been merged, so it now continues on tonight's branch "
+                f"{self.night_branch}, which already has its finished steps.")
+        report["requeued"] = f"{report.get('requeued', '')} {note}".strip()
+        return self.update(task, worktree=None, base_commit=None, report=redact(report))
+
     def execute(self, task: Task) -> Task:
         root = self.worktree_path(task)
         root.parent.mkdir(parents=True, exist_ok=True)
@@ -236,6 +288,11 @@ class Supervisor:
                 else self.git.base(repo, task.protected_branch))
             report = task.report
             report["branch"] = branch
+            if report.pop("rebase_steps", False):
+                # Moved from a merged branch: its finished steps now stand on tonight's base.
+                completed = [step for step in report.get("steps", []) if step.get("completed_at")]
+                if completed:
+                    completed[-1]["tree"] = self.git.run(repo, "rev-parse", f"{base}^{{tree}}").strip()
             task = self.update(task, worktree=str(root), base_commit=base, report=report)
         if not root.exists():
             self.git.create(task, root)

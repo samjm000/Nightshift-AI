@@ -89,7 +89,9 @@ starts from the previous task's commit, so fixes can build on each other. Every
 completed task adds one commit titled with the task, which the ledger links to
 its attempts and validation results. A failed task adds nothing, and the next
 task continues from the last good commit. A second run on the same day
-continues the same branch. In the pull request, review the night as a whole or
+continues the same branch. Each night first fetches the latest from GitHub. A task sent back to the
+queue continues its own night's branch, unless that branch's pull request has been merged: then
+it joins tonight's branch, which already has its finished steps. In the pull request, review the night as a whole or
 revert individual task commits.
 
 By default the branch stays on your computer. To have it waiting on GitHub

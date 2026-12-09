@@ -60,6 +60,10 @@ class Workspace(unittest.TestCase):
         probe = patch("nightshift.cli.server_kind", return_value="lmstudio")
         probe.start()
         self.addCleanup(probe.stop)
+        # Nor ask real Claude or Codex for their plan usage.
+        usage_probe = patch("nightshift.usage.probe", return_value=None)
+        usage_probe.start()
+        self.addCleanup(usage_probe.stop)
 
     def add(self):
         return self.db.add("Demo task", str(self.repo), "main")
@@ -441,6 +445,38 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.architect, "grok")
         self.assertEqual(task.attempts, 1)
         self.assertEqual([event["reason"] for event in task.report["handovers"]], ["rate_limit", "authentication"])
+
+    def requeued_on(self, branch, text="Demo task"):
+        """A waiting task that belongs to an earlier night's branch, as after `task retry`."""
+        task = self.db.add(text, str(self.repo), "main")
+        return self.db.update(task, report={**task.report, "branch": branch})
+
+    def test_a_task_from_a_merged_branch_moves_to_tonights(self):
+        self.add()
+        first = Supervisor(self.db, self.config, self.home, branch_name="Monday").run(1)[0]
+        self.assertEqual(first.branch, "nightshift/monday")
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge Monday", "nightshift/monday")  # the PR was merged
+        waiting = self.requeued_on("nightshift/monday", "Second task")
+        self.config.validation.commands = [[sys.executable, "-c", "pass"]]
+        supervisor = Supervisor(self.db, self.config, self.home)
+        task = supervisor.run(1)[0]
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.branch, supervisor.night_branch)
+        self.assertNotEqual(task.branch, "nightshift/monday")
+        self.assertEqual(task.report["moved_branch"][0]["from"], "nightshift/monday")
+        # Tonight's branch starts from main, which has Monday's merged work.
+        self.assertTrue(git(self.repo, "merge-base", "--is-ancestor", first.commit_sha, task.commit_sha) == "")
+        self.assertEqual(waiting.id, task.id)
+
+    def test_a_task_on_a_branch_with_unmerged_work_stays_there(self):
+        self.add()
+        Supervisor(self.db, self.config, self.home, branch_name="Monday").run(1)
+        self.requeued_on("nightshift/monday")
+        supervisor = Supervisor(self.db, self.config, self.home)
+        task = supervisor.run(1)[0]
+        self.assertEqual(supervisor.night_branch, "nightshift/monday")
+        self.assertEqual(task.branch, "nightshift/monday")
+        self.assertNotIn("moved_branch", task.report)
 
     def test_checklist_handover_passes_live_ledger_and_keeps_one_branch(self):
         item = self.db.add("Overnight batch", str(self.repo), "main", ["Prepare notes", "Add example"])
