@@ -34,14 +34,22 @@ class CodexArchitect(Architect):
         self.checked = True
 
     def decide(self, request: ArchitectRequest) -> Decision:
+        output = self.complete(build_prompt(request, images_shown=bool(request.images)), SCHEMA, request.images)
+        try:
+            return parse_decision(output)
+        except (TypeError, ValueError) as exc:
+            raise NightShiftError("Codex returned no valid structured decision.", "protocol") from exc
+
+    def complete(self, prompt: str, schema: dict, images: list[tuple[str, str]] = ()) -> object:
         with TemporaryDirectory(prefix="nightshift-codex-") as directory:
             cwd = Path(directory)
             if not self.checked:
                 self.check(cwd)
-            schema, output = cwd / "schema.json", cwd / "decision.json"
+            output = cwd / "decision.json"
             runtime = cwd / "runtime"
             runtime.mkdir(mode=0o700)
-            schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
+            schema_file = schema_path = cwd / "schema.json"
+            schema_file.write_text(json.dumps(schema), encoding="utf-8")
             result = self.runner.run([
                 self.settings.executable, "exec", "--sandbox", "read-only", "--ephemeral",
                 "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--color", "never",
@@ -49,14 +57,14 @@ class CodexArchitect(Architect):
                 "--config", f"sqlite_home={json.dumps(str(runtime))}",
                 "--config", f"log_dir={json.dumps(str(runtime))}",
                 *(value for feature in DISABLED for value in ("--disable", feature)),
-                "--output-schema", str(schema), "--output-last-message", str(output),
-                *self.settings.args, *(f"--image={path}" for _, path in request.images), "-",
-            ], cwd, self.settings.timeout_seconds, input_text=build_prompt(request, images_shown=bool(request.images)),
+                "--output-schema", str(schema_path), "--output-last-message", str(output),
+                *self.settings.args, *(f"--image={path}" for _, path in images), "-",
+            ], cwd, self.settings.timeout_seconds, input_text=prompt,
                 env=self.environment())
             if not result.ok:
                 raise adapter_failure(result, "Codex")
             try:
                 with output.open(encoding="utf-8") as file:
-                    return parse_decision(file.read(256_000))
+                    return json.loads(file.read(256_000))
             except (OSError, TypeError, ValueError) as exc:
-                raise NightShiftError("Codex returned no valid structured decision.", "protocol") from exc
+                raise NightShiftError("Codex returned no valid structured answer.", "protocol") from exc

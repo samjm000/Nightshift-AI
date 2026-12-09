@@ -80,6 +80,8 @@ class Execution:
     # After the night: push the overnight branch to origin, and optionally open a draft pull request.
     auto_push: bool = False
     pull_request: bool = False
+    # Before a night starts, the architect reviews the whole queue for the local model: "auto" or "off".
+    night_plan: str = "auto"
 
 
 @dataclass
@@ -218,6 +220,8 @@ def load(path: Path) -> Config:
         if any(not isinstance(arg, str) or "\0" in arg for arg in adapter.args):
             raise invalid("Adapter args must be strings.")
     validate_architect_order(config.architect.preferred(), config.executor.provider)
+    if config.execution.night_plan not in ("auto", "off"):
+        raise invalid("execution.night_plan must be auto or off.")
     from .usage import validate as validate_reserves
     validate_reserves(config.architect.reserves)
     for name, options in config.architect.providers.items():

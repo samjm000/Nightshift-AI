@@ -226,6 +226,27 @@ next night, the backlog, or write them off. **Clear finished** under the list (o
 `nightshift task clear`) tidies it straight away. `nightshift task list --all` shows
 everything, and `nightshift history --tasks` lists each night's tasks.
 
+### The architect plans the night first
+
+Before the first task, the architect reviews the whole list for your local model: its limits,
+its speed and how it has done on earlier nights in this project. For each task it may keep it,
+reword it more precisely (exact files and functions, same goal and scope, nothing added or
+dropped), split it into steps, give it to the architect from the start when no split would let
+the model do it, or move it to the backlog with a note when it builds on work that won't be on
+tonight's branch or is too unclear to guess. It also sets the order, so work runs after what it
+builds on. Your wording stays in each task's record, the handover lists every change, and a task
+is never dropped. Tasks it has already set up aren't reviewed again.
+
+If no architect can plan (signed out, or every plan at its reserve), the night runs the list as
+you wrote it. Turn the plan off in **Setup → Plan the night first** or with
+`nightshift plan --set off`; benchmarks and experiments never use it, so their tasks stay as
+written. To see the plan while you're awake:
+
+```sh
+nightshift plan            # show what the architect would change; nothing changes
+nightshift plan --apply    # make those changes now
+```
+
 ### Unclear tasks get a best guess
 
 Nobody can answer questions at 3am, so the architect doesn't stop to ask. Where a task is

@@ -186,6 +186,11 @@ def parser() -> argparse.ArgumentParser:
     experiment_export = experiment.add_parser("export", help="One row per finished run")
     experiment_export.add_argument("name")
     experiment_export.add_argument("--csv", action="store_true")
+    night_plan = sub.add_parser("plan", help="Have the architect review the queue for the local model now")
+    night_plan.add_argument("--apply", action="store_true", help="Make the changes (without it, only show them)")
+    night_plan.add_argument("--json", action="store_true")
+    night_plan.add_argument("--set", choices=("auto", "off"),
+                            help="Whether every overnight run starts with a night plan (default auto)")
     plan_usage = sub.add_parser("usage", help="How much of each architect's plan is used, and your reserves")
     plan_usage.add_argument("--refresh", action="store_true",
                             help="Ask Claude and Codex now (a tiny prompt each) instead of the last reading")
@@ -535,6 +540,22 @@ def execute(args: argparse.Namespace) -> int:
         return 0
     with run_lock(home):
         config = load(config_path)
+        if args.command == "plan":
+            from . import nightplan
+            if args.set:
+                config.execution.night_plan = args.set
+                save(config_path, config)
+                print(f"Night plan before each overnight run: {args.set}.")
+                return 0
+            supervisor = Supervisor(db, config, home)
+            plan = nightplan.review(supervisor, apply=args.apply)
+            if plan is None:
+                print("Nothing new to plan: every waiting task has been reviewed for this model.")
+                return 0
+            print(nightplan.as_json(plan) if args.json else nightplan.describe(plan, db))
+            if not args.apply:
+                print("\nNothing changed yet. Run `nightshift plan --apply` to make these changes.")
+            return 0
         if args.command == "usage":
             from .usage import MAX_RESERVE
             chosen = dict(config.architect.reserves.get(args.architect, {}))
@@ -794,6 +815,8 @@ def execute(args: argparse.Namespace) -> int:
                 benchmark = getattr(args, "benchmark", None)
                 shift = start_shift(db, config, supervisor, home, kind="benchmark" if benchmark else "shift",
                                     benchmark=benchmark)
+                if args.overnight and not benchmark and config.execution.night_plan == "auto":
+                    plan_the_night(home, db, supervisor)
                 with keep_awake() as awake, hardware.Sampler() as sampler:
                     if args.overnight:
                         record_overnight(home, f"Keeping the computer awake: {awake or 'not supported here'}")
@@ -825,6 +848,29 @@ def execute(args: argparse.Namespace) -> int:
             return int(any(task.status != State.COMPLETED for task in results)
                        or any(task.checkpoint for task in db.list(State.INTERRUPTED)))
     return 0
+
+
+def plan_the_night(home: Path, db: Database, supervisor: Supervisor) -> None:
+    """The architect reviews the queue for the local model before the first task. A plan that
+    can't be made never stops the night: the tasks simply run as the user wrote them."""
+    from . import nightplan
+    record_overnight(home, "Night plan: the architect is reviewing the queue for the local model")
+    try:
+        plan = nightplan.review(supervisor)
+    except (NightShiftError, OSError, sqlite3.Error, ValueError) as exc:
+        record_overnight(home, redact(f"Night plan skipped: {exc}"))
+        return
+    if plan is None:
+        record_overnight(home, "Night plan: every waiting task was already reviewed")
+        return
+    changed = [item for item in plan.get("applied", []) if item["action"] != "order"]
+    reordered = any(item["action"] == "order" for item in plan.get("applied", []))
+    record_overnight(home, redact(f"Night plan by {plan['architect']}: {len(changed)} task"
+                                  f"{'' if len(changed) == 1 else 's'} changed"
+                                  f"{', order changed' if reordered else ''}. {plan['summary']}"))
+    for item in changed:
+        record_overnight(home, redact(f"  {nightplan.ACTION_LABELS[item['action']]}: {item['title'][:100]}"
+                                      + (f" — {item['reason']}" if item["reason"] else "")))
 
 
 def show_usage(home: Path, config, *, refresh: bool, as_json: bool) -> int:
@@ -1036,6 +1082,9 @@ def end_of_night(home: Path, db: Database, config, supervisor: Supervisor, outpu
         content = f"{head}\n{summary}{marker}{rest}"
         if decisions := morning.render_decisions(ran):
             content += "\n" + decisions
+        from .nightplan import handover_section
+        if planned := handover_section([*ran, *waiting, *db.list(State.BACKLOG)], started):
+            content += "\n" + planned
         record = {**next(item for item in db.shifts() if item["id"] == shift["id"])}
         from .reporting import atomic_write
         atomic_write(output / "shifts" / f"{shift['id']}.json", json.dumps(redact(record), indent=2) + "\n")

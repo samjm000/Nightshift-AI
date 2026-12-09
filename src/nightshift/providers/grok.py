@@ -29,6 +29,13 @@ class GrokArchitect(Architect):
         self.checked = True
 
     def decide(self, request: ArchitectRequest) -> Decision:
+        output = self.complete(build_prompt(request), SCHEMA)
+        try:
+            return parse_decision(output)
+        except (TypeError, ValueError) as exc:
+            raise NightShiftError("Grok Build returned no valid structured decision.", "protocol") from exc
+
+    def complete(self, prompt: str, schema: dict, images: list[tuple[str, str]] = ()) -> object:
         with TemporaryDirectory(prefix="nightshift-grok-") as directory:
             cwd = Path(directory)
             if not self.checked:
@@ -36,11 +43,11 @@ class GrokArchitect(Architect):
             if self.home.resolve() != self.home:
                 raise NightShiftError("Use a local, non-symlinked Grok profile directory.", "permission")
             self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
-            prompt = cwd / "prompt.txt"
-            prompt.write_text(build_prompt(request), encoding="utf-8")
+            prompt_file = cwd / "prompt.txt"
+            prompt_file.write_text(prompt, encoding="utf-8")
             result = self.runner.run([
-                self.settings.executable, "--prompt-file", str(prompt), "--output-format", "streaming-messages-json",
-                "--json-schema", json.dumps(SCHEMA), "--sandbox", "read-only",
+                self.settings.executable, "--prompt-file", str(prompt_file), "--output-format", "streaming-messages-json",
+                "--json-schema", json.dumps(schema), "--sandbox", "read-only",
                 "--tools", "read_file", "--disallowed-tools", "read_file,Agent",
                 *(value for tool in DENIED for value in ("--deny", tool)),
                 "--no-subagents", "--disable-web-search", "--no-auto-update", *self.settings.args,
@@ -51,6 +58,7 @@ class GrokArchitect(Architect):
             envelope = result_event(result.stdout, "type")
             if envelope.get("is_error") or envelope.get("subtype") != "success":
                 raise adapter_failure(result, "Grok Build")
-            return parse_decision(envelope.get("structured_output") or envelope.get("result"))
+            answer = envelope.get("structured_output") or envelope.get("result")
+            return json.loads(answer) if isinstance(answer, str) else answer
         except (KeyError, TypeError, ValueError) as exc:
-            raise NightShiftError("Grok Build returned no valid structured decision.", "protocol") from exc
+            raise NightShiftError("Grok Build returned no valid structured answer.", "protocol") from exc

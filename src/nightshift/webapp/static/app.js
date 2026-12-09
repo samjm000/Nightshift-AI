@@ -169,6 +169,7 @@ function render() {
   if (document.activeElement !== $("#attempts")) $("#attempts").value = s.retries.attempts;
   if (document.activeElement !== $("#takeover")) $("#takeover").value = s.retries.takeover;
   $("#rotateWriters").checked = Boolean(s.retries.rotate);
+  $("#nightPlan").checked = s.retries.night_plan !== "off";
   $("#connectBtn").textContent = s.project.connected && !s.demo ? "Change project" : "Connect GitHub";
   $("#modelName").textContent = s.local.model ? s.local.model.split("/").pop() : (s.demo ? "Demo coder" : "Set up coder");
   $("#modelChip").title = s.local.model ? `Local model: ${s.local.model}` : "Local model";
@@ -1356,6 +1357,7 @@ function wire() {
   $("#attempts").addEventListener("change", saveRetries);
   $("#takeover").addEventListener("change", saveRetries);
   $("#rotateWriters").addEventListener("change", event => act(api("set_rotation", event.target.checked)));
+  $("#nightPlan").addEventListener("change", event => act(api("set_night_plan", event.target.checked)));
   document.addEventListener("click", event => {
     const link = event.target.closest("a[data-url]");
     if (link) { event.preventDefault(); api("open_link", link.dataset.url); }

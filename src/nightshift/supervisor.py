@@ -286,6 +286,10 @@ class Supervisor:
         if note := task.report.get("requeued"):
             feedback["requeued"] = note
         local_limit = self.config.execution.max_attempts
+        if task.report.get("local_attempts") == 0 and self.config.execution.architect_takeover:
+            # The night plan judged this task beyond the local model: the architect writes it
+            # (when takeovers are off, the local model still gets its attempts).
+            local_limit = 0
         takeovers = self.config.execution.architect_takeover
         limit = local_limit + takeovers
         # Local attempts in a row that changed nothing or ran out of time: another would likely do the same.

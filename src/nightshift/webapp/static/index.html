@@ -214,6 +214,10 @@
               <input type="checkbox" id="rotateWriters">
             </div>
             <div class="setting">
+              <div><div class="label">Plan the night first</div><div class="hint">Before the first task, the architect reviews the whole list for your local model: it can reword a task more precisely, split it into steps, give it to the architect, move it to the backlog with a note, or change the order so work runs after what it builds on. Your wording is kept, and the handover lists every change. <code>nightshift plan</code> shows the plan now without changing anything.</div></div>
+              <input type="checkbox" id="nightPlan">
+            </div>
+            <div class="setting">
               <div><label class="label" for="setupValidation">Validation command</label><div class="hint">Runs in the task worktree after each change. A failed check blocks the commit.</div></div>
               <div class="row">
                 <input class="field compact mono" id="setupValidation" placeholder="e.g. python -m pytest -q" spellcheck="false">

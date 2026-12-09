@@ -160,7 +160,7 @@ class Api:
             "default_branch": night_branch().removeprefix("nightshift/"),
             "custom_frame": sys.platform.startswith("linux"),
             "retries": {"attempts": config.execution.max_attempts, "takeover": config.execution.architect_takeover,
-                        "rotate": config.execution.rotate_writers},
+                        "rotate": config.execution.rotate_writers, "night_plan": config.execution.night_plan},
             "finale": None if running else self.finale(),
             "publishing": ("pull-request" if config.execution.pull_request
                            else "push" if config.execution.auto_push else "off"),
@@ -357,6 +357,9 @@ class Api:
 
     def set_rotation(self, rotate: bool) -> dict:
         return self.command(["retries", f"--rotate={'on' if rotate else 'off'}"], "Saving")
+
+    def set_night_plan(self, enabled: bool) -> dict:
+        return self.command(["plan", f"--set={'auto' if enabled else 'off'}"], "Saving")
 
     def set_retries(self, attempts: int, takeover: int) -> dict:
         try:

@@ -294,6 +294,12 @@ class Database:
             if len(rows) != len(set(task_ids)) or len(task_ids) != len(set(task_ids)):
                 raise NightShiftError("Only waiting tasks can be moved; refresh and try again.", "configuration")
             slots = sorted(row[1] for row in rows)
+            # Tasks added together can share a timestamp; nudge ties apart by a millisecond each
+            # so the new order holds.
+            for index in range(1, len(slots)):
+                if slots[index] <= slots[index - 1]:
+                    slots[index] = (datetime.fromisoformat(slots[index - 1]) + timedelta(milliseconds=1)
+                                    ).isoformat(timespec="milliseconds")
             for task_id, created in zip(task_ids, slots):
                 connection.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (created, task_id))
 
