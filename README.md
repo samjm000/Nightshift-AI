@@ -333,6 +333,24 @@ nightshift stop --wait                 # stop safely; the current step can be re
 the run stays attached to the terminal, and Ctrl+C stops it the same safe way as
 `nightshift stop`.
 
+## Plan usage and reserves
+
+The **Usage** tab shows how much of each AI plan's 5-hour and weekly limits is used, as a dial
+per window, with when each resets. Set a **reserve** to keep part of a plan for yourself: once
+only the reserve is left, NightShift hands that architect's work to the next one in the queue,
+and if every architect is at its reserve the night stops and says why. Unset reserves are 5%.
+
+Claude Code reports its limits on every call, so a night keeps the reading fresh at no cost.
+Codex only saves them in a session, so NightShift asks it with a tiny prompt at most every half
+hour (and on **Refresh**), then removes that session. Antigravity doesn't report its limits.
+
+```sh
+nightshift usage                                   # the latest readings and reserves
+nightshift usage --refresh                         # ask Claude and Codex now
+nightshift usage reserve codex --weekly 20         # keep 20% of Codex's week for yourself
+nightshift usage reserve claude --five-hour 10 --weekly 25
+```
+
 ## Run and recover
 
 Use a checklist to work through several related changes on one branch.

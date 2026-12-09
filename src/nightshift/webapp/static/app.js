@@ -630,6 +630,7 @@ async function refresh() {
 
 function showTab(name) {
   if (name === "history") renderHistory();
+  if (name === "usage") renderUsage();
   $$(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === name));
   $$(".pane").forEach(pane => pane.classList.toggle("active", pane.id === `pane-${name}`));
   if (name === "handover") { $("#handoverNew").hidden = true; overDismissed = true; renderPill(); }
@@ -1080,6 +1081,86 @@ async function renderHistory() {
     : `<div class="empty"><svg><use href="#i-chart"/></svg><strong>No shifts yet</strong>Each run is recorded here with its benchmark results.</div>`;
 }
 
+/* ---------- plan usage ---------- */
+
+const WINDOW_NAMES = {five_hour: "5-hour", weekly: "Weekly"};
+let usageRows = [];
+
+function gaugePoint(fraction, radius) {
+  const angle = Math.PI * (1 - Math.min(Math.max(fraction, 0), 1));
+  return [100 + radius * Math.cos(angle), 100 - radius * Math.sin(angle)];
+}
+
+function gaugeArc(from, to, radius) {
+  if (to - from < 0.001) return "";
+  const [x1, y1] = gaugePoint(from, radius), [x2, y2] = gaugePoint(to, radius);
+  return `M${x1.toFixed(2)} ${y1.toFixed(2)} A${radius} ${radius} 0 0 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+}
+
+function untilText(epochSeconds) {
+  const minutes = Math.round((epochSeconds * 1000 - Date.now()) / 60000);
+  if (minutes <= 0) return "now";
+  if (minutes < 60) return `in ${minutes} min`;
+  if (minutes < 48 * 60) return `in ${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  return `in ${Math.round(minutes / 1440)} days`;
+}
+
+function agoText(epochSeconds) {
+  const minutes = Math.round((Date.now() - epochSeconds * 1000) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min ago`;
+}
+
+function gauge(row, key) {
+  const values = row.windows[key];
+  const reserve = row.reserve[key];
+  const used = values ? Math.min(Math.max(values.used, 0), 100) : 0;
+  const limit = 1 - reserve / 100;
+  const tone = !values ? "" : used / 100 >= limit ? "bad" : used / 100 >= limit - 0.15 ? "warn" : "ok";
+  const angle = -90 + 180 * used / 100;
+  const resets = values?.resets_at
+    ? `resets ${new Date(values.resets_at * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"})} (${untilText(values.resets_at)})`
+    : values?.reset ? "reset since the last reading" : "";
+  return `<div class="gauge${values ? "" : " empty"}">
+    <svg viewBox="0 0 200 112" aria-hidden="true">
+      <path class="track" d="${gaugeArc(0, 1, 80)}" fill="none" stroke-width="14"/>
+      <path class="reserve" d="${gaugeArc(limit, 1, 80)}" fill="none" stroke-width="14"/>
+      ${values ? `<path class="used ${tone}" d="${gaugeArc(0, used / 100, 80)}" fill="none" stroke-width="14"/>` : ""}
+      ${values ? `<line class="needle" x1="100" y1="100" x2="100" y2="34" style="transform: rotate(${angle}deg)"/>` : ""}
+      <circle class="hub" cx="100" cy="100" r="5"/>
+    </svg>
+    <div class="value">${values ? `${Math.round(used)}%` : "—"}</div>
+    <div class="label">${WINDOW_NAMES[key]} limit used</div>
+    <div class="resets">${escapeHtml(resets)}</div>
+    <label class="reserve-control" title="Share of this limit NightShift leaves for you">Reserve
+      <input type="range" min="0" max="90" step="5" value="${reserve}" data-reserve="${row.key}" data-window="${key}">
+      <span>${reserve}%</span></label>
+  </div>`;
+}
+
+function renderUsageRows() {
+  const html = usageRows.length ? usageRows.map(row => `
+    <div class="usage-card${row.at_reserve ? " at-reserve" : ""}">
+      <h3>${escapeHtml(row.label)}${row.plan ? `<span class="plan">${escapeHtml(row.plan)} plan</span>` : ""}</h3>
+      ${row.reported ? `
+        <div class="read">${row.fetched_at ? `Read ${agoText(row.fetched_at)}` : "Not read yet: press Refresh."}</div>
+        <div class="gauges">${gauge(row, "five_hour")}${gauge(row, "weekly")}</div>
+        ${row.at_reserve ? `<div class="warning">At your reserve: ${escapeHtml(row.at_reserve)}. Tonight its work goes to the next architect.</div>` : ""}`
+      : `<div class="silent">${escapeHtml(row.label)} doesn't report its limits, so NightShift can't keep a reserve for it.</div>`}
+    </div>`).join("")
+    : `<div class="empty"><svg><use href="#i-gauge"/></svg><strong>No architects yet</strong>Choose them in Setup.</div>`;
+  setHtml($("#usage"), "usage", html);
+}
+
+async function renderUsage(refreshNow = false) {
+  if (refreshNow) say("Asking Claude and Codex…");
+  const data = await api("usage", refreshNow);
+  usageRows = data.rows;
+  renderUsageRows();
+  if (refreshNow) say(data.message || "Usage updated.", data.ok === false);
+}
+
 const SHARE_FIELDS = [
   ["model", "Local model", true], ["hardware", "Hardware", true], ["architect", "Architect", false],
   ["duration", "Shift duration", true], ["completion", "Task completion", true], ["tasks", "Steps done", true],
@@ -1439,6 +1520,20 @@ function wire() {
   $("#findBtn").addEventListener("click", () => act(api("find_model"), {onOk: result => {
     if (result.endpoint) { $("#endpoint").value = result.endpoint; }
   }}));
+  $("#usageRefreshBtn").addEventListener("click", async event => {
+    event.currentTarget.disabled = true;
+    try { await renderUsage(true); } finally { $("#usageRefreshBtn").disabled = false; }
+  });
+  $("#usage").addEventListener("input", event => {
+    const slider = event.target.closest("[data-reserve]");
+    if (slider) slider.nextElementSibling.textContent = `${slider.value}%`;
+  });
+  $("#usage").addEventListener("change", event => {
+    const slider = event.target.closest("[data-reserve]");
+    if (!slider) return;
+    act(api("set_reserve", slider.dataset.reserve, slider.dataset.window, Number(slider.value)),
+        {onOk: () => renderUsage()});
+  });
   $("#compareBy").addEventListener("change", renderHistory);
   $("#compareKind").addEventListener("change", renderHistory);
   $("#exportCsvBtn").addEventListener("click", () => act(api("export_history", "csv")));

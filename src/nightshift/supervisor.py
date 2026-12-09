@@ -8,7 +8,7 @@ from time import monotonic
 from .briefs import night_branch
 from .config import Config
 from .database import Database, timestamp
-from . import attachments
+from . import attachments, usage
 from .errors import NightShiftError
 from .executors.aider import AiderExecutor
 from .executors.architect import editor_for
@@ -52,10 +52,15 @@ class Supervisor:
         elif architect is not None:
             connections = [ArchitectConnection(config.architect.provider, architect)]
         else:
-            connections = [
-                ArchitectConnection(name, architect_for(name, config.architect, self.runner, home))
-                for name in config.architect.preferred()
-            ]
+            connections = []
+            for name in config.architect.preferred():
+                adapter = architect_for(name, config.architect, self.runner, home)
+                if hasattr(adapter, "on_usage"):
+                    # Claude reports its plan limits on every call: keep the latest reading.
+                    adapter.on_usage = lambda snapshot, name=name: usage.record(home, name, snapshot, "call")
+                connections.append(ArchitectConnection(
+                    name, adapter, reserve_reached=usage.guard(
+                        home, config, name, self.runner, config.architect.for_provider(name).executable)))
         self.architects = {connection.name: connection for connection in connections}
         if not connections or len(self.architects) != len(connections) or any(not name for name in self.architects):
             raise ValueError("Provide at least one architect with a unique name.")
@@ -620,9 +625,16 @@ class Supervisor:
                 remaining = None
             if remaining is not None and not 0 <= remaining <= 100:
                 remaining = None
+            try:
+                reserved = connection.reserve_reached() if connection.reserve_reached else ""
+            except (NightShiftError, OSError):
+                reserved = ""
             if remaining is not None and 0 <= remaining < 5:
                 reason = "low_quota"
                 failure = NightShiftError(f"{connection.name} has less than 5% remaining.", "rate_limit")
+            elif reserved:
+                reason = "reserve"
+                failure = NightShiftError(f"{connection.name}: {reserved}.", "rate_limit")
             else:
                 started = monotonic()
                 try:

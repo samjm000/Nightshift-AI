@@ -34,6 +34,7 @@ from . import attachments
 from .keepawake import keep_awake
 from .scheduler import clear_night, current_night, record_night, run_lock, stop_night
 from . import live
+from . import usage as usage_module
 from .supervisor import Supervisor
 from .tasks import ACTIVE, UNFINISHED, State, Task
 
@@ -185,6 +186,15 @@ def parser() -> argparse.ArgumentParser:
     experiment_export = experiment.add_parser("export", help="One row per finished run")
     experiment_export.add_argument("name")
     experiment_export.add_argument("--csv", action="store_true")
+    plan_usage = sub.add_parser("usage", help="How much of each architect's plan is used, and your reserves")
+    plan_usage.add_argument("--refresh", action="store_true",
+                            help="Ask Claude and Codex now (a tiny prompt each) instead of the last reading")
+    plan_usage.add_argument("--json", action="store_true")
+    usage_actions = plan_usage.add_subparsers(dest="action")
+    reserve = usage_actions.add_parser("reserve", help="Leave part of a plan's limits for yourself")
+    reserve.add_argument("architect", choices=sorted(set(ARCHITECT_LABELS) - {"mock"}))
+    reserve.add_argument("--five-hour", type=int, help="Percent of the 5-hour limit to keep free (0-90)")
+    reserve.add_argument("--weekly", type=int, help="Percent of the weekly limit to keep free (0-90)")
     status = sub.add_parser("status", help="What the night is doing now")
     status.add_argument("--watch", action="store_true", help="Keep the view up to date until Ctrl+C")
     status.add_argument("--every", type=positive, default=5, help="Seconds between updates with --watch")
@@ -393,6 +403,8 @@ def execute(args: argparse.Namespace) -> int:
         if args.action == "ledger":
             print(render_ledger(db.get(args.id)), end="")
             return 0
+    if args.command == "usage" and not args.action:
+        return show_usage(home, load(config_path), refresh=args.refresh, as_json=args.json)
     if args.command == "status":
         return show_status(home, db, config_path, watch=args.watch, every=args.every)
     if args.command == "stop":
@@ -523,6 +535,20 @@ def execute(args: argparse.Namespace) -> int:
         return 0
     with run_lock(home):
         config = load(config_path)
+        if args.command == "usage":
+            from .usage import MAX_RESERVE
+            chosen = dict(config.architect.reserves.get(args.architect, {}))
+            for window, value in (("five_hour", args.five_hour), ("weekly", args.weekly)):
+                if value is not None:
+                    if not 0 <= value <= MAX_RESERVE:
+                        raise NightShiftError(f"Use a reserve from 0 to {MAX_RESERVE} percent.", "configuration")
+                    chosen[window] = value
+            config.architect.reserves = {**config.architect.reserves, args.architect: chosen}
+            save(config_path, config)
+            reserves = usage_module.reserves(config, args.architect)
+            print(f"{ARCHITECT_LABELS[args.architect]} reserve: {reserves['five_hour']}% of the 5-hour limit, "
+                  f"{reserves['weekly']}% of the weekly limit.")
+            return 0
         if args.command == "retries":
             execution = config.execution
             if args.attempts is not None:
@@ -798,6 +824,45 @@ def execute(args: argparse.Namespace) -> int:
                 clear_night(home)
             return int(any(task.status != State.COMPLETED for task in results)
                        or any(task.checkpoint for task in db.list(State.INTERRUPTED)))
+    return 0
+
+
+def show_usage(home: Path, config, *, refresh: bool, as_json: bool) -> int:
+    from datetime import datetime
+    if refresh:
+        runner = Runner()
+        for name in config.architect.preferred():
+            if name in usage_module.REPORTED:
+                try:
+                    usage_module.record(home, name, usage_module.probe(
+                        name, runner, config.architect.for_provider(name).executable), "probe")
+                except (NightShiftError, OSError) as exc:
+                    print(redact(f"{ARCHITECT_LABELS.get(name, name)}: couldn't read its usage ({exc})"), file=sys.stderr)
+    rows = usage_module.overview(home, config)
+    if as_json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for row in rows:
+        if not row["reported"]:
+            print(f"{row['label']}: doesn't report its limits.\n")
+            continue
+        read = (f"read {usage_module.duration_since(row['fetched_at'])} ago" if row["fetched_at"]
+                else "not read yet: `nightshift usage --refresh`")
+        print(f"{row['label']}" + (f" · {row['plan']} plan" if row["plan"] else "") + f" · {read}")
+        for window, values in row["windows"].items():
+            reserve = row["reserve"][window]
+            if not values:
+                print(f"  {usage_module.WINDOW_LABELS[window]:8} —  reserve {reserve}%")
+                continue
+            used = float(values["used"])
+            filled = round(used / 5)
+            bar = "█" * filled + "░" * (20 - filled)
+            resets = (f" · resets {datetime.fromtimestamp(values['resets_at']).strftime('%a %H:%M')}"
+                      if isinstance(values.get("resets_at"), (int, float)) else "")
+            print(f"  {usage_module.WINDOW_LABELS[window]:8} {bar} {used:5.1f}% used{resets} · reserve {reserve}%")
+        if row["at_reserve"]:
+            print(f"  At your reserve: {row['at_reserve']}. Nights hand its work to the next architect.")
+        print()
     return 0
 
 

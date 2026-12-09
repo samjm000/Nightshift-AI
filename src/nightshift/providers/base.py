@@ -54,3 +54,5 @@ class ArchitectConnection:
     name: str
     adapter: Architect
     remaining_percent: Callable[[], float | None] | None = None
+    # Returns why the architect's plan should be left alone now (its reserve is reached), or ''.
+    reserve_reached: Callable[[], str] | None = None

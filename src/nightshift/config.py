@@ -32,6 +32,9 @@ class ArchitectSettings:
     args: list[str] = field(default_factory=list)
     order: list[str] = field(default_factory=list)
     providers: dict = field(default_factory=dict)
+    # Share of each plan's 5-hour and weekly limits to leave alone, by architect, e.g.
+    # {"claude": {"five_hour": 10, "weekly": 20}}; unset windows keep 5%.
+    reserves: dict = field(default_factory=dict)
 
     def preferred(self) -> list[str]:
         return self.order or [self.provider]
@@ -215,6 +218,8 @@ def load(path: Path) -> Config:
         if any(not isinstance(arg, str) or "\0" in arg for arg in adapter.args):
             raise invalid("Adapter args must be strings.")
     validate_architect_order(config.architect.preferred(), config.executor.provider)
+    from .usage import validate as validate_reserves
+    validate_reserves(config.architect.reserves)
     for name, options in config.architect.providers.items():
         if name not in ARCHITECT_LABELS or name == "mock" or not isinstance(options, dict):
             raise invalid("architect.providers requires a mapping for a supported real architect.")

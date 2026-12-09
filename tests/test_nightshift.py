@@ -151,6 +151,24 @@ class Workspace(unittest.TestCase):
         self.assertEqual(completed.status, State.COMPLETED)
         self.assertEqual(completed.attempts, 1)
 
+    def test_an_architect_at_its_reserve_hands_over_to_the_next(self):
+        self.add()
+        calls = []
+
+        class Second(MockArchitect):
+            def decide(self, request):
+                calls.append("second")
+                return super().decide(request)
+
+        task = self.run_one(architects=[
+            ArchitectConnection("first", MockArchitect(),
+                                reserve_reached=lambda: "7% of its weekly limit is left, within your 10% reserve"),
+            ArchitectConnection("second", Second()),
+        ])
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertTrue(calls)
+        self.assertEqual(task.report["handovers"][0]["reason"], "reserve")
+
     def test_three_architects_handover_on_low_quota_and_rate_limit(self):
         item = self.add()
         readings = iter([40.0, 4.0])
@@ -1738,7 +1756,7 @@ class Components(unittest.TestCase):
         adapter = ClaudeArchitect(settings, runner)
         payload = {"structured_output": {"status": "implement", "summary": "Add docs",
                                           "instructions": "Write a README", "files": ["README.md"]}}
-        result = Result(["claude"], 0, json.dumps(payload), "", False, 0)
+        result = Result(["claude"], 0, json.dumps({"type": "result", **payload}), "", False, 0)
         with patch.object(adapter, "check"), patch.object(runner, "run", return_value=result) as run:
             decision = adapter.decide(ArchitectRequest("Add docs", 1, [], {}))
         self.assertEqual(decision.plan.files, ["README.md"])

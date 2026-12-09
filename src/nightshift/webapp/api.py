@@ -610,6 +610,36 @@ class Api:
 
     # ---- history and sharing -------------------------------------------------------------
 
+    # ---- plan usage -------------------------------------------------------------------------
+
+    def usage(self, refresh: bool = False) -> dict:
+        """Each architect's plan limits; refreshing asks Claude and Codex with a tiny prompt each."""
+        from .. import usage
+        from ..process import Runner
+        config = load(self.config_path)
+        problems = []
+        if refresh:
+            runner = Runner()
+            for name in config.architect.preferred():
+                if name in usage.REPORTED:
+                    try:
+                        reading = usage.probe(name, runner, config.architect.for_provider(name).executable)
+                    except (NightShiftError, OSError) as exc:
+                        problems.append(f"{ARCHITECT_LABELS.get(name, name)}: {exc}")
+                        continue
+                    if reading:
+                        usage.record(self.home, name, reading, "probe")
+                    else:
+                        problems.append(f"{ARCHITECT_LABELS.get(name, name)} didn't report its limits; is it signed in?")
+        return {"ok": not problems, "message": redact("; ".join(problems)) if problems else "Usage updated.",
+                "rows": usage.overview(self.home, config)}
+
+    def set_reserve(self, architect: str, window: str, percent: int) -> dict:
+        flag = {"five_hour": "--five-hour", "weekly": "--weekly"}.get(window)
+        if not flag or architect not in ARCHITECT_LABELS or type(percent) is not int:
+            return {"ok": False, "message": "Unknown reserve."}
+        return self.command(["usage", "reserve", architect, flag, str(percent)], "Saving the reserve")
+
     def clear_finished(self) -> dict:
         """Tidy the list now instead of waiting for the next night: finished tasks move to History."""
         return self.command(["task", "clear"], "Clearing finished tasks")
