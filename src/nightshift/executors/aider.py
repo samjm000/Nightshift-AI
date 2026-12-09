@@ -95,7 +95,22 @@ def aider_message(worktree: Path, names: list[str], instructions: str) -> str:
     for name in sorted(shown, key=len, reverse=True):
         instructions = re.sub(rf"(?<![\w./-]){re.escape(name)}(?![\w/-]|\.\w)", shown[name], instructions)
     note = f"Name files in your edits exactly as: {', '.join(shown.values())}.\n" if shown else ""
+    tabbed = [shown.get(name, name) for name in names if tab_indented(worktree / name)]
+    if tabbed:
+        note += (f"Indent with tab characters, never spaces, in: {', '.join(tabbed)}. "
+                 "Copy the existing indentation exactly.\n")
     return "Edit only the explicitly provided files. Do not run commands.\n" + note + instructions
+
+
+def tab_indented(path: Path) -> bool:
+    from ..indentation import style
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        with path.open("rb") as file:
+            return style(file.read(64_000).decode("utf-8", errors="replace")) == "tabs"
+    except OSError:
+        return False
 
 
 class AiderExecutor(Executor):

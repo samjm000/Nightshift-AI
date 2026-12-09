@@ -8,7 +8,7 @@ from time import monotonic
 from .briefs import night_branch
 from .config import Config
 from .database import Database, timestamp
-from . import attachments, usage
+from . import attachments, indentation, usage
 from .errors import NightShiftError
 from .executors.aider import AiderExecutor
 from .executors.architect import editor_for
@@ -374,7 +374,11 @@ class Supervisor:
                 editor.feedback = {**feedback, "originals": self.originals(root, plan, accepted_tree)}
                 result = editor.implement(plan, root)
             else:
+                before_edit = self.plan_originals(root, plan, accepted_tree)
                 result = self.executor.implement(plan, root)
+                # Small models write spaces into tab-indented files, which then don't parse.
+                if repaired := indentation.repair_files(root, before_edit):
+                    attempt["indentation_repaired"] = repaired
             attempt["executor"] = asdict(result)
             # Count before redaction, which masks the "Tokens: …" lines.
             if not takeover and any(executor_tokens(result.stdout)):
@@ -408,6 +412,18 @@ class Supervisor:
             if attempt_number < limit:
                 task = self.update(task, State.PLANNING)
         raise NightShiftError("Attempt limit exhausted; inspect the attempt results.", "attempt_limit")
+
+    def plan_originals(self, root: Path, plan: Plan, accepted_tree: str) -> dict[str, str]:
+        """The plan's files as the attempt finds them, for the indentation repair."""
+        found = {}
+        for name in plan.files:
+            path = root / name
+            try:
+                if path.is_file() and not path.is_symlink() and path.stat().st_size <= 2_000_000:
+                    found[name] = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+        return found
 
     def originals(self, root: Path, plan: Plan, accepted_tree: str) -> dict[str, str]:
         """The plan's files as they were before this step's attempts, where those attempts changed
@@ -752,8 +768,11 @@ class Supervisor:
                 sizes.append((path.stat().st_size, name))
         sizes.sort(reverse=True)
         larger = {name: round(size / 1024) for size, name in sizes[:40] if size >= max(4096, limit // 8)}
-        return {"model": self.config.executor.model, "plan_files_limit_kb": limit // 1024,
-                "larger_files_kb": larger}
+        model = {"model": self.config.executor.model, "plan_files_limit_kb": limit // 1024,
+                 "larger_files_kb": larger}
+        if styles := indentation.by_extension(root, tracked):
+            model["indentation"] = styles
+        return model
 
     @staticmethod
     def feedback(attempt: dict) -> dict:
