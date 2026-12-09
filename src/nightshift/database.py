@@ -204,11 +204,14 @@ class Database:
         return shifts
 
     def get_meta(self, key: str) -> str:
+        # Read-only: the window polls this every second, so it never creates tables itself.
         if not self.path.is_file():
             return ""
-        self.init()
-        with self.connection() as connection:
-            row = connection.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        try:
+            with self.connection() as connection:
+                row = connection.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        except sqlite3.OperationalError:
+            return ""  # no meta table yet
         return row[0] if row else ""
 
     def set_meta(self, key: str, value: str) -> None:
@@ -222,9 +225,11 @@ class Database:
         History. It is the start of the latest night, or when the list was last cleared by hand."""
         if not self.path.is_file():
             return ""
-        self.init()
-        with self.connection() as connection:
-            started = connection.execute("SELECT MAX(started_at) FROM shifts WHERE kind = 'shift'").fetchone()[0]
+        try:
+            with self.connection() as connection:
+                started = connection.execute("SELECT MAX(started_at) FROM shifts WHERE kind = 'shift'").fetchone()[0]
+        except sqlite3.OperationalError:
+            started = None
         return max(started or "", self.get_meta("list_cleared_at"))
 
     def close_abandoned_shifts(self) -> None:

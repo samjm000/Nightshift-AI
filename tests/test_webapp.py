@@ -248,11 +248,13 @@ class WindowBridge(unittest.TestCase):
 
     def test_retry_settings_from_the_window(self):
         self.assertEqual(self.api.state()["retries"],
-                         {"attempts": 5, "takeover": 2, "rotate": False, "night_plan": "auto"})
+                         {"attempts": 5, "takeover": 2, "rotate": False, "night_plan": "auto",
+                          "night_review": "auto"})
         self.assertTrue(self.api.set_retries(8, 0)["ok"])
         self.assertTrue(self.api.set_night_plan(False)["ok"])
+        self.assertTrue(self.api.set_night_review(False)["ok"])
         self.assertEqual(self.api.state()["retries"],
-                         {"attempts": 8, "takeover": 0, "rotate": False, "night_plan": "off"})
+                         {"attempts": 8, "takeover": 0, "rotate": False, "night_plan": "off", "night_review": "off"})
         self.assertFalse(self.api.set_retries(50, 1)["ok"])
         self.assertFalse(self.api.set_retries("x", 1)["ok"])
 

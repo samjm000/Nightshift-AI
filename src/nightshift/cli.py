@@ -191,6 +191,14 @@ def parser() -> argparse.ArgumentParser:
     night_plan.add_argument("--json", action="store_true")
     night_plan.add_argument("--set", choices=("auto", "off"),
                             help="Whether every overnight run starts with a night plan (default auto)")
+    night_review = sub.add_parser("review", help="What kept going wrong last night, and suggested fixes")
+    review_mode = night_review.add_mutually_exclusive_group()
+    review_mode.add_argument("--add", type=positive, metavar="N", help="Queue finding N's suggested task")
+    review_mode.add_argument("--report", type=positive, metavar="N",
+                             help="Print finding N as a report for NightShift's developers")
+    review_mode.add_argument("--again", action="store_true", help="Review the last night again now")
+    review_mode.add_argument("--set", choices=("auto", "off"), help="Whether every night ends with a review")
+    review_mode.add_argument("--json", action="store_true")
     plan_usage = sub.add_parser("usage", help="How much of each architect's plan is used, and your reserves")
     plan_usage.add_argument("--refresh", action="store_true",
                             help="Ask Claude and Codex now (a tiny prompt each) instead of the last reading")
@@ -540,6 +548,8 @@ def execute(args: argparse.Namespace) -> int:
         return 0
     with run_lock(home):
         config = load(config_path)
+        if args.command == "review":
+            return night_review_command(home, db, config, config_path, args)
         if args.command == "plan":
             from . import nightplan
             if args.set:
@@ -873,6 +883,70 @@ def plan_the_night(home: Path, db: Database, supervisor: Supervisor) -> None:
                                       + (f" — {item['reason']}" if item["reason"] else "")))
 
 
+def review_the_night(home: Path, db: Database, config, ran: list, started: str, night: str,
+                     metrics: dict) -> str:
+    """The architect looks for what kept going wrong tonight. Never stops the handover."""
+    from . import review
+    local_model = {"model": config.executor.model, "tokens_per_second": metrics.get("tokens_per_second")}
+    try:
+        result = review.review(db, config, home, ran, started, night, local_model)
+    except (NightShiftError, OSError, sqlite3.Error, ValueError) as exc:
+        record_overnight(home, redact(f"Night review skipped: {exc}"))
+        return ""
+    if result is None:
+        record_overnight(home, "Night review: no failure cost more than one attempt or came back from an earlier night")
+        return ""
+    record_overnight(home, redact(f"Night review by {result['architect']}: {len(result['findings'])} finding"
+                                  f"{'' if len(result['findings']) == 1 else 's'}. {result['summary']}"))
+    return review.handover_section(result)
+
+
+def night_review_command(home: Path, db: Database, config, config_path: Path, args) -> int:
+    from . import review
+    if args.set:
+        config.execution.night_review = args.set
+        save(config_path, config)
+        print(f"Night review after each night: {args.set}.")
+        return 0
+    if args.again:
+        shift = next((item for item in db.shifts() if item["kind"] == "shift" and item["status"] != "running"), None)
+        if shift is None:
+            raise NightShiftError("No night to review yet.", "configuration")
+        tasks = [task for task in db.list() if task.id in set(shift["task_ids"])]
+        result = review.review(db, config, home, tasks, shift["started_at"], shift["id"],
+                               {"model": config.executor.model,
+                                "tokens_per_second": shift["metrics"].get("tokens_per_second")})
+        if result is None:
+            print("Nothing to review: no failure cost more than one attempt or came back from an earlier night.")
+            return 0
+    result = review.latest(db)
+    if result is None:
+        print("No night has been reviewed yet. Reviews run at the end of a night with repeated failures.")
+        return 0
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    if args.add or args.report:
+        number = args.add or args.report
+        if number > len(result["findings"]):
+            raise NightShiftError(f"There are {len(result['findings'])} findings.", "configuration")
+        finding = result["findings"][number - 1]
+        if args.report:
+            print(review.report(result, number))
+            return 0
+        if not finding["task"]:
+            raise NightShiftError("That finding has no task to add; it suggests a setting or a change "
+                                  "to NightShift.", "configuration")
+        project = config.project
+        task = db.add(finding["task"], project.repository, project.protected_branch, base_ref=project.source_ref or None,
+                      extra={"from_review": {"night": result["night"], "problem": finding["problem"]}})
+        print(f"Queued {task.id}: {finding['task'].splitlines()[0][:120]}")
+        return 0
+    print(f"Review of the night of {result['time'][:10]} by {result['architect']}\n")
+    print(review.handover_section(result).replace("## What kept going wrong\n\n", "", 1))
+    return 0
+
+
 def show_usage(home: Path, config, *, refresh: bool, as_json: bool) -> int:
     from datetime import datetime
     if refresh:
@@ -1085,6 +1159,9 @@ def end_of_night(home: Path, db: Database, config, supervisor: Supervisor, outpu
         from .nightplan import handover_section
         if planned := handover_section([*ran, *waiting, *db.list(State.BACKLOG)], started):
             content += "\n" + planned
+        if shift["kind"] == "shift" and config.execution.night_review == "auto":
+            if reviewed := review_the_night(home, db, config, ran, started, shift["id"], metrics):
+                content += "\n" + reviewed
         record = {**next(item for item in db.shifts() if item["id"] == shift["id"])}
         from .reporting import atomic_write
         atomic_write(output / "shifts" / f"{shift['id']}.json", json.dumps(redact(record), indent=2) + "\n")

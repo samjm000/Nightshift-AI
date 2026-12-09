@@ -170,6 +170,7 @@ function render() {
   if (document.activeElement !== $("#takeover")) $("#takeover").value = s.retries.takeover;
   $("#rotateWriters").checked = Boolean(s.retries.rotate);
   $("#nightPlan").checked = s.retries.night_plan !== "off";
+  $("#nightReview").checked = s.retries.night_review !== "off";
   $("#connectBtn").textContent = s.project.connected && !s.demo ? "Change project" : "Connect GitHub";
   $("#modelName").textContent = s.local.model ? s.local.model.split("/").pop() : (s.demo ? "Demo coder" : "Set up coder");
   $("#modelChip").title = s.local.model ? `Local model: ${s.local.model}` : "Local model";
@@ -469,7 +470,29 @@ function renderLedger() {
   setHtml($("#ledger"), "ledger", html);
 }
 
+const KIND_NAMES = {project: "Fix in the project", setting: "Change a setting", nightshift: "For NightShift"};
+
+function renderReview() {
+  const review = state.review;
+  const card = $("#reviewCard");
+  card.hidden = !review || !review.findings.length;
+  if (card.hidden) return;
+  setHtml(card, "review", `<div class="review-head"><svg><use href="#i-sunrise"/></svg><div><h3>What kept going wrong</h3>
+      <p>${escapeHtml(review.summary)} <span class="faint">Reviewed by ${escapeHtml(review.architect)}.</span></p></div></div>
+    ${review.findings.map((finding, index) => `<div class="finding ${finding.kind}">
+      <div class="finding-top"><span class="kind">${KIND_NAMES[finding.kind]}</span>
+        ${finding.attempts ? `<span class="cost">${finding.attempts} attempts tonight</span>` : ""}
+        ${finding.recurring ? `<span class="cost recurring">also on ${finding.recurring} earlier night${finding.recurring === 1 ? "" : "s"}</span>` : ""}
+        <span class="confidence">${escapeHtml(finding.confidence)} confidence</span></div>
+      <div class="problem">${escapeHtml(finding.problem)}</div>
+      <div class="suggestion">${escapeHtml(finding.suggestion)}</div>
+      ${finding.task ? `<button class="btn small" data-review-add="${index + 1}" title="${escapeHtml(finding.task)}"><svg><use href="#i-plus"/></svg>Add as task</button>` : ""}
+      ${finding.kind === "nightshift" ? `<button class="btn small" data-review-report="${index + 1}">Copy report</button>` : ""}
+    </div>`).join("")}`);
+}
+
 function renderHandover() {
+  renderReview();
   const handover = state.handover;
   const html = handover
     ? markdown(handover.content, {metaPrefixes: ["Branch:", "Started:", "Finished:", "Result:", "Still queued:", "GitHub:"]})
@@ -1358,6 +1381,18 @@ function wire() {
   $("#takeover").addEventListener("change", saveRetries);
   $("#rotateWriters").addEventListener("change", event => act(api("set_rotation", event.target.checked)));
   $("#nightPlan").addEventListener("change", event => act(api("set_night_plan", event.target.checked)));
+  $("#nightReview").addEventListener("change", event => act(api("set_night_review", event.target.checked)));
+  $("#reviewCard").addEventListener("click", async event => {
+    const add = event.target.closest("[data-review-add]");
+    const copy = event.target.closest("[data-review-report]");
+    if (add) act(api("add_review_task", Number(add.dataset.reviewAdd)));
+    if (copy) {
+      const result = await api("review_report", Number(copy.dataset.reviewReport));
+      if (!result.ok) { say(result.message, true); return; }
+      try { await navigator.clipboard.writeText(result.report); say("Report copied. Read it, then paste it where NightShift's developers collect issues."); }
+      catch { say("Couldn't copy the report.", true); }
+    }
+  });
   document.addEventListener("click", event => {
     const link = event.target.closest("a[data-url]");
     if (link) { event.preventDefault(); api("open_link", link.dataset.url); }

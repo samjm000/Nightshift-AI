@@ -133,7 +133,7 @@
       </section>
 
       <!-- Handover -->
-      <section class="pane" id="pane-handover"><div class="page"><div class="doc" id="handover"></div></div></section>
+      <section class="pane" id="pane-handover"><div class="page"><div class="review-card" id="reviewCard" hidden></div><div class="doc" id="handover"></div></div></section>
 
       <!-- History -->
       <section class="pane" id="pane-history">
@@ -216,6 +216,10 @@
             <div class="setting">
               <div><div class="label">Plan the night first</div><div class="hint">Before the first task, the architect reviews the whole list for your local model: it can reword a task more precisely, split it into steps, give it to the architect, move it to the backlog with a note, or change the order so work runs after what it builds on. Your wording is kept, and the handover lists every change. <code>nightshift plan</code> shows the plan now without changing anything.</div></div>
               <input type="checkbox" id="nightPlan">
+            </div>
+            <div class="setting">
+              <div><div class="label">Review the night afterwards</div><div class="hint">When a night ends with failures that cost several attempts, or that came back from an earlier night, the architect looks for the cause and suggests a fix: a task for your project, a setting to change, or a report for NightShift's developers. Nothing changes until you choose.</div></div>
+              <input type="checkbox" id="nightReview">
             </div>
             <div class="setting">
               <div><label class="label" for="setupValidation">Validation command</label><div class="hint">Runs in the task worktree after each change. A failed check blocks the commit.</div></div>

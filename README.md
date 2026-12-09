@@ -247,6 +247,28 @@ nightshift plan            # show what the architect would change; nothing chang
 nightshift plan --apply    # make those changes now
 ```
 
+### It learns from its own failures
+
+NightShift adapts to your project as it goes. When a night ends, it sorts every failed attempt
+by its cause: a file that stops parsing, a test that keeps failing, a model that runs out of
+time. It remembers those causes from night to night. When something cost several attempts, or
+comes back from an earlier night, the architect works out why and suggests what would stop it:
+
+- **Fix in the project**: for example, split a file too big for the local model to edit
+  reliably. Add it as a task with one click (`nightshift review --add N`).
+- **Change a setting**: for example, give the steps that touch one file to the architect.
+- **For NightShift**: something NightShift itself should handle for every project. Copy a
+  ready-made report for its developers (`nightshift review --report N`); it includes the error
+  message and file names but no code, and nothing is sent unless you send it.
+
+The findings open the morning handover under **What kept going wrong**. Nothing changes until
+you choose. `nightshift review` shows the latest review, `--again` reviews the last night now,
+and **Setup → Review the night afterwards** (or `nightshift review --set off`) turns it off.
+
+Some lessons are already built in. Small models often write spaces into files indented with
+tabs, which stops GDScript, Python or Makefiles from parsing, so NightShift tells the model
+which files use tabs and repairs any space indents before the checks run.
+
 ### Unclear tasks get a best guess
 
 Nobody can answer questions at 3am, so the architect doesn't stop to ask. Where a task is

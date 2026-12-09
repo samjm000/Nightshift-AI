@@ -28,6 +28,7 @@ from ..errors import NightShiftError
 from ..github_auth import DEVICE_URL, GitHubDeviceLogin, open_device_page, open_github_page, require_github_cli
 from ..launching import worker_command
 from .. import live
+from .. import review as review_module
 from ..login import architect_login, open_login_terminal
 from ..process import own_group, redact
 from ..scheduler import current_night, stop_night as stop_recorded_night
@@ -160,7 +161,9 @@ class Api:
             "default_branch": night_branch().removeprefix("nightshift/"),
             "custom_frame": sys.platform.startswith("linux"),
             "retries": {"attempts": config.execution.max_attempts, "takeover": config.execution.architect_takeover,
-                        "rotate": config.execution.rotate_writers, "night_plan": config.execution.night_plan},
+                        "rotate": config.execution.rotate_writers, "night_plan": config.execution.night_plan,
+                        "night_review": config.execution.night_review},
+            "review": review_module.latest(self.db) if self.db.path.is_file() else None,
             "finale": None if running else self.finale(),
             "publishing": ("pull-request" if config.execution.pull_request
                            else "push" if config.execution.auto_push else "off"),
@@ -357,6 +360,20 @@ class Api:
 
     def set_rotation(self, rotate: bool) -> dict:
         return self.command(["retries", f"--rotate={'on' if rotate else 'off'}"], "Saving")
+
+    def set_night_review(self, enabled: bool) -> dict:
+        return self.command(["review", f"--set={'auto' if enabled else 'off'}"], "Saving")
+
+    def add_review_task(self, number: int) -> dict:
+        if type(number) is not int or number < 1:
+            return {"ok": False, "message": "Unknown finding."}
+        return self.command(["review", "--add", str(number)], "Adding the task")
+
+    def review_report(self, number: int) -> dict:
+        result = review_module.latest(self.db)
+        if not result or type(number) is not int or not 1 <= number <= len(result["findings"]):
+            return {"ok": False, "message": "Unknown finding."}
+        return {"ok": True, "report": review_module.report(result, number)}
 
     def set_night_plan(self, enabled: bool) -> dict:
         return self.command(["plan", f"--set={'auto' if enabled else 'off'}"], "Saving")
