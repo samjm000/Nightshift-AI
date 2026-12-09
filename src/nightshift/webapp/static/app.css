@@ -471,6 +471,18 @@ textarea.field.area { height: auto; padding: 8px 11px; resize: vertical; line-he
 .backlog-panel .backlog-head button { font: 11px var(--sans); text-transform: none; letter-spacing: 0; background: none; border: 0;
   color: var(--muted); cursor: pointer; }
 .backlog-panel .task { height: 34px; }
+.earlier-panel { display: flex; align-items: center; gap: 8px; margin: 0 10px 8px; padding: 0 6px; flex-shrink: 0; }
+.earlier-panel[hidden] { display: none; }
+.earlier-panel .grow { flex: 1; }
+.earlier-panel button { font: 11px var(--sans); background: none; border: 0; padding: 4px 2px; color: var(--faint); cursor: pointer; }
+.earlier-panel button:hover { color: var(--text); text-decoration: underline; }
+#shifts tr.shift-tasks td { padding-top: 0; }
+#shifts tr.shift-tasks summary { cursor: pointer; color: var(--faint); font-size: 12px; }
+#shifts tr.shift-tasks ul { margin: 6px 0 4px; padding-left: 4px; list-style: none; font-size: 12px; }
+#shifts tr.shift-tasks li { padding: 2px 0; }
+#shifts tr.shift-tasks .status { display: inline-block; min-width: 86px; color: var(--faint); }
+#shifts tr.shift-tasks .status.completed { color: var(--ok, #4caf7a); }
+#shifts tr.shift-tasks .status.failed, #shifts tr.shift-tasks .status.blocked { color: var(--bad, #e06c6c); }
 .backlog-panel .task.written_off .title { color: var(--faint); text-decoration: line-through; }
 
 /* Ledger: attempt results and why a task stopped, coloured to stand out. */

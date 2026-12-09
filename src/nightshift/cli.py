@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 
 from .briefs import note_steps, read_note
 from .config import (ARCHITECT_LABELS, Config, command_args, load, save, validate_architect_order,
@@ -32,7 +32,8 @@ from .reporting import (record_overnight, render_handover, render_ledger, render
 from . import benchmarks, hardware, morning, readiness
 from . import attachments
 from .keepawake import keep_awake
-from .scheduler import run_lock
+from .scheduler import clear_night, current_night, record_night, run_lock, stop_night
+from . import live
 from .supervisor import Supervisor
 from .tasks import ACTIVE, UNFINISHED, State, Task
 
@@ -105,7 +106,9 @@ def parser() -> argparse.ArgumentParser:
     add_task.add_argument("--first", action="store_true", help="Run it before the rest of the queue")
     suggest = task.add_parser("suggest", help="A task that would help the local model with this project, as JSON")
     suggest.add_argument("--add", action="store_true", help="Queue it, first")
-    task.add_parser("list")
+    task.add_parser("list").add_argument("--all", action="store_true",
+                                         help="Include tasks finished on earlier nights")
+    task.add_parser("clear", help="Move finished tasks off the list now; History keeps them")
     task.add_parser("show").add_argument("id")
     task.add_parser("ledger", help="Read the live task ledger").add_argument("id")
     task.add_parser("retry", help="Send unfinished, backlogged or written-off work to the next night").add_argument("id")
@@ -130,6 +133,10 @@ def parser() -> argparse.ArgumentParser:
     bounds.add_argument("--overnight", action="store_true", help="Preflight and run a bounded unattended batch")
     run.add_argument("--branch-name", default="",
                      help="Name of the branch all of this run's tasks commit to (default: nightshift/<date>)")
+    run.add_argument("--detach", action="store_true",
+                     help="Run in the background and return; output goes to a log in the NightShift folder")
+    sub.add_parser("stop", help="Stop the running night safely: the current step can be retried").add_argument(
+        "--wait", action="store_true", help="Wait until it has saved its progress and stopped")
     retries = sub.add_parser("retries", help="Show or set attempts per step: local model first, then the architect")
     retries.add_argument("--attempts", type=int, help="Local model attempts per step (0-20; 0 runs architects only)")
     retries.add_argument("--rotate", choices=["on", "off"],
@@ -146,6 +153,7 @@ def parser() -> argparse.ArgumentParser:
     history_mode.add_argument("--delete", action="store_true",
                               help="Delete local history: finished tasks, shift records, reports and ledgers")
     history.add_argument("--kind", choices=("shift", "benchmark"))
+    history.add_argument("--tasks", action="store_true", help="List each night's tasks under it")
     bench = sub.add_parser("benchmark", help="Controlled benchmarks: identical tasks from one recorded commit")
     bench_actions = bench.add_subparsers(dest="action", required=True)
     bench_actions.add_parser("save", help="Save the queued tasks as a suite, pinned to today's start commit"
@@ -177,7 +185,9 @@ def parser() -> argparse.ArgumentParser:
     experiment_export = experiment.add_parser("export", help="One row per finished run")
     experiment_export.add_argument("name")
     experiment_export.add_argument("--csv", action="store_true")
-    sub.add_parser("status")
+    status = sub.add_parser("status", help="What the night is doing now")
+    status.add_argument("--watch", action="store_true", help="Keep the view up to date until Ctrl+C")
+    status.add_argument("--every", type=positive, default=5, help="Seconds between updates with --watch")
     sub.add_parser("report")
     sub.add_parser("log", help="Read recent task timing and execution activity")
     sub.add_parser("doctor")
@@ -364,8 +374,18 @@ def execute(args: argparse.Namespace) -> int:
         raise NightShiftError("Run nightshift init first.", "configuration")
     if args.command == "task":
         if args.action == "list":
-            for task in db.list():
-                print(redact(f"{task.id}  {task.status:13}  {task.description.splitlines()[0]}"))
+            cutoff = "" if args.all else db.list_cutoff()
+            tasks = db.list()
+            for task in tasks:
+                if not task.earlier(cutoff):
+                    print(redact(f"{task.id}  {task.status:13}  {task.description.splitlines()[0]}"))
+            if earlier := sum(task.earlier(cutoff) for task in tasks):
+                print(f"({earlier} finished on earlier nights: `nightshift task list --all` or "
+                      f"`nightshift history --tasks`)")
+            return 0
+        if args.action == "clear":
+            db.set_meta("list_cleared_at", timestamp())
+            print("Finished tasks moved off the list; `nightshift history --tasks` keeps them.")
             return 0
         if args.action == "show":
             print(json.dumps(redact(asdict(db.get(args.id))), indent=2))
@@ -374,9 +394,17 @@ def execute(args: argparse.Namespace) -> int:
             print(render_ledger(db.get(args.id)), end="")
             return 0
     if args.command == "status":
-        counts = Counter(task.status for task in db.list())
-        print("  ".join(f"{state.value}: {counts[state]}" for state in State))
+        return show_status(home, db, config_path, watch=args.watch, every=args.every)
+    if args.command == "stop":
+        night = stop_night(home)
+        print(f"Stopping the night (process {night['pid']}) after it saves its progress…")
+        if args.wait:
+            while current_night(home):
+                sleep(1)
+            print("Stopped. `nightshift task retry <id>` carries on from the interrupted step.")
         return 0
+    if args.command == "run" and getattr(args, "detach", False):
+        return detach_run(home, args)
     if args.command == "log":
         print(render_overnight(home, db.recent()), end="")
         return 0
@@ -445,12 +473,16 @@ def execute(args: argparse.Namespace) -> int:
         elif args.compare:
             print(json.dumps(morning.compare(shifts, args.compare, args.kind), indent=2))
         else:
+            tasks = {task.id: task for task in db.list()} if args.tasks else {}
             for shift in shifts:
                 metrics = shift["metrics"]
                 print(f"{shift['started_at'][:16].replace('T', ' ')}  {shift['kind']:9}  {shift['status']:8}  "
                       f"{shift['settings'].get('model', '')[:30]:30}  "
                       f"{metrics.get('subtasks', {}).get('completed', 0)}/{metrics.get('subtasks', {}).get('assigned', 0)}"
                       f"  {morning.duration(metrics.get('duration_seconds'))}")
+                for task_id in shift["task_ids"] if args.tasks else []:
+                    if task := tasks.get(task_id):
+                        print(redact(f"    {task.id}  {task.status:13}  {task.description.splitlines()[0][:100]}"))
         return 0
     if args.command == "local" and args.action == "models":
         url = args.url or load(config_path).executor.base_url
@@ -714,6 +746,7 @@ def execute(args: argparse.Namespace) -> int:
                     write_ledger(home, task)
                 print(write_reports(output, tasks))
                 return 0
+            record_night(home, os.environ.get("NIGHTSHIFT_LOG", ""))
             limit = 1 if args.once else min(args.max_tasks or config.execution.max_tasks_per_run,
                                            config.execution.max_tasks_per_run)
             if getattr(args, "benchmark", None):
@@ -762,8 +795,69 @@ def execute(args: argparse.Namespace) -> int:
                 handover = end_of_night(home, db, config, supervisor, output, started, results, stopped,
                                         shift=shift, resources=resources)
                 print(f"NightShift over. Handover: {handover}")
+                clear_night(home)
             return int(any(task.status != State.COMPLETED for task in results)
                        or any(task.checkpoint for task in db.list(State.INTERRUPTED)))
+    return 0
+
+
+def show_status(home: Path, db: Database, config_path: Path, *, watch: bool, every: int) -> int:
+    def render() -> str:
+        tasks = db.list()
+        counts = Counter(task.status for task in tasks)
+        text = "  ".join(f"{state.value}: {counts[state]}" for state in State)
+        night = current_night(home)
+        if watch or night or any(task.report.get("branch") for task in tasks):
+            text += "\n\n" + live.status_text(tasks, load(config_path), night, db.list_cutoff())
+        return text
+    if not watch:
+        print(render())
+        return 0
+    try:
+        while True:
+            # Clear the terminal and redraw, like `watch`.
+            print("\033[H\033[2J" + render() + f"\n\nUpdating every {every} s · Ctrl+C to leave (the night keeps going).",
+                  flush=True)
+            sleep(every)
+    except KeyboardInterrupt:
+        print()
+        return 0
+
+
+def detach_run(home: Path, args: argparse.Namespace) -> int:
+    """Start this run as a background process with its own log, and return straight away."""
+    import subprocess
+    from datetime import date
+    from .launching import worker_command
+    from .process import own_group
+    if night := current_night(home):
+        raise NightShiftError(f"A night is already running (process {night['pid']}).", "configuration")
+    argv = ["run"] + (["--once"] if args.once else ["--overnight"] if args.overnight
+                      else ["--max-tasks", str(args.max_tasks)] if args.max_tasks else [])
+    if args.branch_name:
+        argv += ["--branch-name", args.branch_name]
+    logs = home / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    log = logs / f"night-{date.today().isoformat()}.log"
+    command, environment = worker_command(home, argv)
+    environment["NIGHTSHIFT_LOG"] = str(log)
+    with log.open("a", encoding="utf-8") as output:
+        output.write(f"\n--- {timestamp()} nightshift {' '.join(argv)}\n")
+        output.flush()
+        process = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=output,
+                                   stderr=subprocess.STDOUT, **own_group())
+    # Give preflight a moment, so a night that can't start says why here rather than only in the log.
+    for _ in range(30):
+        if process.poll() is not None:
+            print(log.read_text(encoding="utf-8", errors="replace")[-2000:], end="")
+            return process.returncode or 1
+        if current_night(home):
+            break
+        sleep(0.5)
+    print(f"NightShift is running in the background (process {process.pid}).\n"
+          f"Log: {log}\n"
+          f"Watch it: nightshift status --watch\n"
+          f"Stop it safely: nightshift stop")
     return 0
 
 

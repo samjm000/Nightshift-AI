@@ -86,3 +86,16 @@ class Task:
     def run_attempts(self) -> list[dict]:
         """This run's attempts on the current step; these are what its attempt limits count."""
         return [attempt for attempt in self.step_attempts if attempt.get("run", 0) == self.run]
+
+    @property
+    def finished_at(self) -> str:
+        """When the task last completed, or '' if it hasn't."""
+        if self.status != State.COMPLETED:
+            return ""
+        return next((event["time"] for event in reversed(self.report.get("timeline", []))
+                     if event.get("state") == State.COMPLETED), self.updated_at)
+
+    def earlier(self, cutoff: str) -> bool:
+        """Finished before the list's cutoff: History keeps it, and the task list leaves it out.
+        Unfinished work always stays on the list until someone decides what to do with it."""
+        return bool(cutoff) and self.status == State.COMPLETED and self.finished_at < cutoff

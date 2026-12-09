@@ -262,3 +262,90 @@ class WindowBridge(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TerminalNightsAndCleanList(unittest.TestCase):
+    """Nights started from the terminal, and a list that leaves earlier nights to History."""
+    setUp = WindowBridge.setUp
+    connect = WindowBridge.connect
+
+    def cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main(["--home", str(self.home), *args])
+        return code, out.getvalue()
+
+    def wait_for_detached(self):
+        from nightshift.scheduler import current_night
+        deadline = time.monotonic() + 60
+        while current_night(self.home):
+            self.assertLess(time.monotonic(), deadline, "detached run did not finish")
+            time.sleep(0.1)
+
+    def test_detached_run_shows_in_status_and_window_then_moves_to_history(self):
+        self.connect()
+        self.api.add_task("Fix the login bug")
+        code, out = self.cli("run", "--once", "--detach", "--branch-name", "sat")
+        self.assertEqual(code, 0, out)
+        self.assertIn("running in the background", out)
+        log = Path(out.split("Log: ")[1].splitlines()[0])
+        self.wait_for_detached()
+        self.assertIn("NightShift over", log.read_text())
+        code, out = self.cli("status")
+        self.assertIn("No night is running.", out)
+        self.assertIn("1 done, 0 didn't finish, 0 waiting.", out)
+        # Tonight's finished task stays on the list until the next night starts.
+        state = self.api.state()
+        self.assertFalse(state["running"])
+        self.assertFalse(state["tasks"][0]["earlier"])
+        history = self.api.history("model")
+        self.assertEqual([task["title"] for task in history["shifts"][0]["tasks"]], ["Fix the login bug"])
+        code, out = self.cli("history", "--tasks")
+        self.assertIn("Fix the login bug", out)
+        # The next night moves it to History; unfinished work would stay.
+        time.sleep(0.01)
+        self.api.add_task("Add a logout button")
+        code, out = self.cli("run", "--once", "--branch-name", "sun")
+        self.assertEqual(code, 0, out)
+        listed = {task["title"]: task["earlier"] for task in self.api.state()["tasks"]}
+        self.assertEqual(listed, {"Fix the login bug": True, "Add a logout button": False})
+        code, out = self.cli("task", "list")
+        self.assertNotIn("Fix the login bug", out)
+        self.assertIn("1 finished on earlier nights", out)
+        self.assertIn("Fix the login bug", self.cli("task", "list", "--all")[1])
+        # Clear finished tidies the list straight away.
+        time.sleep(0.01)
+        self.assertEqual(self.cli("task", "clear")[0], 0)
+        self.assertTrue(all(task["earlier"] for task in self.api.state()["tasks"]))
+
+    def test_unfinished_tasks_stay_on_the_list(self):
+        from nightshift.database import Database
+        from nightshift.tasks import State
+        self.connect()
+        db = Database(self.home / "queue.sqlite3")
+        task = db.add("Broken task", str(self.repo), "main")
+        db.update(db.update(task, State.PLANNING), State.FAILED)
+        time.sleep(0.01)
+        self.cli("task", "clear")
+        self.assertFalse(self.api.state()["tasks"][0]["earlier"])
+
+    def test_stop_reaches_a_night_started_elsewhere(self):
+        import json as json_module
+        import signal
+        from nightshift.scheduler import NIGHT_FILE, current_night
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: sleeper.poll() is None and sleeper.kill())
+        (self.home / NIGHT_FILE).write_text(json_module.dumps(
+            {"pid": sleeper.pid, "started_at": "2026-12-09T21:00:00.000+00:00", "log": ""}))
+        self.assertEqual(current_night(self.home)["pid"], sleeper.pid)
+        state = self.api.state()
+        self.assertTrue(state["running"] and state["night_elsewhere"])
+        self.assertIn("already running", self.api.start_night("sat")["message"])
+        self.assertTrue(self.api.stop_night()["ok"])
+        self.assertEqual(sleeper.wait(10), -signal.SIGINT)
+        self.assertIsNone(current_night(self.home))
+        self.assertFalse(self.api.state()["running"])
+        from nightshift.errors import NightShiftError
+        from nightshift.scheduler import stop_night
+        with self.assertRaises(NightShiftError):
+            stop_night(self.home)

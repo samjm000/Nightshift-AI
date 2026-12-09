@@ -174,6 +174,11 @@ repository that carries its own `.agents` hooks, MCP servers or plugins. Leave
 }
 ```
 
+Antigravity accepts `unsandboxed` rules only for business and enterprise accounts. On other
+accounts it warns that they are ignored; that's expected and harmless, because
+`command(*)` already denies commands inside and outside its sandbox. Keep the rule:
+NightShift checks for it so the same settings are safe on business accounts too.
+
 For planning only, merge these Antigravity denials into `permissions.deny` in
 `~/.gemini/antigravity-cli/settings.json` for the account running NightShift.
 They also affect interactive Antigravity sessions under that account. NightShift
@@ -213,6 +218,13 @@ makes it. Tasks run one after another on the night's branch, each building on th
 A task that can't be finished commits nothing, so the night carries on with the next one;
 it only stops early for a problem every task would hit (signed out, the model server down,
 a missing tool) or after three failed tasks in a row.
+
+The list shows tonight's tasks and the ones waiting. When a new night starts, tasks that
+finished on earlier nights move to **History**, where each night lists its tasks with their
+results; nothing is deleted. Unfinished tasks stay on the list until you send them to the
+next night, the backlog, or write them off. **Clear finished** under the list (or
+`nightshift task clear`) tidies it straight away. `nightshift task list --all` shows
+everything, and `nightshift history --tasks` lists each night's tasks.
 
 ### Unclear tasks get a best guess
 
@@ -303,6 +315,23 @@ saying it is finished. Above the task list: the current architect, local model, 
 task, shift time, done and outstanding work, retries, the latest commit (linked to the
 draft pull request) and architect handovers. **Stop** ends the night safely: the current
 step is saved as interrupted and **Retry** carries on from it.
+
+## Run from the terminal
+
+Everything the window does has a command, and the window is optional: closing it frees
+about 300 MB, which helps on a 16 GB Mac running a local model. A night started from the
+terminal also shows up in the window, which can stop it.
+
+```sh
+nightshift ready                       # check everything a night needs
+nightshift run --overnight --detach    # start in the background and return
+nightshift status --watch              # what it's doing now; Ctrl+C leaves, the night keeps going
+nightshift stop --wait                 # stop safely; the current step can be retried
+```
+
+`--detach` writes the night's output to `~/.nightshift/logs/night-<date>.log`. Without it
+the run stays attached to the terminal, and Ctrl+C stops it the same safe way as
+`nightshift stop`.
 
 ## Run and recover
 

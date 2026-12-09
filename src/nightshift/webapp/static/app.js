@@ -341,7 +341,8 @@ let showWrittenOff = false;
 function renderTasks() {
   // Redrawing mid-drag would drop the row being dragged; the next refresh catches up.
   if (draggedTask) return;
-  const tasks = state.tasks.filter(task => !SHELVED.includes(task.status));
+  // Finished work from earlier nights lives in History; the list keeps tonight and what's waiting.
+  const tasks = state.tasks.filter(task => !SHELVED.includes(task.status) && !task.earlier);
   $("#taskCount").textContent = tasks.length ? String(tasks.length) : "";
   if (!state.selected || !state.tasks.some(t => t.id === selectedId)) selectedId = state.selected?.id || "";
   const stepDots = task => task.step_lights.length
@@ -376,12 +377,26 @@ function renderTasks() {
        Type one above, or drop a Markdown note anywhere.<br>
        ${state.project.connected ? "" : "Connect a project first, or try the demo in Setup."}</div>`;
   setHtml($("#tasklist"), "tasks", html);
+  renderEarlier(tasks);
   renderBacklog();
   // The colour key sits in its own panel under the list, once a night has started on it.
   const legend = $("#legend");
   legend.hidden = !tasks.some(task => !task.editable);
   setHtml(legend, "legend", `<span class="legend-title">Key</span>${Object.entries(state.lights).map(([key, label]) =>
     `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}`);
+}
+
+// A line under the list: how much finished work has moved to History, and a way to tidy the list now.
+function renderEarlier(listed) {
+  const earlier = state.tasks.filter(task => task.earlier).length;
+  const finished = listed.filter(task => task.status === "completed").length;
+  const panel = $("#earlier");
+  panel.hidden = !earlier && !finished;
+  setHtml(panel, "earlier", `${earlier
+      ? `<button data-show-history title="Every night's tasks, with their results">${earlier} done on earlier nights · History</button>`
+      : ""}<span class="grow"></span>${finished
+      ? `<button data-clear-finished title="Move finished tasks to History now instead of when the next night starts">Clear finished</button>`
+      : ""}`);
 }
 
 // Work kept for later, and (on request) work written off. Neither runs until sent back to the queue.
@@ -1057,7 +1072,10 @@ async function renderHistory() {
           <td>${s ? escapeHtml(s.model) : "—"}</td><td>${s ? escapeHtml(s.tasks) : "—"}</td>
           <td>${s ? pct(s.completion) : "—"}</td><td>${s ? escapeHtml(s.duration) : "—"}</td>
           <td><span class="badges">${s ? s.badges.map(b => `<span>${escapeHtml(b)}</span>`).join("") : ""}</span></td>
-          <td>${s ? `<button class="btn small" data-share="${shift.id}"><svg><use href="#i-share"/></svg>Share</button>` : ""}</td></tr>`;
+          <td>${s ? `<button class="btn small" data-share="${shift.id}"><svg><use href="#i-share"/></svg>Share</button>` : ""}</td></tr>${
+          shift.tasks.length ? `<tr class="shift-tasks"><td colspan="8"><details><summary>${shift.tasks.length} task${shift.tasks.length === 1 ? "" : "s"}</summary><ul>${
+            shift.tasks.map(task => `<li><span class="status ${escapeHtml(task.status)}">${escapeHtml(task.status.replace("_", " "))}</span>
+              ${escapeHtml(task.title)}${task.commit ? ` <code>${escapeHtml(task.commit)}</code>` : ""}</li>`).join("")}</ul></details></td></tr>` : ""}`;
       }).join("")}</table>`
     : `<div class="empty"><svg><use href="#i-chart"/></svg><strong>No shifts yet</strong>Each run is recorded here with its benchmark results.</div>`;
 }
@@ -1390,6 +1408,10 @@ function wire() {
       act(api({retry: "retry_task", backlog: "backlog_task", writeoff: "write_off_task"}[fate], fateId));
     }, true);
   }
+  $("#earlier").addEventListener("click", event => {
+    if (event.target.closest("[data-show-history]")) showTab("history");
+    else if (event.target.closest("[data-clear-finished]")) act(api("clear_finished"));
+  });
   $("#backlog").addEventListener("click", event => {
     if (event.target.closest("[data-toggle-off]")) { showWrittenOff = !showWrittenOff; renderBacklog(); return; }
     const row = event.target.closest(".task");

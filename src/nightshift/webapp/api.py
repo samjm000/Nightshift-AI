@@ -27,10 +27,12 @@ from .. import attachments
 from ..errors import NightShiftError
 from ..github_auth import DEVICE_URL, GitHubDeviceLogin, open_device_page, open_github_page, require_github_cli
 from ..launching import worker_command
+from .. import live
 from ..login import architect_login, open_login_terminal
 from ..process import own_group, redact
+from ..scheduler import current_night, stop_night as stop_recorded_night
 from .. import keepawake, morning
-from ..metrics import BADGES, offload, utilisation
+from ..metrics import BADGES, offload
 from ..reporting import LIGHTS, render_ledger, render_overnight, step_lights, task_light
 from ..tasks import ACTIVE, UNFINISHED, State
 
@@ -116,7 +118,12 @@ class Api:
                     if path.is_relative_to(projects) and len(path.relative_to(projects).parts) == 2 else "")
             name = "Demo project" if demo else slug or path.name
         tasks = self.db.list() if self.db.path.is_file() else []
+        cutoff = self.db.list_cutoff()
         pushing = config.execution.auto_push
+        night = None if self.process else current_night(self.home)
+        running = bool(self.run_started or night)
+        if not running:
+            self.stopping = False
         rows = [{
             "id": task.id, "title": redact(task.description.splitlines()[0]), "status": task.status.value,
             "branch": task.branch, "commit": (task.commit_sha or "")[:7],
@@ -124,13 +131,15 @@ class Api:
             "done": sum(bool(step.get("completed_at")) for step in task.report.get("steps", [])),
             "light": (light := task_light(task, pushing)), "light_label": LIGHTS[light],
             "editable": self.db.editable(task),
+            "earlier": task.earlier(cutoff),
             "attachments": len(task.report.get("attachments", [])),
             "step_lights": [{**step, "description": redact(step["description"]), "label": LIGHTS[step["light"]]}
                             for step in step_lights(task, pushing)],
         } for task in tasks]
         chosen = next((task for task in tasks if task.id == selected), None)
-        if chosen is None and tasks:
-            chosen = next((task for task in tasks if task.status in ACTIVE), None) or tasks[-1]
+        listed = [task for task in tasks if not task.earlier(cutoff)]
+        if chosen is None and listed:
+            chosen = next((task for task in listed if task.status in ACTIVE), None) or listed[-1]
         handover = self.handover_path()
         handover_info = None
         if handover and handover.is_file() and not handover.is_symlink():
@@ -152,7 +161,7 @@ class Api:
             "custom_frame": sys.platform.startswith("linux"),
             "retries": {"attempts": config.execution.max_attempts, "takeover": config.execution.architect_takeover,
                         "rotate": config.execution.rotate_writers},
-            "finale": None if self.process else self.finale(),
+            "finale": None if running else self.finale(),
             "publishing": ("pull-request" if config.execution.pull_request
                            else "push" if config.execution.auto_push else "off"),
             "tasks": rows,
@@ -165,49 +174,13 @@ class Api:
             "log": render_overnight(self.home, self.db.recent()) if tasks else "",
             "handover": handover_info,
             "busy": self.busy,
-            "running": bool(self.run_started),
+            "running": running,
+            "night_elsewhere": bool(night),
             "stopping": self.stopping,
             "last_run": self.last_run,
-            "dashboard": self.dashboard(tasks, config),
+            "dashboard": live.dashboard(tasks, config, running),
             "lights": LIGHTS,
             "keep_awake": keepawake.describe(),
-        }
-
-    def dashboard(self, tasks: list, config) -> dict:
-        """The live figures for tonight: who is working, on what, and how it's going."""
-        night = [task for task in tasks if task.report.get("branch")]
-        branch = next((task.report["branch"] for task in reversed(night)
-                       if task.status in ACTIVE), night[-1].report["branch"] if night else "")
-        tonight = [task for task in night if task.report.get("branch") == branch]
-        active = next((task for task in tonight if task.status in ACTIVE), None)
-        attempts = [attempt for task in tonight for attempt in task.report.get("attempts", [])]
-        attempted = {(task.id, attempt.get("step")) for task in tonight for attempt in task.report.get("attempts", [])}
-        commits = [commit for task in tonight for commit in task.report.get("commits", [])]
-        started = min((task.report["timeline"][0]["time"] for task in tonight if task.report.get("timeline")),
-                      default=None)
-        elapsed = None
-        if started and self.run_started:
-            elapsed = (datetime.now(UTC) - datetime.fromisoformat(started)).total_seconds()
-        pull_request = next((task.report.get("github", {}).get("pull_request") for task in reversed(tonight)
-                             if task.report.get("github", {}).get("pull_request")), "")
-        architect = (active or (tonight[-1] if tonight else None))
-        return {
-            "branch": branch,
-            "architect": ARCHITECT_LABELS.get(architect.architect, architect.architect) if architect and architect.architect
-            else ARCHITECT_LABELS.get(config.architect.preferred()[0], ""),
-            "model": config.executor.model if config.executor.provider == "aider" else "Mock",
-            "active": redact(active.description.splitlines()[0]) if active else "",
-            "elapsed_seconds": elapsed,
-            "completed": sum(task.status == State.COMPLETED for task in tonight),
-            "outstanding": sum(task.status not in {State.COMPLETED, State.BACKLOG, State.WRITTEN_OFF} for task in tasks
-                               if task.status in {State.PENDING, *ACTIVE} or task in tonight),
-            "retries": max(0, len(attempts) - len(attempted)),
-            "latest_commit": commits[-1][:7] if commits else "",
-            "handovers": sum(len(task.report.get("handovers", [])) for task in tonight),
-            "local_share": utilisation(tonight)["local_utilisation_percent"],
-            "pull_request": pull_request,
-            "github_problem": next((task.report["github"]["problem"] for task in reversed(tonight)
-                                    if task.report.get("github", {}).get("problem")), ""),
         }
 
     # ---- running CLI commands ---------------------------------------------------------
@@ -240,7 +213,13 @@ class Api:
         """Stop safely: the current step is marked interrupted, reports are written, and Retry resumes it."""
         process = self.process
         if process is None or process.poll() is not None:
-            return {"ok": False, "message": "Nothing is running."}
+            # A night started from the terminal: stop it through its recorded process.
+            try:
+                stop_recorded_night(self.home)
+            except NightShiftError as exc:
+                return {"ok": False, "message": "Nothing is running." if exc.kind == "configuration" else str(exc)}
+            self.stopping = True
+            return {"ok": True, "message": "Stopping after saving progress…"}
         self.stopping = True
         try:
             if sys.platform == "win32":
@@ -259,6 +238,8 @@ class Api:
             return {"ok": False, "message": str(exc)}
         if self.busy:
             return {"ok": False, "message": f"Wait for “{self.busy}” to finish."}
+        if current_night(self.home):
+            return {"ok": False, "message": "A night is already running (started from the terminal)."}
         args = ["run", "--once" if only_next else "--overnight"]
         if label:
             args += ["--branch-name", label]
@@ -629,8 +610,13 @@ class Api:
 
     # ---- history and sharing -------------------------------------------------------------
 
+    def clear_finished(self) -> dict:
+        """Tidy the list now instead of waiting for the next night: finished tasks move to History."""
+        return self.command(["task", "clear"], "Clearing finished tasks")
+
     def history(self, group: str = "model", kind: str = "") -> dict:
         shifts = self.db.shifts() if self.db.path.is_file() else []
+        tasks = {task.id: task for task in self.db.list()} if shifts else {}
         rows = []
         for shift in shifts:
             metrics = shift["metrics"]
@@ -639,6 +625,9 @@ class Api:
                 "status": shift["status"], "started": shift["started_at"],
                 "summary": morning.share_summary(shift) if metrics else None,
                 "branch": shift["branch"], "pull_request": shift["links"].get("pull_request", ""),
+                "tasks": [{"id": task.id, "title": redact(task.description.splitlines()[0]),
+                           "status": task.status.value, "commit": (task.commit_sha or "")[:7]}
+                          for task in (tasks.get(task_id) for task_id in shift["task_ids"]) if task],
             })
         return {"shifts": rows, "groups": sorted(morning.GROUPS),
                 "compare": morning.compare(shifts, group if group in morning.GROUPS else "model",
