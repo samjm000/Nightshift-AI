@@ -111,6 +111,8 @@ class NightPlan(unittest.TestCase):
         data = json.loads(planner.prompts[0][planner.prompts[0].index("\n{") + 1:])
         self.assertTrue(all(task["editable"] for task in data["tasks"]))
         self.assertIn("tonight_branch", data)
+        self.assertEqual(data["files"], ["README.md"])  # from tonight's starting commit
+        self.assertEqual(data["branches"], {data["tonight_branch"]: "not started"})
         # Reviewed tasks aren't planned again, so a second night doesn't ask.
         self.assertIsNone(nightplan.review(self.supervisor(ArchitectConnection("planner", planner))))
         section = nightplan.handover_section(self.db.list() , "")

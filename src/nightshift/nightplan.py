@@ -17,6 +17,8 @@ from .providers.contract import NIGHT_SCHEMA, build_night_prompt, parse_night_pl
 from .tasks import ACTIVE, State, Task
 
 MODES = ("auto", "off")
+ASSET_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".wav", ".ogg", ".mp3", ".flac",
+                  ".ttf", ".otf", ".woff", ".woff2", ".import", ".mp4", ".webm", ".psd", ".blend", ".glb", ".fbx"}
 ACTION_LABELS = {"keep": "Kept", "reword": "Reworded", "steps": "Split into steps",
                  "architect": "Given to the architect", "backlog": "Moved to the backlog"}
 
@@ -48,22 +50,57 @@ def track_record(db, model: str) -> dict:
     return {"recent_nights": nights, "recent_failures": struggled}
 
 
+def project_view(supervisor, branches: set[str]) -> tuple[list[str], dict, dict]:
+    """Files, the local model's limits and each branch's state, as of tonight's starting point
+    (not whatever the clone has checked out): the files and sizes the night will really work on."""
+    from .supervisor import shareable
+    config, git = supervisor.config, supervisor.git
+    repo = Path(config.project.repository)
+    project = config.project
+    source = (git.resolve_base(repo, project.source_ref) if project.source_ref
+              else git.base(repo, project.protected_branch))
+    start = git.tip(repo, supervisor.night_branch) or source
+    sizes = {}
+    for line in git.run(repo, "ls-tree", "-r", "-l", "--full-tree", start).splitlines():
+        meta, _, name = line.partition("\t")
+        parts = meta.split()
+        if len(parts) == 4 and parts[1] == "blob" and parts[3].isdigit() and shareable(name):
+            sizes[name] = int(parts[3])
+    limit = supervisor.executor.plan_limit_bytes()
+    local_model = {"model": config.executor.model}
+    if limit:
+        larger = sorted(((size, name) for name, size in sizes.items() if size >= max(4096, limit // 8)), reverse=True)
+        local_model.update(plan_files_limit_kb=limit // 1024,
+                           larger_files_kb={name: round(size / 1024) for size, name in larger[:40]})
+    state = {}
+    for branch in sorted(branches):
+        tip = git.tip(repo, branch)
+        if tip is None:
+            state[branch] = "not started"
+            continue
+        ahead = int(git.run(repo, "rev-list", "--count", f"{source}..{tip}").strip() or 0)
+        state[branch] = ("merged into the source branch" if not ahead
+                         else f"{ahead} commit{'s' if ahead != 1 else ''} not yet in the source branch")
+    # Code and text first: they're what plans name, and big projects have far more assets.
+    names = sorted(sizes, key=lambda name: (Path(name).suffix.lower() in ASSET_SUFFIXES, name))
+    return names, local_model, state
+
+
 def request_data(supervisor, pending: list[Task]) -> dict:
     config, db = supervisor.config, supervisor.db
-    root = Path(config.project.repository)
+    branches = {supervisor.night_branch, *(task.branch for task in db.list() if task.branch)}
     try:
-        from .supervisor import shareable
-        tracked = [name for name in supervisor.git.tracked(root) if shareable(name)]
-        local_model = supervisor.local_model(root, tracked)
+        tracked, local_model, branch_state = project_view(supervisor, branches)
     except (NightShiftError, OSError):
-        tracked, local_model = [], {}
+        tracked, local_model, branch_state = [], {"model": config.executor.model}, {}
     recent = [{"task": task.description.splitlines()[0][:160], "status": task.status.value,
                "branch": task.branch}
               for task in sorted(db.list(), key=lambda item: item.updated_at, reverse=True)
               if task.status not in {State.PENDING, *ACTIVE}][:20]
     return redact({
         "tonight_branch": supervisor.night_branch,
-        "local_model": local_model or {"model": config.executor.model},
+        "local_model": local_model,
+        "branches": branch_state,
         "track_record": track_record(db, config.executor.model),
         "tasks": [{
             "id": task.id,
@@ -76,7 +113,7 @@ def request_data(supervisor, pending: list[Task]) -> dict:
             "branch": task.report.get("branch") or supervisor.night_branch,
         } for task in pending],
         "recent_work": recent,
-        "files": tracked[:400],
+        "files": tracked[:1500],
     })
 
 
