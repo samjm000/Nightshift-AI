@@ -102,6 +102,22 @@ def recommendations(metrics: dict, settings: dict) -> list[str]:
     return tips or ["Nothing to change. Queue a larger batch tomorrow."]
 
 
+def token_rows(metrics: dict) -> list[str]:
+    """The architects' token spend, when their tools reported it: planning and review apart from
+    writing code, and each per accepted line, so you can see whether offloading saves tokens."""
+    spent = metrics.get("architect_tokens") or {}
+    if not spent.get("total"):
+        return ["| Architect tokens | unavailable |"]
+    count = lambda part: f"{part['total']:,}" if part else "0"
+    rows = [f"| Architect tokens: planning and review / writing code | {count(spent.get('planning'))} / "
+            f"{count(spent.get('writing'))} |"]
+    per_local, per_own = metrics.get("planning_tokens_per_local_line"), metrics.get("writing_tokens_per_architect_line")
+    if per_local or per_own:
+        rows.append(f"| Tokens per accepted line: planning per local line / writing per architect line | "
+                    f"{f'{per_local:,}' if per_local else '—'} / {f'{per_own:,}' if per_own else '—'} |")
+    return rows
+
+
 def render_summary(metrics: dict, settings: dict, hardware_info: dict, kind: str = "shift") -> str:
     tasks, subtasks = metrics["tasks"], metrics["subtasks"]
     cost = metrics.get("electricity_cost")
@@ -143,6 +159,7 @@ def render_summary(metrics: dict, settings: dict, hardware_info: dict, kind: str
                   f"| Done without correction | {show(metrics['without_correction_percent'], '%')} |",
                   f"| Architect handovers | {metrics['handovers']} |",
                   f"| Architect takeover attempts | {metrics.get('architect_takeovers', 0)} |",
+                  *token_rows(metrics),
                   f"| Local inference time | {duration(metrics['local_inference_seconds'])} |",
                   f"| Architect time | {duration(metrics['architect_seconds'])} |",
                   f"| Retry time | {duration(metrics['retry_seconds'])} |",

@@ -2,7 +2,7 @@
 from datetime import UTC, datetime
 
 from .config import ARCHITECT_LABELS
-from .metrics import utilisation
+from .metrics import architect_tokens, utilisation
 from .process import redact
 from .tasks import ACTIVE, State, Task
 
@@ -44,6 +44,7 @@ def dashboard(tasks: list[Task], config, running: bool) -> dict:
         "latest_commit": commits[-1][:7] if commits else "",
         "handovers": sum(len(task.report.get("handovers", [])) for task in tonight),
         "local_share": utilisation(tonight)["local_utilisation_percent"],
+        "architect_tokens": architect_tokens(tonight, utilisation(tonight))["premium_tokens"],
         "pull_request": pull_request,
         "github_problem": next((task.report["github"]["problem"] for task in reversed(tonight)
                                 if task.report.get("github", {}).get("problem")), ""),
@@ -79,6 +80,8 @@ def status_text(tasks: list[Task], config, night: dict | None, cutoff: str) -> s
     lines.append(", ".join(part for part in (tonight, f"{figures['waiting']} waiting") if part) + ".")
     if figures["local_share"] not in (None, "unavailable"):
         lines.append(f"Local model's share of the accepted code: {figures['local_share']}%")
+    if figures.get("architect_tokens"):
+        lines.append(f"Architect tokens so far: {figures['architect_tokens']:,}")
     if figures["latest_commit"] or figures["pull_request"]:
         lines.append(" · ".join(part for part in (
             f"latest commit {figures['latest_commit']}" if figures["latest_commit"] else "",

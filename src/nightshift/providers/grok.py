@@ -36,6 +36,7 @@ class GrokArchitect(Architect):
             raise NightShiftError("Grok Build returned no valid structured decision.", "protocol") from exc
 
     def complete(self, prompt: str, schema: dict, images: list[tuple[str, str]] = ()) -> object:
+        self.last_tokens = None
         with TemporaryDirectory(prefix="nightshift-grok-") as directory:
             cwd = Path(directory)
             if not self.checked:
@@ -56,6 +57,8 @@ class GrokArchitect(Architect):
             raise adapter_failure(result, "Grok Build")
         try:
             envelope = result_event(result.stdout, "type")
+            from ..tokens import from_envelope
+            self.last_tokens = from_envelope(envelope)
             if envelope.get("is_error") or envelope.get("subtype") != "success":
                 raise adapter_failure(result, "Grok Build")
             answer = envelope.get("structured_output") or envelope.get("result")

@@ -6,6 +6,9 @@ from ..providers.base import Plan
 
 
 class Executor(ABC):
+    # Tokens an architect editor's last attempt used, when the tool reports them; local models: None.
+    last_tokens: dict | None = None
+
     @abstractmethod
     def implement(self, plan: Plan, worktree: Path) -> Result:
         """Apply the plan to the designated worktree and return the process outcome."""

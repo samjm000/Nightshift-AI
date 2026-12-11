@@ -244,7 +244,6 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
         "architect_takeovers": len(takeovers),
         "rescued_by_architect": sum(1 for unit in done_units if unit["attempts"]
                                     and unit["attempts"][-1].get("by", "local") != "local"),
-        "premium_tokens": None,
         "without_correction_percent": percent(done_without_correction, len(done_units)),
         "tokens_generated": received or None,
         "tokens_per_second": round(received / token_seconds, 1) if token_seconds else None,
@@ -259,10 +258,31 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
         "resumed_after_handover": resumed_after_handover,
     }
     metrics.update(utilisation(tasks))
+    metrics.update(architect_tokens(tasks, metrics))
     metrics["offload_seconds"] = offload(tasks, started, finished)["seconds"]
     if benchmarking is None or getattr(benchmarking, "badges", True):
         metrics["badges"] = badges(metrics, pushing=pushing)
     return metrics
+
+
+def architect_tokens(tasks: list[Task], figures: dict) -> dict:
+    """What the architects spent, as their tools report it: planning and reviewing (including the
+    plans the local model followed) apart from writing code themselves. Set against the accepted
+    lines, it shows whether handing work to the local model costs fewer tokens than writing it."""
+    from .tokens import add
+    planning = add(*(call.get("tokens") for task in tasks for call in task.report.get("architect_calls", [])))
+    writing = add(*(attempt.get("architect_tokens") for task in tasks for attempt in task.report.get("attempts", [])))
+    total = add(planning, writing)
+    local_lines, architect_lines = figures.get("local_lines"), figures.get("architect_lines")
+    per = lambda count, lines: round(count["total"] / lines) if count and lines else None
+    return {
+        "premium_tokens": total["total"] if total else None,
+        "architect_tokens": {"planning": planning, "writing": writing, "total": total},
+        # Tokens the architect spent planning and reviewing for each line the local model wrote,
+        # and tokens it spent per line when it wrote the code itself.
+        "planning_tokens_per_local_line": per(planning, local_lines),
+        "writing_tokens_per_architect_line": per(writing, architect_lines),
+    }
 
 
 BADGES = {

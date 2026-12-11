@@ -122,6 +122,7 @@ class AntigravityArchitect(Architect):
             raise NightShiftError("Antigravity returned no valid structured decision.", "protocol") from exc
 
     def complete(self, prompt: str, schema: dict, images: list[tuple[str, str]] = ()) -> object:
+        self.last_tokens = None
         with TemporaryDirectory(prefix="nightshift-agy-") as directory:
             cwd = Path(directory)
             if not self.checked:
@@ -139,6 +140,8 @@ class AntigravityArchitect(Architect):
             raise adapter_failure(result, "Antigravity")
         try:
             envelope = result_event(result.stdout, "event")["result"]
+            from ..tokens import from_envelope
+            self.last_tokens = from_envelope(envelope)
             if envelope["status"] != "SUCCESS":
                 raise adapter_failure(result, "Antigravity")
             answer = envelope.get("structured_output") or envelope.get("response")

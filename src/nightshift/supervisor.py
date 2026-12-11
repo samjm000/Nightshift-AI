@@ -429,7 +429,10 @@ class Supervisor:
             if takeover:
                 editor = self.editor(writer)
                 editor.feedback = {**feedback, "originals": self.originals(root, plan, accepted_tree)}
+                editor.last_tokens = None
                 result = editor.implement(plan, root)
+                if editor.last_tokens:
+                    attempt["architect_tokens"] = editor.last_tokens
             else:
                 before_edit = self.plan_originals(root, plan, accepted_tree)
                 result = self.executor.implement(plan, root)
@@ -733,6 +736,7 @@ class Supervisor:
                         "corrective": request.feedback.get("outcome") in {"failed", "no_changes"}
                         and task.status == State.PLANNING,
                         "time": timestamp(),
+                        "tokens": getattr(connection.adapter, "last_tokens", None),
                     })
                     task = self.update(task, report=report)
                     return task, decision

@@ -44,6 +44,10 @@ class Decision:
 
 
 class Architect(ABC):
+    # Tokens the last call used, as the tool reported them ({"input", "cached", "output", "total"}),
+    # or None when it doesn't say.
+    last_tokens: dict | None = None
+
     @abstractmethod
     def decide(self, request: ArchitectRequest) -> Decision:
         """Plan, repair, or review a task using the supplied context."""

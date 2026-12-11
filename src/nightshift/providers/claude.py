@@ -40,6 +40,7 @@ class ClaudeArchitect(Architect):
             raise NightShiftError("Claude returned no valid structured decision.", "protocol") from exc
 
     def complete(self, prompt: str, schema: dict, images: list[tuple[str, str]] = ()) -> object:
+        self.last_tokens = None
         # The reply always streams: besides the result, the stream reports how much of the plan's
         # 5-hour and weekly limits are used. Pictures also need the streamed message format.
         streamed = [*(["--input-format", "stream-json"] if images else []),
@@ -69,6 +70,8 @@ class ClaudeArchitect(Architect):
             response = result_event(result.stdout, "type")
             if not isinstance(response, dict):
                 raise ValueError
+            from ..tokens import from_claude_usage
+            self.last_tokens = from_claude_usage(response.get("usage"))
             if response.get("is_error"):
                 raise adapter_failure(result, "Claude")
             return response["structured_output"]

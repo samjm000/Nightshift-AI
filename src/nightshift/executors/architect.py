@@ -8,6 +8,7 @@ whether the change is accepted.
 """
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -96,6 +97,8 @@ class ClaudeEditor(Executor):
             if error.blocks:
                 raise error
             return result
+        from ..tokens import from_claude
+        self.last_tokens = from_claude(result.stdout)
         try:
             response = json.loads(result.stdout)
             failed = not isinstance(response, dict) or response.get("is_error")
@@ -105,6 +108,25 @@ class ClaudeEditor(Executor):
             return Result(result.argv, 1, result.stdout, result.stderr or "Claude reported an error.",
                           False, result.duration_seconds)
         return result
+
+
+def codex_messages(stdout: str) -> str:
+    """What Codex said and which files it changed, from its --json events, as readable text."""
+    lines = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        item = event.get("item") if isinstance(event, dict) else None
+        if event.get("type") != "item.completed" or not isinstance(item, dict):
+            continue
+        if item.get("type") == "agent_message" and item.get("text"):
+            lines.append(str(item["text"]))
+        elif item.get("type") == "file_change":
+            changes = item.get("changes") or []
+            lines.append("Changed: " + ", ".join(str(change.get("path", "")) for change in changes if isinstance(change, dict)))
+    return "\n".join(lines) if lines else stdout
 
 
 class CodexEditor(Executor):
@@ -130,10 +152,13 @@ class CodexEditor(Executor):
                 "--config", f"sqlite_home={json.dumps(str(runtime))}",
                 "--config", f"log_dir={json.dumps(str(runtime))}",
                 *(value for feature in CODEX_DISABLED for value in ("--disable", feature)),
-                *self.settings.args, "-",
+                "--json", *self.settings.args, "-",
             ], worktree, self.settings.timeout_seconds,
                 input_text=with_files(takeover_prompt(plan, self.feedback), plan, worktree),
                 env={name: os.environ[name] for name in ("CODEX_HOME",) if name in os.environ})
+        from ..tokens import from_codex
+        self.last_tokens = from_codex(result.stdout)
+        result = replace(result, stdout=codex_messages(result.stdout))
         if not result.ok:
             error = adapter_failure(result, "Codex")
             if error.blocks:
