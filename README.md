@@ -32,7 +32,7 @@ Godot 4 game. This is the setup that works there:
 | Speed | about 8 to 10 tokens a second, so a night does a handful of tasks, each split into small steps |
 | Architects | Claude Code first, then Codex, then Antigravity; set reserves on the **Usage** tab so a night never uses up your plan |
 | Window | optional: start nights with `nightshift run --overnight --detach` and close the window to free about 300 MB |
-| Also tried | Qwen 3.5 9B (MLX 4-bit; the 8-bit version doesn't fit). On the same project it wrote 29% of the accepted code in a night, against Gemma's 57% and more |
+| Also tried | Qwen 3.5 9B (MLX 4-bit; the 8-bit version doesn't fit). On the same project it wrote 29% of the accepted code in a night, against Gemma's 57% to 84% |
 
 **What a night did, December 2026** (same Mac, Gemma 4 12B, a Godot game of about 500 files):
 
@@ -40,8 +40,8 @@ Godot 4 game. This is the setup that works there:
   companion arcs, a combat move set, walk-in doors, a dodge roll with perfect parry, and a
   distinct look for each area of the game. The local model wrote **57%** of the accepted code;
   every change passed the game's own tests.
-- **The next night: 82% so far** (the night was still running when this was written).
-  Reviewing the earlier nights showed the model kept breaking one 85 KB script, so it was
+- **The next night: 84%** (about 5,950 lines by the local model, 1,150 by the architects;
+  6 of 10 tasks, 29 of 42 steps). Reviewing the earlier nights showed the model kept breaking one 85 KB script, so it was
   split into focused files, and NightShift now tells the model how each file is indented and
   repairs indentation it gets wrong. Same laptop, same model.
 
