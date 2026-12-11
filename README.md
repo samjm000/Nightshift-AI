@@ -2,16 +2,52 @@
 
 **Your computer works while you sleep.** A Doctors that Code project, free and open source.
 
+> **Beta (v0.2.0).** Built and tested on a 16 GB Apple M6 Mac. Feedback and issue reports are
+> very welcome.
+
 NightShift AI queues software development tasks, asks a premium architect (Claude Code,
 OpenAI Codex or Google Antigravity, through your own subscription) for a bounded plan,
 has a local model in LM Studio or Ollama write the code in a Git worktree, validates
 every change, and writes a morning report with benchmark results. It runs on Apple
-Silicon Macs and Windows 11, one task at a time. Each reviewed step is committed to one
+Silicon Macs, one task at a time; Windows 11 builds are included but this beta hasn't been
+tested on Windows yet. Each reviewed step is committed to one
 overnight branch, `nightshift/<date>`, pushed to GitHub straight away, and collected in
 one draft pull request. Nothing is ever merged automatically.
 
 It answers three questions: what did my computer accomplish while I slept, how reliably
 did it accomplish it, and which model and hardware combination works best for my work?
+
+It adapts as it goes. Before a night, the architect fits each task to your local model; after
+it, NightShift reviews what kept going wrong and suggests what would stop it.
+
+## Built for a 16 GB Apple M6 Mac
+
+NightShift was developed overnight, night after night, on a 16 GB Apple M6 Mac, building a
+Godot 4 game. This is the setup that works there:
+
+| | |
+|---|---|
+| Local model | **Gemma 4 12B** in LM Studio, 5-bit (about 8.3 GB loaded) |
+| Context window | **64K**. 128K leaves too little memory on 16 GB and makes long prompts slow; set it when loading (`lms load google/gemma-4-12b --context-length 65536`), as LM Studio can reload a model at its default |
+| Speed | about 8 to 10 tokens a second, so a night does a handful of tasks, each split into small steps |
+| Architects | Claude Code first, then Codex, then Antigravity; set reserves on the **Usage** tab so a night never uses up your plan |
+| Window | optional: start nights with `nightshift run --overnight --detach` and close the window to free about 300 MB |
+| Also tried | Qwen 3.5 9B (MLX 4-bit; the 8-bit version doesn't fit). On the same project it wrote 29% of the accepted code in a night, against Gemma's 57% and more |
+
+**What a night did, December 2026** (same Mac, Gemma 4 12B, a Godot game of about 500 files):
+
+- **Overnight 9 to 10 December, 12 hours:** 29 of 30 planned steps done: story scenes, two
+  companion arcs, a combat move set, walk-in doors, a dodge roll with perfect parry, and a
+  distinct look for each area of the game. The local model wrote **57%** of the accepted code;
+  every change passed the game's own tests.
+- **The next night: 82% so far** (the night was still running when this was written).
+  Reviewing the earlier nights showed the model kept breaking one 85 KB script, so it was
+  split into focused files, and NightShift now tells the model how each file is indented and
+  repairs indentation it gets wrong. Same laptop, same model.
+
+The share is measured on accepted code only: lines changed by attempts that passed the
+project's checks, credited to whoever wrote them. Everything else the model tried and threw
+away doesn't count.
 
 ## Install
 
