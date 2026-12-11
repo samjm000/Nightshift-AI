@@ -169,6 +169,8 @@ function render() {
   if (document.activeElement !== $("#attempts")) $("#attempts").value = s.retries.attempts;
   if (document.activeElement !== $("#takeover")) $("#takeover").value = s.retries.takeover;
   $("#rotateWriters").checked = Boolean(s.retries.rotate);
+  $("#nightPlan").checked = s.retries.night_plan !== "off";
+  $("#nightReview").checked = s.retries.night_review !== "off";
   $("#connectBtn").textContent = s.project.connected && !s.demo ? "Change project" : "Connect GitHub";
   $("#modelName").textContent = s.local.model ? s.local.model.split("/").pop() : (s.demo ? "Demo coder" : "Set up coder");
   $("#modelChip").title = s.local.model ? `Local model: ${s.local.model}` : "Local model";
@@ -341,7 +343,8 @@ let showWrittenOff = false;
 function renderTasks() {
   // Redrawing mid-drag would drop the row being dragged; the next refresh catches up.
   if (draggedTask) return;
-  const tasks = state.tasks.filter(task => !SHELVED.includes(task.status));
+  // Finished work from earlier nights lives in History; the list keeps tonight and what's waiting.
+  const tasks = state.tasks.filter(task => !SHELVED.includes(task.status) && !task.earlier);
   $("#taskCount").textContent = tasks.length ? String(tasks.length) : "";
   if (!state.selected || !state.tasks.some(t => t.id === selectedId)) selectedId = state.selected?.id || "";
   const stepDots = task => task.step_lights.length
@@ -376,12 +379,26 @@ function renderTasks() {
        Type one above, or drop a Markdown note anywhere.<br>
        ${state.project.connected ? "" : "Connect a project first, or try the demo in Setup."}</div>`;
   setHtml($("#tasklist"), "tasks", html);
+  renderEarlier(tasks);
   renderBacklog();
   // The colour key sits in its own panel under the list, once a night has started on it.
   const legend = $("#legend");
   legend.hidden = !tasks.some(task => !task.editable);
   setHtml(legend, "legend", `<span class="legend-title">Key</span>${Object.entries(state.lights).map(([key, label]) =>
     `<span class="light ${key}">${escapeHtml(label)}</span>`).join("")}`);
+}
+
+// A line under the list: how much finished work has moved to History, and a way to tidy the list now.
+function renderEarlier(listed) {
+  const earlier = state.tasks.filter(task => task.earlier).length;
+  const finished = listed.filter(task => task.status === "completed").length;
+  const panel = $("#earlier");
+  panel.hidden = !earlier && !finished;
+  setHtml(panel, "earlier", `${earlier
+      ? `<button data-show-history title="Every night's tasks, with their results">${earlier} done on earlier nights · History</button>`
+      : ""}<span class="grow"></span>${finished
+      ? `<button data-clear-finished title="Move finished tasks to History now instead of when the next night starts">Clear finished</button>`
+      : ""}`);
 }
 
 // Work kept for later, and (on request) work written off. Neither runs until sent back to the queue.
@@ -453,7 +470,29 @@ function renderLedger() {
   setHtml($("#ledger"), "ledger", html);
 }
 
+const KIND_NAMES = {project: "Fix in the project", setting: "Change a setting", nightshift: "For NightShift"};
+
+function renderReview() {
+  const review = state.review;
+  const card = $("#reviewCard");
+  card.hidden = !review || !review.findings.length;
+  if (card.hidden) return;
+  setHtml(card, "review", `<div class="review-head"><svg><use href="#i-sunrise"/></svg><div><h3>What kept going wrong</h3>
+      <p>${escapeHtml(review.summary)} <span class="faint">Reviewed by ${escapeHtml(review.architect)}.</span></p></div></div>
+    ${review.findings.map((finding, index) => `<div class="finding ${finding.kind}">
+      <div class="finding-top"><span class="kind">${KIND_NAMES[finding.kind]}</span>
+        ${finding.attempts ? `<span class="cost">${finding.attempts} attempts tonight</span>` : ""}
+        ${finding.recurring ? `<span class="cost recurring">also on ${finding.recurring} earlier night${finding.recurring === 1 ? "" : "s"}</span>` : ""}
+        <span class="confidence">${escapeHtml(finding.confidence)} confidence</span></div>
+      <div class="problem">${escapeHtml(finding.problem)}</div>
+      <div class="suggestion">${escapeHtml(finding.suggestion)}</div>
+      ${finding.task ? `<button class="btn small" data-review-add="${index + 1}" title="${escapeHtml(finding.task)}"><svg><use href="#i-plus"/></svg>Add as task</button>` : ""}
+      ${finding.kind === "nightshift" ? `<button class="btn small" data-review-report="${index + 1}">Copy report</button>` : ""}
+    </div>`).join("")}`);
+}
+
 function renderHandover() {
+  renderReview();
   const handover = state.handover;
   const html = handover
     ? markdown(handover.content, {metaPrefixes: ["Branch:", "Started:", "Finished:", "Result:", "Still queued:", "GitHub:"]})
@@ -615,6 +654,7 @@ async function refresh() {
 
 function showTab(name) {
   if (name === "history") renderHistory();
+  if (name === "usage") renderUsage();
   $$(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === name));
   $$(".pane").forEach(pane => pane.classList.toggle("active", pane.id === `pane-${name}`));
   if (name === "handover") { $("#handoverNew").hidden = true; overDismissed = true; renderPill(); }
@@ -1057,9 +1097,92 @@ async function renderHistory() {
           <td>${s ? escapeHtml(s.model) : "—"}</td><td>${s ? escapeHtml(s.tasks) : "—"}</td>
           <td>${s ? pct(s.completion) : "—"}</td><td>${s ? escapeHtml(s.duration) : "—"}</td>
           <td><span class="badges">${s ? s.badges.map(b => `<span>${escapeHtml(b)}</span>`).join("") : ""}</span></td>
-          <td>${s ? `<button class="btn small" data-share="${shift.id}"><svg><use href="#i-share"/></svg>Share</button>` : ""}</td></tr>`;
+          <td>${s ? `<button class="btn small" data-share="${shift.id}"><svg><use href="#i-share"/></svg>Share</button>` : ""}</td></tr>${
+          shift.tasks.length ? `<tr class="shift-tasks"><td colspan="8"><details><summary>${shift.tasks.length} task${shift.tasks.length === 1 ? "" : "s"}</summary><ul>${
+            shift.tasks.map(task => `<li><span class="status ${escapeHtml(task.status)}">${escapeHtml(task.status.replace("_", " "))}</span>
+              ${escapeHtml(task.title)}${task.commit ? ` <code>${escapeHtml(task.commit)}</code>` : ""}</li>`).join("")}</ul></details></td></tr>` : ""}`;
       }).join("")}</table>`
     : `<div class="empty"><svg><use href="#i-chart"/></svg><strong>No shifts yet</strong>Each run is recorded here with its benchmark results.</div>`;
+}
+
+/* ---------- plan usage ---------- */
+
+const WINDOW_NAMES = {five_hour: "5-hour", weekly: "Weekly"};
+let usageRows = [];
+
+function gaugePoint(fraction, radius) {
+  const angle = Math.PI * (1 - Math.min(Math.max(fraction, 0), 1));
+  return [100 + radius * Math.cos(angle), 100 - radius * Math.sin(angle)];
+}
+
+function gaugeArc(from, to, radius) {
+  if (to - from < 0.001) return "";
+  const [x1, y1] = gaugePoint(from, radius), [x2, y2] = gaugePoint(to, radius);
+  return `M${x1.toFixed(2)} ${y1.toFixed(2)} A${radius} ${radius} 0 0 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+}
+
+function untilText(epochSeconds) {
+  const minutes = Math.round((epochSeconds * 1000 - Date.now()) / 60000);
+  if (minutes <= 0) return "now";
+  if (minutes < 60) return `in ${minutes} min`;
+  if (minutes < 48 * 60) return `in ${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  return `in ${Math.round(minutes / 1440)} days`;
+}
+
+function agoText(epochSeconds) {
+  const minutes = Math.round((Date.now() - epochSeconds * 1000) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min ago`;
+}
+
+function gauge(row, key) {
+  const values = row.windows[key];
+  const reserve = row.reserve[key];
+  const used = values ? Math.min(Math.max(values.used, 0), 100) : 0;
+  const limit = 1 - reserve / 100;
+  const tone = !values ? "" : used / 100 >= limit ? "bad" : used / 100 >= limit - 0.15 ? "warn" : "ok";
+  const angle = -90 + 180 * used / 100;
+  const resets = values?.resets_at
+    ? `resets ${new Date(values.resets_at * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"})} (${untilText(values.resets_at)})`
+    : values?.reset ? "reset since the last reading" : "";
+  return `<div class="gauge${values ? "" : " empty"}">
+    <svg viewBox="0 0 200 112" aria-hidden="true">
+      <path class="track" d="${gaugeArc(0, 1, 80)}" fill="none" stroke-width="14"/>
+      <path class="reserve" d="${gaugeArc(limit, 1, 80)}" fill="none" stroke-width="14"/>
+      ${values ? `<path class="used ${tone}" d="${gaugeArc(0, used / 100, 80)}" fill="none" stroke-width="14"/>` : ""}
+      ${values ? `<line class="needle" x1="100" y1="100" x2="100" y2="34" style="transform: rotate(${angle}deg)"/>` : ""}
+      <circle class="hub" cx="100" cy="100" r="5"/>
+    </svg>
+    <div class="value">${values ? `${Math.round(used)}%` : "—"}</div>
+    <div class="label">${WINDOW_NAMES[key]} limit used</div>
+    <div class="resets">${escapeHtml(resets)}</div>
+    <label class="reserve-control" title="Share of this limit NightShift leaves for you">Reserve
+      <input type="range" min="0" max="90" step="5" value="${reserve}" data-reserve="${row.key}" data-window="${key}">
+      <span>${reserve}%</span></label>
+  </div>`;
+}
+
+function renderUsageRows() {
+  const html = usageRows.length ? usageRows.map(row => `
+    <div class="usage-card${row.at_reserve ? " at-reserve" : ""}">
+      <h3>${escapeHtml(row.label)}${row.plan ? `<span class="plan">${escapeHtml(row.plan)} plan</span>` : ""}</h3>
+      ${row.reported ? `
+        <div class="read">${row.fetched_at ? `Read ${agoText(row.fetched_at)}` : "Not read yet: press Refresh."}</div>
+        <div class="gauges">${gauge(row, "five_hour")}${gauge(row, "weekly")}</div>
+        ${row.at_reserve ? `<div class="warning">At your reserve: ${escapeHtml(row.at_reserve)}. Tonight its work goes to the next architect.</div>` : ""}`
+      : `<div class="silent">${escapeHtml(row.label)} doesn't report its limits, so NightShift can't keep a reserve for it.</div>`}
+    </div>`).join("")
+    : `<div class="empty"><svg><use href="#i-gauge"/></svg><strong>No architects yet</strong>Choose them in Setup.</div>`;
+  setHtml($("#usage"), "usage", html);
+}
+
+async function renderUsage(refreshNow = false) {
+  if (refreshNow) say("Asking Claude and Codex…");
+  const data = await api("usage", refreshNow);
+  usageRows = data.rows;
+  renderUsageRows();
+  if (refreshNow) say(data.message || "Usage updated.", data.ok === false);
 }
 
 const SHARE_FIELDS = [
@@ -1257,6 +1380,19 @@ function wire() {
   $("#attempts").addEventListener("change", saveRetries);
   $("#takeover").addEventListener("change", saveRetries);
   $("#rotateWriters").addEventListener("change", event => act(api("set_rotation", event.target.checked)));
+  $("#nightPlan").addEventListener("change", event => act(api("set_night_plan", event.target.checked)));
+  $("#nightReview").addEventListener("change", event => act(api("set_night_review", event.target.checked)));
+  $("#reviewCard").addEventListener("click", async event => {
+    const add = event.target.closest("[data-review-add]");
+    const copy = event.target.closest("[data-review-report]");
+    if (add) act(api("add_review_task", Number(add.dataset.reviewAdd)));
+    if (copy) {
+      const result = await api("review_report", Number(copy.dataset.reviewReport));
+      if (!result.ok) { say(result.message, true); return; }
+      try { await navigator.clipboard.writeText(result.report); say("Report copied. Read it, then paste it where NightShift's developers collect issues."); }
+      catch { say("Couldn't copy the report.", true); }
+    }
+  });
   document.addEventListener("click", event => {
     const link = event.target.closest("a[data-url]");
     if (link) { event.preventDefault(); api("open_link", link.dataset.url); }
@@ -1390,6 +1526,10 @@ function wire() {
       act(api({retry: "retry_task", backlog: "backlog_task", writeoff: "write_off_task"}[fate], fateId));
     }, true);
   }
+  $("#earlier").addEventListener("click", event => {
+    if (event.target.closest("[data-show-history]")) showTab("history");
+    else if (event.target.closest("[data-clear-finished]")) act(api("clear_finished"));
+  });
   $("#backlog").addEventListener("click", event => {
     if (event.target.closest("[data-toggle-off]")) { showWrittenOff = !showWrittenOff; renderBacklog(); return; }
     const row = event.target.closest(".task");
@@ -1417,6 +1557,20 @@ function wire() {
   $("#findBtn").addEventListener("click", () => act(api("find_model"), {onOk: result => {
     if (result.endpoint) { $("#endpoint").value = result.endpoint; }
   }}));
+  $("#usageRefreshBtn").addEventListener("click", async event => {
+    event.currentTarget.disabled = true;
+    try { await renderUsage(true); } finally { $("#usageRefreshBtn").disabled = false; }
+  });
+  $("#usage").addEventListener("input", event => {
+    const slider = event.target.closest("[data-reserve]");
+    if (slider) slider.nextElementSibling.textContent = `${slider.value}%`;
+  });
+  $("#usage").addEventListener("change", event => {
+    const slider = event.target.closest("[data-reserve]");
+    if (!slider) return;
+    act(api("set_reserve", slider.dataset.reserve, slider.dataset.window, Number(slider.value)),
+        {onOk: () => renderUsage()});
+  });
   $("#compareBy").addEventListener("change", renderHistory);
   $("#compareKind").addEventListener("change", renderHistory);
   $("#exportCsvBtn").addEventListener("click", () => act(api("export_history", "csv")));

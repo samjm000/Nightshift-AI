@@ -48,9 +48,17 @@ class Architect(ABC):
     def decide(self, request: ArchitectRequest) -> Decision:
         """Plan, repair, or review a task using the supplied context."""
 
+    def complete(self, prompt: str, schema: dict, images: list[tuple[str, str]] = ()) -> object:
+        """Answer one prompt with a JSON object matching schema, in the same locked-down session
+        decide uses. Architects that can't take free-form requests say so."""
+        from ..errors import NightShiftError
+        raise NightShiftError(f"{type(self).__name__} can't take planning requests.", "dependency")
+
 
 @dataclass(frozen=True)
 class ArchitectConnection:
     name: str
     adapter: Architect
     remaining_percent: Callable[[], float | None] | None = None
+    # Returns why the architect's plan should be left alone now (its reserve is reached), or ''.
+    reserve_reached: Callable[[], str] | None = None

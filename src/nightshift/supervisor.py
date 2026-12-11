@@ -8,7 +8,7 @@ from time import monotonic
 from .briefs import night_branch
 from .config import Config
 from .database import Database, timestamp
-from . import attachments
+from . import attachments, indentation, usage
 from .errors import NightShiftError
 from .executors.aider import AiderExecutor
 from .executors.architect import editor_for
@@ -52,10 +52,15 @@ class Supervisor:
         elif architect is not None:
             connections = [ArchitectConnection(config.architect.provider, architect)]
         else:
-            connections = [
-                ArchitectConnection(name, architect_for(name, config.architect, self.runner, home))
-                for name in config.architect.preferred()
-            ]
+            connections = []
+            for name in config.architect.preferred():
+                adapter = architect_for(name, config.architect, self.runner, home)
+                if hasattr(adapter, "on_usage"):
+                    # Claude reports its plan limits on every call: keep the latest reading.
+                    adapter.on_usage = lambda snapshot, name=name: usage.record(home, name, snapshot, "call")
+                connections.append(ArchitectConnection(
+                    name, adapter, reserve_reached=usage.guard(
+                        home, config, name, self.runner, config.architect.for_provider(name).executable)))
         self.architects = {connection.name: connection for connection in connections}
         if not connections or len(self.architects) != len(connections) or any(not name for name in self.architects):
             raise ValueError("Provide at least one architect with a unique name.")
@@ -113,10 +118,13 @@ class Supervisor:
 
     def run(self, limit: int) -> list[Task]:
         self.recover()
+        self.refresh_source()
         completed = []
         pending = self.db.list(State.PENDING)
-        # A requeued task resumes the night it belongs to unless this run names a branch.
-        if pending and not self.named_branch and (branch := pending[0].report.get("branch")):
+        # A requeued task resumes the night it belongs to unless this run names a branch, or that
+        # night's work has already been merged: then it joins tonight's branch, which has it.
+        if (pending and not self.named_branch and (branch := pending[0].report.get("branch"))
+                and not self.merged(pending[0])):
             self.night_branch = branch
         ran = set()
         while len(completed) < limit:
@@ -129,6 +137,8 @@ class Supervisor:
             except NightShiftError:
                 break
             ran.add(task.id)
+            if self.merged(task):
+                task = self.rehome(task)
             completed.append(self.run_task(task))
             if self.stops_night(completed):
                 break
@@ -218,6 +228,53 @@ class Supervisor:
             attempts[-1]["finished_at"] = timestamp()
         return self.update(task, state if state != task.status else None, report=redact(report))
 
+    def refresh_source(self) -> None:
+        """Start from GitHub's latest: a pull request merged since the last night is then part of
+        tonight's starting point, and tasks from its branch move to tonight's. Offline, the night
+        starts from what it last saw."""
+        project = self.config.project
+        if not project.repository or not (project.source_ref or "").startswith("refs/remotes/origin/"):
+            return
+        try:
+            Git(self.runner, self.home).fetch_origin(Path(project.repository))
+        except NightShiftError as exc:
+            self.fetch_problem = str(exc)
+
+    def merged(self, task: Task) -> bool:
+        """The task belongs to an earlier night's branch whose work is all in the source branch now
+        (its pull request was merged, or the branch was deleted afterwards). A branch that still has
+        unmerged commits keeps its tasks, since they build on those commits."""
+        branch = task.report.get("branch")
+        if not branch or branch == self.night_branch or task.checkpoint or task.status != State.PENDING:
+            return False
+        repo = Path(task.repository)
+        try:
+            source = (self.git.resolve_base(repo, task.base_ref) if task.base_ref
+                      else self.git.base(repo, task.protected_branch))
+            tip = self.git.tip(repo, branch)
+            return tip is None or self.git.is_ancestor(repo, tip, source)
+        except NightShiftError:
+            return False
+
+    def rehome(self, task: Task) -> Task:
+        """Move a task off a merged branch onto tonight's: its finished steps are in tonight's
+        starting point already, so it carries on from its next step in a fresh worktree."""
+        old = task.report["branch"]
+        if task.worktree:
+            try:
+                self.git.run(Path(task.repository), "worktree", "remove", "--force", task.worktree)
+            except NightShiftError:
+                pass
+        report = task.report
+        report["branch"] = self.night_branch
+        report["rebase_steps"] = True
+        report["moved_branch"] = [*report.get("moved_branch", []),
+                                  {"from": old, "to": self.night_branch, "time": timestamp()}]
+        note = (f"Its earlier branch {old} has been merged, so it now continues on tonight's branch "
+                f"{self.night_branch}, which already has its finished steps.")
+        report["requeued"] = f"{report.get('requeued', '')} {note}".strip()
+        return self.update(task, worktree=None, base_commit=None, report=redact(report))
+
     def execute(self, task: Task) -> Task:
         root = self.worktree_path(task)
         root.parent.mkdir(parents=True, exist_ok=True)
@@ -231,6 +288,11 @@ class Supervisor:
                 else self.git.base(repo, task.protected_branch))
             report = task.report
             report["branch"] = branch
+            if report.pop("rebase_steps", False):
+                # Moved from a merged branch: its finished steps now stand on tonight's base.
+                completed = [step for step in report.get("steps", []) if step.get("completed_at")]
+                if completed:
+                    completed[-1]["tree"] = self.git.run(repo, "rev-parse", f"{base}^{{tree}}").strip()
             task = self.update(task, worktree=str(root), base_commit=base, report=report)
         if not root.exists():
             self.git.create(task, root)
@@ -281,6 +343,10 @@ class Supervisor:
         if note := task.report.get("requeued"):
             feedback["requeued"] = note
         local_limit = self.config.execution.max_attempts
+        if task.report.get("local_attempts") == 0 and self.config.execution.architect_takeover:
+            # The night plan judged this task beyond the local model: the architect writes it
+            # (when takeovers are off, the local model still gets its attempts).
+            local_limit = 0
         takeovers = self.config.execution.architect_takeover
         limit = local_limit + takeovers
         # Local attempts in a row that changed nothing or ran out of time: another would likely do the same.
@@ -365,7 +431,11 @@ class Supervisor:
                 editor.feedback = {**feedback, "originals": self.originals(root, plan, accepted_tree)}
                 result = editor.implement(plan, root)
             else:
+                before_edit = self.plan_originals(root, plan, accepted_tree)
                 result = self.executor.implement(plan, root)
+                # Small models write spaces into tab-indented files, which then don't parse.
+                if repaired := indentation.repair_files(root, before_edit):
+                    attempt["indentation_repaired"] = repaired
             attempt["executor"] = asdict(result)
             # Count before redaction, which masks the "Tokens: …" lines.
             if not takeover and any(executor_tokens(result.stdout)):
@@ -399,6 +469,18 @@ class Supervisor:
             if attempt_number < limit:
                 task = self.update(task, State.PLANNING)
         raise NightShiftError("Attempt limit exhausted; inspect the attempt results.", "attempt_limit")
+
+    def plan_originals(self, root: Path, plan: Plan, accepted_tree: str) -> dict[str, str]:
+        """The plan's files as the attempt finds them, for the indentation repair."""
+        found = {}
+        for name in plan.files:
+            path = root / name
+            try:
+                if path.is_file() and not path.is_symlink() and path.stat().st_size <= 2_000_000:
+                    found[name] = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+        return found
 
     def originals(self, root: Path, plan: Plan, accepted_tree: str) -> dict[str, str]:
         """The plan's files as they were before this step's attempts, where those attempts changed
@@ -620,9 +702,16 @@ class Supervisor:
                 remaining = None
             if remaining is not None and not 0 <= remaining <= 100:
                 remaining = None
+            try:
+                reserved = connection.reserve_reached() if connection.reserve_reached else ""
+            except (NightShiftError, OSError):
+                reserved = ""
             if remaining is not None and 0 <= remaining < 5:
                 reason = "low_quota"
                 failure = NightShiftError(f"{connection.name} has less than 5% remaining.", "rate_limit")
+            elif reserved:
+                reason = "reserve"
+                failure = NightShiftError(f"{connection.name}: {reserved}.", "rate_limit")
             else:
                 started = monotonic()
                 try:
@@ -736,8 +825,11 @@ class Supervisor:
                 sizes.append((path.stat().st_size, name))
         sizes.sort(reverse=True)
         larger = {name: round(size / 1024) for size, name in sizes[:40] if size >= max(4096, limit // 8)}
-        return {"model": self.config.executor.model, "plan_files_limit_kb": limit // 1024,
-                "larger_files_kb": larger}
+        model = {"model": self.config.executor.model, "plan_files_limit_kb": limit // 1024,
+                 "larger_files_kb": larger}
+        if styles := indentation.by_extension(root, tracked):
+            model["indentation"] = styles
+        return model
 
     @staticmethod
     def feedback(attempt: dict) -> dict:

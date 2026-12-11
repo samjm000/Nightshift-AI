@@ -115,18 +115,25 @@ class AntigravityArchitect(Architect):
         return self._edit_version_ok
 
     def decide(self, request: ArchitectRequest) -> Decision:
+        output = self.complete(build_prompt(request), SCHEMA)
+        try:
+            return parse_decision(output)
+        except (TypeError, ValueError) as exc:
+            raise NightShiftError("Antigravity returned no valid structured decision.", "protocol") from exc
+
+    def complete(self, prompt: str, schema: dict, images: list[tuple[str, str]] = ()) -> object:
         with TemporaryDirectory(prefix="nightshift-agy-") as directory:
             cwd = Path(directory)
             if not self.checked:
                 self.check(cwd)
             self.check_permissions()
-            message = {"event": "user", "message": {"content": build_prompt(request)}}
+            message = {"event": "user", "message": {"content": prompt}}
             keyring_env = {key: os.environ[key] for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
                            if key in os.environ}
             result = self.runner.run([
                 self.settings.executable, "--mode", "plan", "--sandbox",
                 "--input-format", "stream-json", "--output-format", "stream-json",
-                "--json-schema", json.dumps(SCHEMA), *self.settings.args,
+                "--json-schema", json.dumps(schema), *self.settings.args,
             ], cwd, self.settings.timeout_seconds, input_text=json.dumps(message) + "\n", env=keyring_env)
         if not result.ok:
             raise adapter_failure(result, "Antigravity")
@@ -134,6 +141,7 @@ class AntigravityArchitect(Architect):
             envelope = result_event(result.stdout, "event")["result"]
             if envelope["status"] != "SUCCESS":
                 raise adapter_failure(result, "Antigravity")
-            return parse_decision(envelope.get("structured_output") or envelope.get("response"))
+            answer = envelope.get("structured_output") or envelope.get("response")
+            return json.loads(answer) if isinstance(answer, str) else answer
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise NightShiftError("Antigravity returned no valid structured decision.", "protocol") from exc
+            raise NightShiftError("Antigravity returned no valid structured answer.", "protocol") from exc

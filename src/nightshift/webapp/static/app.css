@@ -471,6 +471,18 @@ textarea.field.area { height: auto; padding: 8px 11px; resize: vertical; line-he
 .backlog-panel .backlog-head button { font: 11px var(--sans); text-transform: none; letter-spacing: 0; background: none; border: 0;
   color: var(--muted); cursor: pointer; }
 .backlog-panel .task { height: 34px; }
+.earlier-panel { display: flex; align-items: center; gap: 8px; margin: 0 10px 8px; padding: 0 6px; flex-shrink: 0; }
+.earlier-panel[hidden] { display: none; }
+.earlier-panel .grow { flex: 1; }
+.earlier-panel button { font: 11px var(--sans); background: none; border: 0; padding: 4px 2px; color: var(--faint); cursor: pointer; }
+.earlier-panel button:hover { color: var(--text); text-decoration: underline; }
+#shifts tr.shift-tasks td { padding-top: 0; }
+#shifts tr.shift-tasks summary { cursor: pointer; color: var(--faint); font-size: 12px; }
+#shifts tr.shift-tasks ul { margin: 6px 0 4px; padding-left: 4px; list-style: none; font-size: 12px; }
+#shifts tr.shift-tasks li { padding: 2px 0; }
+#shifts tr.shift-tasks .status { display: inline-block; min-width: 86px; color: var(--faint); }
+#shifts tr.shift-tasks .status.completed { color: var(--ok, #4caf7a); }
+#shifts tr.shift-tasks .status.failed, #shifts tr.shift-tasks .status.blocked { color: var(--bad, #e06c6c); }
 .backlog-panel .task.written_off .title { color: var(--faint); text-decoration: line-through; }
 
 /* Ledger: attempt results and why a task stopped, coloured to stand out. */
@@ -510,3 +522,45 @@ textarea.field.area { height: auto; padding: 8px 11px; resize: vertical; line-he
 .offload-verdict { margin: 10px 0 0; font-size: 12px; color: var(--muted); }
 .over-card:has(.offload:not([hidden])) { width: min(700px, calc(100vw - 40px)); }
 @media (max-width: 640px) { .offload-body { grid-template-columns: 1fr; } }
+
+/* ---------- plan usage ---------- */
+.usage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 16px; }
+.usage-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px 16px; }
+.usage-card.at-reserve { border-color: rgba(248,113,113,.55); }
+.usage-card h3 { margin: 0; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.usage-card h3 .plan { font-weight: 400; color: var(--muted); font-size: 12px; text-transform: capitalize; }
+.usage-card .read { color: var(--faint); font-size: 11.5px; margin-top: 2px; }
+.usage-card .gauges { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
+.gauge { text-align: center; }
+.gauge svg { width: 100%; max-width: 190px; height: auto; display: block; margin: 0 auto; }
+.gauge .track { stroke: var(--border); }
+.gauge .reserve { stroke: rgba(248,113,113,.35); }
+.gauge .used.ok { stroke: var(--ok); } .gauge .used.warn { stroke: var(--warn); } .gauge .used.bad { stroke: var(--bad); }
+.gauge .needle { stroke: var(--text); stroke-width: 2.5; stroke-linecap: round; transition: transform .6s ease; transform-origin: 100px 100px; }
+.gauge .hub { fill: var(--text); }
+.gauge .value { font-size: 22px; font-weight: 600; margin-top: -6px; }
+.gauge .label { font-size: 12px; color: var(--muted); }
+.gauge .resets { font-size: 11px; color: var(--faint); min-height: 14px; }
+.gauge .reserve-control { display: flex; align-items: center; gap: 6px; justify-content: center; margin-top: 8px; font-size: 11.5px; color: var(--muted); }
+.gauge .reserve-control input { width: 90px; accent-color: var(--bad); }
+.gauge.empty .value { color: var(--faint); }
+.usage-card .warning { margin-top: 10px; font-size: 12px; color: var(--bad); }
+.usage-card .silent { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+
+/* ---------- night review ---------- */
+.review-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; margin-bottom: 16px; }
+.review-card[hidden] { display: none; }
+.review-card .review-head { display: flex; gap: 12px; margin-bottom: 8px; }
+.review-card .review-head svg { width: 18px; height: 18px; color: var(--accent); margin-top: 2px; }
+.review-card h3 { margin: 0; font-size: 13.5px; font-weight: 600; }
+.review-card p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
+.review-card .faint { color: var(--faint); }
+.finding { border-top: 1px solid var(--border); padding: 10px 0 4px 30px; }
+.finding-top { display: flex; gap: 8px; align-items: center; font-size: 11px; flex-wrap: wrap; }
+.finding .kind { color: var(--accent); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.finding.nightshift .kind { color: var(--warn); }
+.finding .cost { color: var(--muted); } .finding .cost.recurring { color: var(--bad); }
+.finding .confidence { color: var(--faint); margin-left: auto; }
+.finding .problem { font-size: 13px; margin: 4px 0 2px; }
+.finding .suggestion { font-size: 12.5px; color: var(--muted); margin-bottom: 8px; }
+.finding .btn { margin-right: 6px; }

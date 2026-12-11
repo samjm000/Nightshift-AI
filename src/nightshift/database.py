@@ -52,6 +52,7 @@ class Database:
                     links TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE INDEX IF NOT EXISTS shift_time ON shifts (started_at);
+                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(tasks)")}
             if "base_ref" not in columns:
@@ -202,6 +203,35 @@ class Database:
             shifts.append(shift)
         return shifts
 
+    def get_meta(self, key: str) -> str:
+        # Read-only: the window polls this every second, so it never creates tables itself.
+        if not self.path.is_file():
+            return ""
+        try:
+            with self.connection() as connection:
+                row = connection.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        except sqlite3.OperationalError:
+            return ""  # no meta table yet
+        return row[0] if row else ""
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.init()
+        with self.connection() as connection:
+            connection.execute("INSERT INTO meta (key, value) VALUES (?, ?) "
+                               "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+    def list_cutoff(self) -> str:
+        """Finished tasks from before this time belong to earlier nights: the list leaves them to
+        History. It is the start of the latest night, or when the list was last cleared by hand."""
+        if not self.path.is_file():
+            return ""
+        try:
+            with self.connection() as connection:
+                started = connection.execute("SELECT MAX(started_at) FROM shifts WHERE kind = 'shift'").fetchone()[0]
+        except sqlite3.OperationalError:
+            started = None
+        return max(started or "", self.get_meta("list_cleared_at"))
+
     def close_abandoned_shifts(self) -> None:
         """A shift still marked running when a new one starts ended in a crash or power cut."""
         self.init()
@@ -269,6 +299,12 @@ class Database:
             if len(rows) != len(set(task_ids)) or len(task_ids) != len(set(task_ids)):
                 raise NightShiftError("Only waiting tasks can be moved; refresh and try again.", "configuration")
             slots = sorted(row[1] for row in rows)
+            # Tasks added together can share a timestamp; nudge ties apart by a millisecond each
+            # so the new order holds.
+            for index in range(1, len(slots)):
+                if slots[index] <= slots[index - 1]:
+                    slots[index] = (datetime.fromisoformat(slots[index - 1]) + timedelta(milliseconds=1)
+                                    ).isoformat(timespec="milliseconds")
             for task_id, created in zip(task_ids, slots):
                 connection.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (created, task_id))
 

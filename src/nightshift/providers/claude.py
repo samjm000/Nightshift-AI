@@ -21,6 +21,8 @@ class ClaudeArchitect(Architect):
         self.settings = settings
         self.runner = runner
         self.checked = False
+        # Called with each reply's plan-usage reading, when NightShift is keeping track.
+        self.on_usage = None
 
     def check(self, cwd: Path):
         args = self.settings.args
@@ -31,33 +33,47 @@ class ClaudeArchitect(Architect):
         self.checked = True
 
     def decide(self, request: ArchitectRequest) -> Decision:
-        prompt = build_prompt(request, images_shown=bool(request.images))
-        # Pictures only travel in Claude's streamed message format, which also streams the reply.
-        streamed = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+        output = self.complete(build_prompt(request, images_shown=bool(request.images)), SCHEMA, request.images)
+        try:
+            return parse_decision(output)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise NightShiftError("Claude returned no valid structured decision.", "protocol") from exc
+
+    def complete(self, prompt: str, schema: dict, images: list[tuple[str, str]] = ()) -> object:
+        # The reply always streams: besides the result, the stream reports how much of the plan's
+        # 5-hour and weekly limits are used. Pictures also need the streamed message format.
+        streamed = [*(["--input-format", "stream-json"] if images else []),
+                    "--output-format", "stream-json", "--verbose"]
         with TemporaryDirectory(prefix="nightshift-claude-") as directory:
             cwd = Path(directory)
             if not self.checked:
                 self.check(cwd)
             command = [
                 self.settings.executable, "--print",
-                *(streamed if request.images else ["--output-format", "json"]), "--json-schema", json.dumps(SCHEMA),
+                *streamed, "--json-schema", json.dumps(schema),
                 "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                 "--setting-sources", "", "--permission-mode", "plan", "--no-session-persistence",
                 "--disable-slash-commands", *self.settings.args,
             ]
-            message = message_with_images(prompt, request.images) if request.images else prompt
+            message = message_with_images(prompt, images) if images else prompt
             result = self.runner.run(command, cwd, self.settings.timeout_seconds, input_text=message)
+        if self.on_usage is not None:
+            from ..usage import from_claude
+            try:
+                self.on_usage(from_claude(result.stdout))
+            except OSError:
+                pass
         if not result.ok:
             raise adapter_failure(result, "Claude")
         try:
-            response = result_event(result.stdout, "type") if request.images else json.loads(result.stdout)
+            response = result_event(result.stdout, "type")
             if not isinstance(response, dict):
                 raise ValueError
             if response.get("is_error"):
                 raise adapter_failure(result, "Claude")
-            return parse_decision(response["structured_output"])
+            return response["structured_output"]
         except (KeyError, TypeError, ValueError) as exc:
-            raise NightShiftError("Claude returned no valid structured decision.", "protocol") from exc
+            raise NightShiftError("Claude returned no valid structured answer.", "protocol") from exc
 
 
 def message_with_images(prompt: str, images: list[tuple[str, str]]) -> str:

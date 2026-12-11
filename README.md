@@ -89,7 +89,9 @@ starts from the previous task's commit, so fixes can build on each other. Every
 completed task adds one commit titled with the task, which the ledger links to
 its attempts and validation results. A failed task adds nothing, and the next
 task continues from the last good commit. A second run on the same day
-continues the same branch. In the pull request, review the night as a whole or
+continues the same branch. Each night first fetches the latest from GitHub. A task sent back to the
+queue continues its own night's branch, unless that branch's pull request has been merged: then
+it joins tonight's branch, which already has its finished steps. In the pull request, review the night as a whole or
 revert individual task commits.
 
 By default the branch stays on your computer. To have it waiting on GitHub
@@ -174,6 +176,11 @@ repository that carries its own `.agents` hooks, MCP servers or plugins. Leave
 }
 ```
 
+Antigravity accepts `unsandboxed` rules only for business and enterprise accounts. On other
+accounts it warns that they are ignored; that's expected and harmless, because
+`command(*)` already denies commands inside and outside its sandbox. Keep the rule:
+NightShift checks for it so the same settings are safe on business accounts too.
+
 For planning only, merge these Antigravity denials into `permissions.deny` in
 `~/.gemini/antigravity-cli/settings.json` for the account running NightShift.
 They also affect interactive Antigravity sessions under that account. NightShift
@@ -213,6 +220,56 @@ makes it. Tasks run one after another on the night's branch, each building on th
 A task that can't be finished commits nothing, so the night carries on with the next one;
 it only stops early for a problem every task would hit (signed out, the model server down,
 a missing tool) or after three failed tasks in a row.
+
+The list shows tonight's tasks and the ones waiting. When a new night starts, tasks that
+finished on earlier nights move to **History**, where each night lists its tasks with their
+results; nothing is deleted. Unfinished tasks stay on the list until you send them to the
+next night, the backlog, or write them off. **Clear finished** under the list (or
+`nightshift task clear`) tidies it straight away. `nightshift task list --all` shows
+everything, and `nightshift history --tasks` lists each night's tasks.
+
+### The architect plans the night first
+
+Before the first task, the architect reviews the whole list for your local model: its limits,
+its speed and how it has done on earlier nights in this project. For each task it may keep it,
+reword it more precisely (exact files and functions, same goal and scope, nothing added or
+dropped), split it into steps, give it to the architect from the start when no split would let
+the model do it, or move it to the backlog with a note when it builds on work that won't be on
+tonight's branch or is too unclear to guess. It also sets the order, so work runs after what it
+builds on. Your wording stays in each task's record, the handover lists every change, and a task
+is never dropped. Tasks it has already set up aren't reviewed again.
+
+If no architect can plan (signed out, or every plan at its reserve), the night runs the list as
+you wrote it. Turn the plan off in **Setup → Plan the night first** or with
+`nightshift plan --set off`; benchmarks and experiments never use it, so their tasks stay as
+written. To see the plan while you're awake:
+
+```sh
+nightshift plan            # show what the architect would change; nothing changes
+nightshift plan --apply    # make those changes now
+```
+
+### It learns from its own failures
+
+NightShift adapts to your project as it goes. When a night ends, it sorts every failed attempt
+by its cause: a file that stops parsing, a test that keeps failing, a model that runs out of
+time. It remembers those causes from night to night. When something cost several attempts, or
+comes back from an earlier night, the architect works out why and suggests what would stop it:
+
+- **Fix in the project**: for example, split a file too big for the local model to edit
+  reliably. Add it as a task with one click (`nightshift review --add N`).
+- **Change a setting**: for example, give the steps that touch one file to the architect.
+- **For NightShift**: something NightShift itself should handle for every project. Copy a
+  ready-made report for its developers (`nightshift review --report N`); it includes the error
+  message and file names but no code, and nothing is sent unless you send it.
+
+The findings open the morning handover under **What kept going wrong**. Nothing changes until
+you choose. `nightshift review` shows the latest review, `--again` reviews the last night now,
+and **Setup → Review the night afterwards** (or `nightshift review --set off`) turns it off.
+
+Some lessons are already built in. Small models often write spaces into files indented with
+tabs, which stops GDScript, Python or Makefiles from parsing, so NightShift tells the model
+which files use tabs and repairs any space indents before the checks run.
 
 ### Unclear tasks get a best guess
 
@@ -303,6 +360,41 @@ saying it is finished. Above the task list: the current architect, local model, 
 task, shift time, done and outstanding work, retries, the latest commit (linked to the
 draft pull request) and architect handovers. **Stop** ends the night safely: the current
 step is saved as interrupted and **Retry** carries on from it.
+
+## Run from the terminal
+
+Everything the window does has a command, and the window is optional: closing it frees
+about 300 MB, which helps on a 16 GB Mac running a local model. A night started from the
+terminal also shows up in the window, which can stop it.
+
+```sh
+nightshift ready                       # check everything a night needs
+nightshift run --overnight --detach    # start in the background and return
+nightshift status --watch              # what it's doing now; Ctrl+C leaves, the night keeps going
+nightshift stop --wait                 # stop safely; the current step can be retried
+```
+
+`--detach` writes the night's output to `~/.nightshift/logs/night-<date>.log`. Without it
+the run stays attached to the terminal, and Ctrl+C stops it the same safe way as
+`nightshift stop`.
+
+## Plan usage and reserves
+
+The **Usage** tab shows how much of each AI plan's 5-hour and weekly limits is used, as a dial
+per window, with when each resets. Set a **reserve** to keep part of a plan for yourself: once
+only the reserve is left, NightShift hands that architect's work to the next one in the queue,
+and if every architect is at its reserve the night stops and says why. Unset reserves are 5%.
+
+Claude Code reports its limits on every call, so a night keeps the reading fresh at no cost.
+Codex only saves them in a session, so NightShift asks it with a tiny prompt at most every half
+hour (and on **Refresh**), then removes that session. Antigravity doesn't report its limits.
+
+```sh
+nightshift usage                                   # the latest readings and reserves
+nightshift usage --refresh                         # ask Claude and Codex now
+nightshift usage reserve codex --weekly 20         # keep 20% of Codex's week for yourself
+nightshift usage reserve claude --five-hour 10 --weekly 25
+```
 
 ## Run and recover
 

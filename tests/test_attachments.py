@@ -203,18 +203,28 @@ class ArchitectsSeePictures(unittest.TestCase):
         with patch.object(runner, "run", side_effect=response):
             self.assertEqual(adapter.decide(self.request).plan.files, ["ui.py"])
 
-    def test_claude_without_pictures_is_unchanged(self):
+    def test_claude_without_pictures_sends_plain_text_and_reports_plan_usage(self):
         runner = Runner()
         adapter = ClaudeArchitect(ArchitectSettings("claude", executable="claude"), runner)
         adapter.checked = True
+        readings = []
+        adapter.on_usage = readings.append
+        limits = {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
+            "five_hour": {"utilization": 0.42, "resetsAt": 1796836200},
+            "seven_day": {"utilization": 0.9, "resetsAt": 1796932800}}}}
 
         def response(argv, cwd, _timeout, **kwargs):
             self.assertNotIn("--input-format", argv)
-            self.assertEqual(argv[argv.index("--output-format") + 1], "json")
-            return Result(argv, 0, json.dumps({"structured_output": PLAN}), "", False, 0)
+            self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+            self.assertIn("Fix it", kwargs["input_text"])
+            stdout = "\n".join(json.dumps(event) for event in (
+                limits, {"type": "result", "structured_output": PLAN}))
+            return Result(argv, 0, stdout, "", False, 0)
 
         with patch.object(runner, "run", side_effect=response):
             adapter.decide(ArchitectRequest("Fix it", 1, [], {}))
+        self.assertEqual(readings, [{"windows": {"five_hour": {"used": 42.0, "resets_at": 1796836200},
+                                                 "weekly": {"used": 90.0, "resets_at": 1796932800}}}])
 
     def test_codex_attaches_each_picture(self):
         runner = Runner()
