@@ -89,10 +89,48 @@ def script_errors(result: Result) -> list[str]:
     return [line.strip() for line in text.splitlines() if re.search(r"Parse Error|Compile Error", line)]
 
 
+def changed_scripts(runner: Runner, worktree: Path) -> list[str]:
+    """GDScript files changed since the last commit, new ones included, in a Git worktree."""
+    try:
+        changed = runner.run(["git", "diff", "--name-only", "HEAD"], worktree, 30).stdout.splitlines()
+        added = runner.run(["git", "ls-files", "--others", "--exclude-standard"], worktree, 30).stdout.splitlines()
+    except NightShiftError:
+        return []
+    return sorted({name for name in changed + added if name.endswith(".gd") and (worktree / name).is_file()})
+
+
+def parse_report(result: Result) -> list[str]:
+    """Each parse error with the line Godot gives for it (the "at:" line after it)."""
+    lines = f"{result.stdout}\n{result.stderr}".splitlines()
+    found = []
+    for index, line in enumerate(lines):
+        if re.search(r"Parse Error|Compile Error", line):
+            where = lines[index + 1].strip() if index + 1 < len(lines) and "at:" in lines[index + 1] else ""
+            found.append(line.strip() + (f"  ({where})" if where else ""))
+    return found
+
+
+def broken_scripts(runner: Runner, worktree: Path, deadline: float) -> str:
+    """Parse-check the scripts this change touched. A script that doesn't parse makes every test
+    that loads it fail, often under another file's name (main.gd for a broken script it extends),
+    so the real error is shown first and the full suite is skipped."""
+    report = []
+    for name in changed_scripts(runner, worktree)[:40]:
+        if errors := parse_report(godot_run(runner, worktree, deadline, "--check-only", "--script", f"res://{name}")):
+            report += [name, *(f"  {error}" for error in errors[:5])]
+    if not report:
+        return ""
+    return ("These scripts changed in this attempt don't parse, so the tests weren't run. Fix them in "
+            "these files; every test that loads them would fail too, often naming another file:\n"
+            + "\n".join(report))
+
+
 def godot_tests(runner: Runner, worktree: Path, deadline: float) -> tuple[bool, str]:
     """GUT when the project uses it; otherwise each tests/test_*.gd that runs as a SceneTree script
-    and quits with a non-zero code on failure."""
+    and quits with a non-zero code on failure. Changed scripts are parse-checked first."""
     godot_import(runner, worktree, deadline)
+    if broken := broken_scripts(runner, worktree, deadline):
+        return False, broken
     if (worktree / "addons" / "gut" / "gut_cmdln.gd").is_file():
         args = ["-s", "res://addons/gut/gut_cmdln.gd", "-gexit"]
         if not (worktree / ".gutconfig.json").is_file():

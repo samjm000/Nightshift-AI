@@ -170,5 +170,25 @@ class GodotChecks(unittest.TestCase):
         self.assertIn("bad.gd", result.stdout)
 
 
+    def test_a_changed_script_that_doesnt_parse_is_named_before_the_tests_run(self):
+        # As in BeastBorn: main.gd extends a chain; breaking the base makes main.gd fail to load.
+        (self.root / "base.gd").write_text("extends Node\n\nfunc greet() -> String:\n\treturn \"hi\"\n")
+        (self.root / "main.gd").write_text('extends "res://base.gd"\n\nfunc run() -> String:\n\treturn greet()\n')
+        (self.root / "tests" / "test_main.gd").write_text(
+            'extends SceneTree\n\nfunc _init():\n\tvar main = load("res://main.gd").new()\n'
+            '\tquit(0 if main.run() == "hi" else 1)\n')
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "base"],
+                       cwd=self.root, check=True)
+        self.assertTrue(validate(Runner(), self.root, [["nightshift:godot-tests"]], 120)[0].ok)
+        (self.root / "base.gd").write_text("extends Node\n\nfunc greet() -> String:\n    return \"hi\"\n\treturn \"x\"\n")
+        result = validate(Runner(), self.root, [["nightshift:godot-tests"]], 120)[0]
+        self.assertFalse(result.ok)
+        self.assertIn("don't parse, so the tests weren't run", result.stdout)
+        self.assertIn("\nbase.gd\n", result.stdout)
+        self.assertNotIn("FAILED  tests/test_main.gd", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
