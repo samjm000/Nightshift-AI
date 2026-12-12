@@ -44,8 +44,8 @@ class Decision:
 
 
 class Architect(ABC):
-    # Tokens the last call used, as the tool reported them ({"input", "cached", "output", "total"}),
-    # or None when it doesn't say.
+    # Tokens the last call used: uncached input, cached reads, cache writes, output, reasoning
+    # (included in output), and total; None when the tool doesn't report them.
     last_tokens: dict | None = None
 
     @abstractmethod

@@ -183,9 +183,12 @@ def parser() -> argparse.ArgumentParser:
     experiment_run.add_argument("name")
     experiment_run.add_argument("--hours", type=float, default=0, help="Start no run that wouldn't finish in time")
     experiment.add_parser("status").add_argument("name")
-    experiment_export = experiment.add_parser("export", help="One row per finished run")
+    experiment_export = experiment.add_parser("export", help="Export run-, task-, or step-level results")
     experiment_export.add_argument("name")
     experiment_export.add_argument("--csv", action="store_true")
+    export_level = experiment_export.add_mutually_exclusive_group()
+    export_level.add_argument("--per-task", action="store_true", help="One row per run and suite task")
+    export_level.add_argument("--per-step", action="store_true", help="One row per run, task, and step")
     night_plan = sub.add_parser("plan", help="Have the architect review the queue for the local model now")
     night_plan.add_argument("--apply", action="store_true", help="Make the changes (without it, only show them)")
     night_plan.add_argument("--json", action="store_true")
@@ -470,7 +473,7 @@ def execute(args: argparse.Namespace) -> int:
         if args.action == "status":
             print(json.dumps(experiments.status(folder), indent=2))
             return 0
-        rows = experiments.export(folder)
+        rows = experiments.export(folder, per_task=args.per_task, per_step=args.per_step)
         if args.csv:
             import csv, io
             output = io.StringIO()

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import os
 import shutil
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -92,12 +93,46 @@ def live_check(name: str, config: Config, home: Path) -> tuple[str, str]:
     runner = Runner(monotonic() + 120)
     adapter = architect_for(name, config.architect, runner, home)
     started = monotonic()
-    decision = adapter.decide(ArchitectRequest(
-        "Plan to write a one-line greeting in hello.txt for a disposable demo. Return implement.", 1, [], {},
-    ))
-    if decision.status != "implement" or decision.plan is None:
-        return "fail", f"Answered without a plan: {decision.summary[:200]}"
-    return "ok", f"Answered a test request in {monotonic() - started:.0f}s."
+    settings = config.architect.for_provider(name)
+    custom_codex = name == "codex" and settings_info(settings)["custom"]
+    adapter.last_tokens = None
+    outcome, error = "success", None
+    try:
+        decision = adapter.decide(ArchitectRequest(
+            "Plan to write a one-line greeting in hello.txt for a disposable demo. Return implement.", 1, [], {},
+        ))
+        if decision.status != "implement" or decision.plan is None:
+            outcome, error = "failed", "protocol"
+            result = ("fail", f"Answered without a plan: {decision.summary[:200]}")
+        else:
+            result = ("ok", f"Answered a test request in {monotonic() - started:.0f}s.")
+    except Exception as exc:
+        outcome, error = "failed", getattr(exc, "kind", "unexpected")
+        raise
+    finally:
+        if custom_codex and (home / "experiment.json").is_file():
+            record_probe_tokens(home, getattr(adapter, "last_tokens", None), outcome, error,
+                                monotonic() - started)
+    return result
+
+
+def record_probe_tokens(home: Path, tokens: dict | None, outcome: str, error_kind: str | None,
+                        seconds: float) -> None:
+    """Keep experiment readiness usage separate from task planning and code writing."""
+    path = home / "architect-overhead.json"
+    try:
+        records = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        if not isinstance(records, list):
+            records = []
+        records.append({"phase": "readiness", "time": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                        "seconds": round(seconds, 3), "outcome": outcome, "error_kind": error_kind,
+                        "tokens": tokens})
+        temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    except (OSError, ValueError):
+        # A bookkeeping failure must not block the readiness check itself.
+        return
 
 
 # Architects with their own file editor, who can write a change rather than only plan it.

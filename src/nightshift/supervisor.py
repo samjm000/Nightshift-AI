@@ -430,7 +430,15 @@ class Supervisor:
                 editor = self.editor(writer)
                 editor.feedback = {**feedback, "originals": self.originals(root, plan, accepted_tree)}
                 editor.last_tokens = None
-                result = editor.implement(plan, root)
+                try:
+                    result = editor.implement(plan, root)
+                except NightShiftError as exc:
+                    attempt["architect_tokens"] = editor.last_tokens
+                    attempt["architect_outcome"] = "failed"
+                    attempt["architect_error_kind"] = exc.kind
+                    attempt["finished_at"] = timestamp()
+                    task = self.update(task, report=redact(report))
+                    raise
                 if editor.last_tokens:
                     attempt["architect_tokens"] = editor.last_tokens
             else:
@@ -716,29 +724,40 @@ class Supervisor:
                 reason = "reserve"
                 failure = NightShiftError(f"{connection.name}: {reserved}.", "rate_limit")
             else:
-                started = monotonic()
-                try:
-                    asked = replace(request, handovers=task.report.get("handovers", []), ledger=render_ledger(task))
-                    try:
-                        decision = connection.adapter.decide(asked)
-                    except NightShiftError as exc:
-                        # A garbled reply is usually a one-off: ask the same architect once more
-                        # before handing the task to the next one.
-                        if exc.kind != "protocol":
-                            raise
-                        decision = connection.adapter.decide(asked)
-                    # Benchmarks count architect calls: a repair plan after a failed attempt is a
-                    # corrective intervention; first plans and reviews are routine.
+                def record_call(tokens, error, retry_index, elapsed):
+                    nonlocal task
                     report = task.report
-                    report.setdefault("architect_calls", []).append({
+                    call = {
                         "architect": connection.name, "phase": task.status.value, "step": request.step,
-                        "attempt": request.attempt, "seconds": round(monotonic() - started, 2),
+                        "attempt": request.attempt, "seconds": round(elapsed, 2),
                         "corrective": request.feedback.get("outcome") in {"failed", "no_changes"}
                         and task.status == State.PLANNING,
-                        "time": timestamp(),
-                        "tokens": getattr(connection.adapter, "last_tokens", None),
-                    })
-                    task = self.update(task, report=report)
+                        "time": timestamp(), "tokens": tokens,
+                        "outcome": "failed" if error else "success",
+                        "error_kind": getattr(error, "kind", "unexpected") if error else None,
+                        "retry_index": retry_index,
+                    }
+                    report.setdefault("architect_calls", []).append(call)
+                    task = self.update(task, report=redact(report))
+
+                try:
+                    asked = replace(request, handovers=task.report.get("handovers", []), ledger=render_ledger(task))
+                    for retry_index in range(2):
+                        connection.adapter.last_tokens = None
+                        started = monotonic()
+                        try:
+                            decision = connection.adapter.decide(asked)
+                        except Exception as exc:
+                            record_call(getattr(connection.adapter, "last_tokens", None), exc,
+                                        retry_index, monotonic() - started)
+                            # A garbled reply is usually a one-off: ask the same architect once more
+                            # before handing the task to the next one.
+                            if isinstance(exc, NightShiftError) and exc.kind == "protocol" and retry_index == 0:
+                                continue
+                            raise
+                        record_call(getattr(connection.adapter, "last_tokens", None), None,
+                                    retry_index, monotonic() - started)
+                        break
                     return task, decision
                 except NightShiftError as exc:
                     if exc.kind not in {"rate_limit", "authentication", "dependency", "transient", "timeout",

@@ -26,6 +26,7 @@ from .launching import worker_command
 from .metrics import offload
 from .process import Runner
 from .test_runner import validate
+from .tokens import add as add_tokens
 
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 CONTROL = "none"
@@ -198,8 +199,12 @@ def run(home: Path, *, hours: float = 0, load_model: Callable[[str, int], None] 
         before = {shift["id"] for shift in db.shifts()}
         code = benchmark(home, plan["name"])
         shift = next((shift for shift in db.shifts() if shift["id"] not in before), None)
-        entry.update(status="done", finished_at=timestamp(), exit_code=code,
+        finished_at = timestamp()
+        entry.update(status="done", finished_at=finished_at, exit_code=code,
                      shift_id=shift["id"] if shift else None, branch=shift["branch"] if shift else None)
+        overhead = _readiness_overhead(home, entry.get("started_at"), finished_at)
+        entry["overhead_calls"] = overhead[0]
+        entry["overhead_tokens"] = overhead[1]
         entry["score"] = score(home, plan, entry, runner)
         write_plan(home, plan)
         finished.append(entry)
@@ -265,8 +270,71 @@ def score(home: Path, plan: dict, entry: dict, runner: Runner) -> dict:
             "tasks_passed": sum(results.values()), "regressions": regressions}
 
 
-def export(home: Path) -> list[dict]:
+TOKEN_COLUMNS = {
+    "input": "input", "cached": "cached_read", "cache_write": "cache_write",
+    "output": "output", "reasoning": "reasoning", "total": "total",
+}
+
+
+def _token_columns(prefix: str, counts: dict | None) -> dict:
+    return {f"{label}_tokens" if prefix == "total" else f"{prefix}_{label}_tokens":
+            counts.get(key) if counts else None
+            for key, label in TOKEN_COLUMNS.items()}
+
+
+def _task_tokens(task) -> dict:
+    report = task.report
+    planning = add_tokens(*(call.get("tokens") for call in report.get("architect_calls", [])))
+    writing = add_tokens(*(attempt.get("architect_tokens") for attempt in report.get("attempts", [])))
+    return {"planning": planning, "writing": writing, "total": add_tokens(planning, writing)}
+
+
+def _call_stats(tasks: list) -> dict:
+    calls = [call for task in tasks for call in task.report.get("architect_calls", [])]
+    return {"failed_architect_calls": sum(call.get("outcome") == "failed" for call in calls),
+            "architect_retries": sum(call.get("retry_index", 0) > 0 for call in calls)}
+
+
+def _readiness_overhead(home: Path, start: str | None, end: str | None) -> tuple[int, dict | None]:
+    try:
+        records = json.loads((home / "architect-overhead.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0, None
+    if not isinstance(records, list):
+        return 0, None
+    selected = [record for record in records if isinstance(record, dict) and record.get("phase") == "readiness"
+                and (not start or record.get("time", "") >= start)
+                and (not end or record.get("time", "") <= end)]
+    return len(selected), add_tokens(*(record.get("tokens") for record in selected))
+
+
+def _run_tasks(db: Database, plan: dict, entry: dict, shift: dict) -> list:
+    tasks = db.list()
+    run_id = entry.get("id")
+    found = [task for task in tasks if task.report.get("experiment_run_id") == run_id]
+    if not found:
+        branch = entry.get("branch") or shift.get("branch")
+        if branch:
+            found = [task for task in tasks if task.report.get("benchmark") == plan["name"]
+                     and task.report.get("branch") == branch]
+    if not found:
+        found = [db.get(task_id) for task_id in shift.get("task_ids", [])]
+    return sorted(found, key=lambda task: (task.report.get("benchmark_task_index", 10**9), task.created_at, task.id))
+
+
+def _task_index(task, fallback: int) -> int:
+    value = task.report.get("benchmark_task_index")
+    return value if type(value) is int and value > 0 else fallback
+
+
+def export(home: Path, *, per_task: bool = False, per_step: bool = False) -> list[dict]:
     """One row per finished run: the arm, the hidden-test score and the shift's measures."""
+    if per_task and per_step:
+        raise NightShiftError("Choose either --per-task or --per-step.", "configuration")
+    if per_task:
+        return export_tasks(home)
+    if per_step:
+        return export_steps(home)
     plan = read_plan(home)
     db = Database(home / "queue.sqlite3")
     shifts = {shift["id"]: shift for shift in db.shifts()}
@@ -276,15 +344,14 @@ def export(home: Path) -> list[dict]:
             continue
         shift = shifts.get(entry.get("shift_id") or "", {})
         metrics = shift.get("metrics", {})
-        tasks = []
-        for task_id in shift.get("task_ids", []):
-            try:
-                tasks.append(db.get(task_id))
-            except NightShiftError:
-                pass
+        tasks = _run_tasks(db, plan, entry, shift)
         load_figures = offload(tasks, shift.get("started_at"), shift.get("finished_at")) if tasks else {}
         seconds = load_figures.get("seconds", {})
         score = entry.get("score", {})
+        token_metrics = metrics.get("architect_tokens", {})
+        planning, writing = token_metrics.get("planning"), token_metrics.get("writing")
+        overhead = entry.get("overhead_tokens")
+        total_tokens = add_tokens(planning, writing, overhead)
         rows.append({
             "run": entry["id"], "arm": entry["arm"], "model": plan["arms"][entry["arm"]], "repeat": entry["repeat"],
             "tasks": plan["tasks"], "hidden_tests_passed": score.get("tasks_passed"),
@@ -297,9 +364,102 @@ def export(home: Path) -> list[dict]:
             "local_share_percent": load_figures.get("local_utilisation_percent"),
             "local_lines": load_figures.get("local_lines"), "architect_lines": load_figures.get("architect_lines"),
             "architect_calls": metrics.get("architect_calls"), "tokens_per_second": metrics.get("tokens_per_second"),
+            **_call_stats(tasks),
+            "overhead_calls": entry.get("overhead_calls", 0),
+            **_token_columns("planning", planning), **_token_columns("writing", writing),
+            **_token_columns("overhead", overhead), **_token_columns("total", total_tokens),
             **{f"{key}_seconds": value for key, value in seconds.items()},
             "energy_wh": metrics.get("energy_wh"), "stopped": metrics.get("stopped") or "",
         })
+    return rows
+
+
+def export_tasks(home: Path) -> list[dict]:
+    """One row per experiment run and suite task, including tasks that were never reached."""
+    plan = read_plan(home)
+    db = Database(home / "queue.sqlite3")
+    shifts = {shift["id"]: shift for shift in db.shifts()}
+    rows = []
+    for entry in plan["runs"]:
+        if entry["status"] != "done":
+            continue
+        shift = shifts.get(entry.get("shift_id") or "", {})
+        tasks = {_task_index(task, offset): task for offset, task in enumerate(
+            _run_tasks(db, plan, entry, shift), 1)}
+        score = entry.get("score", {}).get("tasks", {})
+        for index in range(1, plan["tasks"] + 1):
+            task = tasks.get(index)
+            status = ("not_reached" if task is None or task.status in {
+                "pending", "planning", "implementing", "validating", "interrupted"} else
+                "done" if str(task.status) == "completed" else "failed")
+            counts = _task_tokens(task) if task else {phase: None for phase in ("planning", "writing", "total")}
+            rows.append({
+                "run": entry["id"], "arm": entry["arm"], "model": plan["arms"][entry["arm"]],
+                "repeat": entry["repeat"], "task_index": index,
+                "hidden_test_passed": score.get(str(index)), "final_status": status,
+                "attempts": len(task.report.get("attempts", [])) if task else 0,
+                "architect_calls": len(task.report.get("architect_calls", [])) if task else 0,
+                "failed_architect_calls": sum(call.get("outcome") == "failed"
+                                               for call in task.report.get("architect_calls", [])) if task else 0,
+                "architect_retries": sum(call.get("retry_index", 0) > 0
+                                          for call in task.report.get("architect_calls", [])) if task else 0,
+                **_token_columns("planning", counts["planning"]),
+                **_token_columns("writing", counts["writing"]),
+                **_token_columns("total", counts["total"]),
+            })
+    return rows
+
+
+def export_steps(home: Path) -> list[dict]:
+    """One row per experiment run, suite task, and recorded step."""
+    plan = read_plan(home)
+    db = Database(home / "queue.sqlite3")
+    shifts = {shift["id"]: shift for shift in db.shifts()}
+    try:
+        task_specs = json.loads((home / "benchmarks" / f"{plan['name']}.json").read_text(
+            encoding="utf-8"))["tasks"]
+    except (OSError, ValueError, KeyError):
+        task_specs = []
+    rows = []
+    for entry in plan["runs"]:
+        if entry["status"] != "done":
+            continue
+        shift = shifts.get(entry.get("shift_id") or "", {})
+        tasks = {_task_index(task, offset): task for offset, task in enumerate(
+            _run_tasks(db, plan, entry, shift), 1)}
+        score = entry.get("score", {}).get("tasks", {})
+        for task_index in range(1, plan["tasks"] + 1):
+            task = tasks.get(task_index)
+            step_records = task.report.get("steps", []) if task else []
+            declared_steps = (task_specs[task_index - 1].get("steps", [])
+                              if task_index <= len(task_specs) and isinstance(task_specs[task_index - 1], dict) else [])
+            step_count = max(len(step_records), len(declared_steps), 1)
+            for step_index in range(1, step_count + 1):
+                calls = [call for call in (task.report.get("architect_calls", []) if task else [])
+                         if (call.get("step") or 1) == step_index]
+                attempts = [attempt for attempt in (task.report.get("attempts", []) if task else [])
+                            if (attempt.get("step") or 1) == step_index]
+                planning = add_tokens(*(call.get("tokens") for call in calls))
+                writing = add_tokens(*(attempt.get("architect_tokens") for attempt in attempts))
+                rows.append({
+                    "run": entry["id"], "arm": entry["arm"], "model": plan["arms"][entry["arm"]],
+                    "repeat": entry["repeat"], "task_index": task_index, "step_index": step_index,
+                    "hidden_test_passed": score.get(str(task_index)),
+                    "final_status": "not_reached" if task is None else
+                    "done" if str(task.status) == "completed" else
+                    "failed" if str(task.status) in {"failed", "blocked", "written_off"} else "not_reached",
+                    "step_description": (step_records[step_index - 1].get("description") if
+                                         step_index <= len(step_records) else
+                                         declared_steps[step_index - 1] if step_index <= len(declared_steps) else ""),
+                    "attempts": len(attempts), "local_attempts": sum(a.get("by", "local") == "local" for a in attempts),
+                    "architect_takeovers": sum(a.get("by", "local") != "local" for a in attempts),
+                    "architect_calls": len(calls), "routine_calls": sum(not c.get("corrective") for c in calls),
+                    "corrective_calls": sum(bool(c.get("corrective")) for c in calls),
+                    "failed_architect_calls": sum(c.get("outcome") == "failed" for c in calls),
+                    "architect_retries": sum(c.get("retry_index", 0) > 0 for c in calls),
+                    **_token_columns("planning", planning), **_token_columns("writing", writing),
+                    **_token_columns("total", add_tokens(planning, writing)),
+                })
     return rows
 
 

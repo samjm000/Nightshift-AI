@@ -54,3 +54,22 @@ probe usage or apply plan reserves.
 
 The Responses API configuration is required for Codex's structured output. Record the exact ELM
 model, reasoning effort, Codex CLI version, and applicable limits and billing before a study run.
+
+## Token categories
+
+NightShift exports uncached input, cached reads, cache writes, output, reasoning, and total tokens.
+Reasoning is reported as a subset of output. A high-reasoning Responses API check returned 25 input
+tokens, 48 output tokens (41 reasoning), and 73 total; the output count must not add reasoning a
+second time. Read cache counts from `input_tokens_details.cached_tokens` and
+`input_tokens_details.cache_write_tokens` (or Codex's equivalent top-level fields).
+
+The experiment CSV has run-level fields, plus `--per-task` and `--per-step` exports. Planning and
+takeover writing are separate, and readiness requests appear under an overhead bucket. Failed
+architect calls and garbled-response retries remain separate entries in the task's call history,
+with any usage that the CLI reported before failure.
+
+```sh
+nightshift experiment export pathrad-elm --csv
+nightshift experiment export pathrad-elm --csv --per-task
+nightshift experiment export pathrad-elm --csv --per-step
+```

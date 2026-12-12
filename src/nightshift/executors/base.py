@@ -6,7 +6,7 @@ from ..providers.base import Plan
 
 
 class Executor(ABC):
-    # Tokens an architect editor's last attempt used, when the tool reports them; local models: None.
+    # Tokens an architect editor's last attempt used, in the shared token categories; local models: None.
     last_tokens: dict | None = None
 
     @abstractmethod

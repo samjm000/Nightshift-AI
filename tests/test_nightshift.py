@@ -219,6 +219,8 @@ class Workspace(unittest.TestCase):
         class Garbled(MockArchitect):
             def decide(self, request):
                 calls.append("garbled")
+                self.last_tokens = {"input": 1, "cached": 0, "cache_write": 0,
+                                    "output": 1, "reasoning": 0, "total": 2}
                 raise NightShiftError("Antigravity returned no valid structured decision.", "protocol")
 
         class Once(MockArchitect):
@@ -230,13 +232,45 @@ class Workspace(unittest.TestCase):
                 calls.append("once")
                 if not self.failed:
                     self.failed = True
+                    self.last_tokens = {"input": 2, "cached": 0, "cache_write": 0,
+                                        "output": 1, "reasoning": 0, "total": 3}
                     raise NightShiftError("Codex returned no valid structured decision.", "protocol")
+                self.last_tokens = {"input": 3, "cached": 0, "cache_write": 0,
+                                    "output": 1, "reasoning": 0, "total": 4}
                 return super().decide(request)
 
         task = self.run_one(architects=[ArchitectConnection("agy", Garbled()), ArchitectConnection("codex", Once())])
         self.assertEqual(task.status, State.COMPLETED)
         self.assertEqual(calls[:4], ["garbled", "garbled", "once", "once"])
         self.assertEqual([event["reason"] for event in task.report["handovers"]], ["protocol"])
+        failed_codex = [call for call in task.report["architect_calls"]
+                        if call["architect"] == "codex" and call["error_kind"] == "protocol"]
+        self.assertEqual(len(failed_codex), 1)
+        self.assertEqual(failed_codex[0]["tokens"]["total"], 3)
+        self.assertEqual([call["retry_index"] for call in task.report["architect_calls"]
+                          if call["architect"] == "codex"], [0, 1, 0])
+
+    def test_failed_architect_takeover_keeps_reported_tokens(self):
+        from nightshift.supervisor import Supervisor
+
+        class FailingEditor:
+            last_tokens = None
+            feedback = {}
+
+            def implement(self, plan, worktree):
+                self.last_tokens = {"input": 100, "cached": 40, "cache_write": 5,
+                                    "output": 20, "reasoning": 10, "total": 125}
+                raise NightShiftError("Codex timed out.", "timeout")
+
+        self.config.execution.max_attempts = 0
+        self.config.execution.architect_takeover = 1
+        self.config.architect.order = ["mock"]
+        item = self.add()
+        with patch.object(Supervisor, "editor", return_value=FailingEditor()):
+            task = self.run_one()
+        attempt = task.report["attempts"][0]
+        self.assertEqual(attempt["architect_tokens"]["total"], 125)
+        self.assertEqual(attempt["architect_error_kind"], "timeout")
 
     def test_unfinished_task_goes_to_backlog_write_off_and_back_to_the_next_night(self):
         class Fails(MockArchitect):
@@ -402,6 +436,14 @@ class Workspace(unittest.TestCase):
             self.assertNotIn("tests/test_accept.py", git(clone, "ls-tree", "-r", "--name-only", entry["branch"]))
         rows = experiments.export(home)
         self.assertEqual({row["arm"] for row in rows}, {"local", "control"})
+        task_rows = experiments.export(home, per_task=True)
+        self.assertEqual(len(task_rows), 4)
+        self.assertTrue(all(row["task_index"] == 1 and row["hidden_test_passed"] is True
+                            for row in task_rows))
+        stored = Database(home / "queue.sqlite3").list()
+        self.assertEqual({task.report["experiment_run_id"] for task in stored},
+                         {entry["id"] for entry in finished})
+        self.assertTrue(all(task.report["benchmark_task_index"] == 1 for task in stored))
         control = [row for row in rows if row["arm"] == "control"]
         self.assertTrue(all(row["local_share_percent"] in (None, 0.0) for row in control))
         self.assertEqual(experiments.status(home)["done"], 4)
