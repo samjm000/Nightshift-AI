@@ -20,21 +20,42 @@ CODEX_EVENTS = "\n".join(json.dumps(event) for event in (
     {"type": "thread.started"},
     {"type": "item.completed", "item": {"type": "agent_message", "text": "Done: added the docs."}},
     {"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "README.md"}]}},
-    {"type": "turn.completed", "usage": {"input_tokens": 20880, "cached_input_tokens": 8320,
-                                         "output_tokens": 15, "reasoning_output_tokens": 5}},
+    {"type": "turn.completed", "usage": {"input_tokens": 20880,
+                                         "input_tokens_details": {"cached_tokens": 8320, "cache_write_tokens": 1000},
+                                         "output_tokens": 15, "output_tokens_details": {"reasoning_tokens": 5},
+                                         "total_tokens": 20895}},
 ))
 
 
 class Reading(unittest.TestCase):
     def test_each_tools_usage(self):
-        self.assertEqual(tokens.from_codex(CODEX_EVENTS), {"input": 20880, "cached": 8320, "output": 20, "total": 20900})
+        self.assertEqual(tokens.from_codex(CODEX_EVENTS), {"input": 11560, "cached": 8320, "cache_write": 1000,
+                                                             "output": 15, "reasoning": 5, "total": 20895})
         claude = json.dumps({"type": "result", "usage": {"input_tokens": 12, "cache_read_input_tokens": 9000,
                                                          "cache_creation_input_tokens": 500, "output_tokens": 300}})
-        self.assertEqual(tokens.from_claude(claude), {"input": 9512, "cached": 9000, "output": 300, "total": 9812})
+        self.assertEqual(tokens.from_claude(claude), {"input": 12, "cached": 9000, "cache_write": 500,
+                                                       "output": 300, "reasoning": 0, "total": 9812})
         self.assertEqual(tokens.from_envelope({"usage": {"promptTokenCount": 40, "candidatesTokenCount": 2}}),
-                         {"input": 40, "cached": 0, "output": 2, "total": 42})
+                         {"input": 40, "cached": 0, "cache_write": 0, "output": 2, "reasoning": 0, "total": 42})
         self.assertIsNone(tokens.from_codex("no events"))
         self.assertIsNone(tokens.from_envelope({"status": "SUCCESS"}))
+
+    def test_codex_reasoning_is_a_breakdown_and_failed_turn_usage_is_kept(self):
+        events = "\n".join(json.dumps(event) for event in (
+            {"type": "turn.completed", "usage": {"input_tokens": 30, "cached_input_tokens": 10,
+                                                     "output_tokens": 8, "reasoning_output_tokens": 3}},
+            {"type": "turn.failed", "usage": {"input_tokens": 12, "cache_write_input_tokens": 2,
+                                                 "output_tokens": 4, "output_tokens_details": {"reasoning_tokens": 2}}},
+        ))
+        self.assertEqual(tokens.from_codex(events), {"input": 30, "cached": 10, "cache_write": 2,
+                                                     "output": 12, "reasoning": 5, "total": 54})
+
+    def test_raw_elm_responses_usage_does_not_add_reasoning_twice(self):
+        usage = {"input_tokens": 25, "input_tokens_details": {"cache_write_tokens": 0, "cached_tokens": 0},
+                 "output_tokens": 48, "output_tokens_details": {"reasoning_tokens": 41}, "total_tokens": 73}
+        event = json.dumps({"type": "turn.completed", "usage": usage})
+        self.assertEqual(tokens.from_codex(event), {"input": 25, "cached": 0, "cache_write": 0,
+                                                    "output": 48, "reasoning": 41, "total": 73})
 
     def test_codex_editor_feedback_stays_readable(self):
         self.assertEqual(codex_messages(CODEX_EVENTS), "Done: added the docs.\nChanged: README.md")
@@ -62,7 +83,7 @@ class Recording(unittest.TestCase):
 
         with patch.object(runner, "run", side_effect=run):
             codex.decide(ArchitectRequest("Add docs", 1, [], {}))
-        self.assertEqual(codex.last_tokens["total"], 20900)
+        self.assertEqual(codex.last_tokens["total"], 20895)
 
 
 class Totals(unittest.TestCase):
@@ -77,6 +98,9 @@ class Totals(unittest.TestCase):
 
         figures = architect_tokens([Task()], {"local_lines": 400, "architect_lines": 120})
         self.assertEqual(figures["premium_tokens"], 46000)
+        self.assertEqual(figures["architect_tokens"]["total"], {
+            "input": 39000, "cached": 0, "cache_write": 0, "output": 7000, "reasoning": 0, "total": 46000,
+        })
         self.assertEqual(figures["planning_tokens_per_local_line"], 25)
         self.assertEqual(figures["writing_tokens_per_architect_line"], 300)
         rows = token_rows(figures)

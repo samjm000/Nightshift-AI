@@ -90,9 +90,20 @@ def enqueue(home: Path, db: Database, config, name: str) -> str:
                               "would not be comparable.", "configuration")
     model = re.sub(r"[^a-z0-9]+", "-", (config.executor.model or "mock").lower()).strip("-")[:20]
     label = f"bench-{name}-{model}-{date.today().strftime('%m%d')}-{uuid4().hex[:4]}"
-    for task in suite["tasks"]:
+    experiment_run_id = ""
+    experiment_plan = home / "experiment.json"
+    if experiment_plan.is_file():
+        try:
+            experiment = json.loads(experiment_plan.read_text(encoding="utf-8"))
+            running = [entry["id"] for entry in experiment.get("runs", []) if entry.get("status") == "running"]
+            experiment_run_id = running[0] if len(running) == 1 else ""
+        except (OSError, ValueError, KeyError, TypeError):
+            experiment_run_id = ""
+    for index, task in enumerate(suite["tasks"], 1):
+        extra = {"pinned_base": suite["start_commit"], "benchmark": name,
+                 "benchmark_task_index": index, "branch": f"nightshift/{label}"}
+        if experiment_run_id:
+            extra["experiment_run_id"] = experiment_run_id
         db.add(task["description"], config.project.repository, config.project.protected_branch,
-               task["steps"], brief=task["brief"],
-               extra={"pinned_base": suite["start_commit"], "benchmark": name,
-                      "branch": f"nightshift/{label}"})
+               task["steps"], brief=task["brief"], extra=extra)
     return label

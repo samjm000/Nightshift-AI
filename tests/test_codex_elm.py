@@ -6,11 +6,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from nightshift import usage
+from nightshift import readiness
 from nightshift.config import ArchitectSettings, Config
 from nightshift.errors import NightShiftError
 from nightshift.executors.architect import CodexEditor
 from nightshift.process import Result, Runner, redact
-from nightshift.providers.base import ArchitectRequest, Plan
+from nightshift.providers.base import ArchitectRequest, Decision, Plan
 from nightshift.providers.codex import CodexArchitect
 from nightshift.providers.codex_settings import environment, settings_info
 from nightshift.readiness import architect_signed_in
@@ -103,6 +104,25 @@ class CodexElmExecution(unittest.TestCase):
         self.assertEqual((state, detail), ("ok", "ELM answered in 1s."))
         live.assert_called_once()
         self.assertTrue(all("login" not in call.args[0] for call in run.call_args_list))
+
+    def test_custom_readiness_tokens_are_saved_as_experiment_overhead(self):
+        config = Config()
+        config.architect.providers = {"codex": {"args": ELM_ARGS}}
+        adapter = type("Adapter", (), {
+            "decide": lambda self, request: (
+                setattr(self, "last_tokens", {"input": 25, "cached": 0, "cache_write": 0,
+                                               "output": 48, "reasoning": 41, "total": 73}) or
+                Decision("implement", "A plan", Plan("Add greeting", "Write it", ["hello.txt"]))),
+        })()
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / "experiment.json").write_text("{}")
+            with patch("nightshift.readiness.architect_for", return_value=adapter):
+                self.assertEqual(readiness.live_check("codex", config, home)[0], "ok")
+            records = json.loads((home / "architect-overhead.json").read_text())
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["phase"], "readiness")
+        self.assertEqual(records[0]["tokens"]["reasoning"], 41)
 
 
 class CodexElmUsage(unittest.TestCase):
