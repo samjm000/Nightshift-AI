@@ -35,6 +35,40 @@ CONTROL = "none"
 FILE_RESULT = re.compile(r"^(passed|FAILED)  (\S+\.\w+)$", re.MULTILINE)
 
 
+def is_pytest(command: list[str]) -> bool:
+    """A validation command that runs pytest, directly or as `python -m pytest`."""
+    return any(part in {"pytest", "py.test"} or Path(part).name in {"pytest", "py.test"} for part in command)
+
+
+def _test_file(dotted: str, worktree: Path) -> str | None:
+    """The repo-relative file a JUnit classname such as `pkg.tests.test_x.TestCase` came from."""
+    parts = [part for part in dotted.split(".") if part]
+    for end in range(len(parts), 0, -1):
+        candidate = Path(*parts[:end]).with_suffix(".py")
+        if (worktree / candidate).is_file():
+            return candidate.as_posix()
+    return None
+
+
+def pytest_files(report: Path, worktree: Path) -> dict[str, bool]:
+    """Per-file results from pytest's --junitxml report: a file passes when none of its tests
+    failed or errored (skips count as passes). A file that failed to import appears as one
+    errored test case named after the module. Unreadable or missing reports give {}."""
+    import xml.etree.ElementTree as ElementTree
+    try:
+        root = ElementTree.parse(report).getroot()
+    except (OSError, ElementTree.ParseError):
+        return {}
+    files: dict[str, bool] = {}
+    for case in root.iter("testcase"):
+        name = case.get("file") or _test_file(case.get("classname") or case.get("name") or "", worktree)
+        if not name:
+            continue
+        broken = case.find("failure") is not None or case.find("error") is not None
+        files[name] = files.get(name, True) and not broken
+    return files
+
+
 def experiment_home(root: Path, name: str) -> Path:
     if not NAME.fullmatch(name):
         raise NightShiftError("Experiment names use lowercase letters, digits and hyphens (up to 32).",
@@ -259,7 +293,8 @@ def acceptance_files(home: Path, task: int) -> list[Path]:
 
 def score(home: Path, plan: dict, entry: dict, runner: Runner) -> dict:
     """Copy the hidden tests onto the run's branch and run the project's checks. With per-file
-    results (the Godot runner) one run scores every task; otherwise each task is run alone."""
+    results (the Godot runner, or pytest's JUnit report) one run scores every task and finds
+    regressions; otherwise each task is run alone."""
     config = load(home / "config.yaml")
     clone = Path(config.project.repository)
     git = Git(runner)
@@ -286,11 +321,17 @@ def score(home: Path, plan: dict, entry: dict, runner: Runner) -> dict:
                 shutil.copyfile(home / "acceptance" / str(task) / name, target)
         return scratch
 
+    report = scratch.with_name(f"{entry['id']}-junit.xml")
+    report.unlink(missing_ok=True)
+    commands = [[*command, f"--junitxml={report}"] if is_pytest(command) else command
+                for command in config.validation.commands]
     try:
         worktree = checkout(list(with_files))
-        outcome = validate(runner, worktree, config.validation.commands, timeout)
+        outcome = validate(runner, worktree, commands, timeout)
         output = "\n".join(result.stdout + result.stderr for result in outcome)
         per_file = {path: state == "passed" for state, path in FILE_RESULT.findall(output)}
+        if not per_file:
+            per_file = pytest_files(report, worktree)
         hidden = {name.as_posix() for files in with_files.values() for name in files}
         if per_file:
             for task, files in with_files.items():
