@@ -1042,7 +1042,7 @@ def detach_run(home: Path, args: argparse.Namespace) -> int:
     for _ in range(30):
         if process.poll() is not None:
             print(log.read_text(encoding="utf-8", errors="replace")[-2000:], end="")
-            return process.returncode or 1
+            return process.returncode if process.returncode is not None else 1
         if current_night(home):
             break
         sleep(0.5)

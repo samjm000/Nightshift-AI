@@ -95,6 +95,7 @@ class CodexElmExecution(unittest.TestCase):
             "json", "sandbox", "ephemeral", "ignore-user-config", "ignore-rules", "skip-git-repo-check",
             "disable", "config", "output-schema", "output-last-message", "color", "image", "model"))
         with patch.dict(os.environ, {"ELM_API_KEY": "elm-test-secret"}), \
+                patch("nightshift.readiness.shutil.which", return_value="/usr/bin/codex"), \
                 patch("nightshift.readiness.live_check", return_value=("ok", "ELM answered in 1s.")) as live:
             with patch.object(runner, "run", return_value=Result(["codex", "exec", "--help"], 0,
                                                                     help_text, "", False, 0)) as run:
