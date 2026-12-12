@@ -19,6 +19,7 @@ from ..process import Result, Runner, adapter_failure, require_flags
 from ..providers.base import Plan
 from ..providers.antigravity import WORKSPACE_EXTENSIONS, AntigravityArchitect, settings_profile
 from ..providers.codex import DISABLED as CODEX_DISABLED
+from ..providers.codex_settings import environment as codex_environment, settings_info
 from ..providers.contract import result_event
 from .base import Executor
 
@@ -139,6 +140,7 @@ class CodexEditor(Executor):
         self.feedback: dict = {}
 
     def implement(self, plan: Plan, worktree: Path) -> Result:
+        settings_info(self.settings)
         for name in plan.files:
             safe_path(worktree, name)
         with TemporaryDirectory(prefix="nightshift-codex-edit-") as directory:
@@ -155,7 +157,7 @@ class CodexEditor(Executor):
                 "--json", *self.settings.args, "-",
             ], worktree, self.settings.timeout_seconds,
                 input_text=with_files(takeover_prompt(plan, self.feedback), plan, worktree),
-                env={name: os.environ[name] for name in ("CODEX_HOME",) if name in os.environ})
+                env=codex_environment(self.settings))
         from ..tokens import from_codex
         self.last_tokens = from_codex(result.stdout)
         result = replace(result, stdout=codex_messages(result.stdout))

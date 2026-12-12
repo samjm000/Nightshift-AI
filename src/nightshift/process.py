@@ -19,7 +19,7 @@ SECRET_TEXT = re.compile(
     r"(?im)((?:[\w-]*(?:token|secret|password|passwd|api[_-]?key|credential)[\w-]*|authorization)"
     r"""["']?\s*[:=]\s*['"]?(?:bearer\s+)?)([^\s"',;}]+)"""
 )
-TOKEN = re.compile(r"\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{8,}|github_pat_[\w_]{8,}|AKIA[A-Z0-9]{16})\b")
+TOKEN = re.compile(r"\b(?:elm-[\w-]{8,}|sk-[\w-]{8,}|gh[pousr]_[\w]{8,}|github_pat_[\w_]{8,}|AKIA[A-Z0-9]{16})\b")
 PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.S)
 URL_AUTH = re.compile(r"(https?://)[^/\s@]+@", re.I)
 

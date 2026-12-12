@@ -641,7 +641,7 @@ class Api:
         if refresh:
             runner = Runner()
             for name in config.architect.preferred():
-                if name in usage.REPORTED:
+                if usage.reports_plan_limits(config, name):
                     try:
                         reading = usage.probe(name, runner, config.architect.for_provider(name).executable)
                     except (NightShiftError, OSError) as exc:
