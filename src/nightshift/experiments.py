@@ -153,6 +153,9 @@ def create(root: Path, source_config: Config, name: str, *, tasks_file: Path, ac
     config.architect.order = [architect]
     config.executor = source_config.executor
     config.executor.context_window = context
+    # The attempt settings come from the user's config, so the experiment runs as their nights do.
+    for setting in ("max_attempts", "architect_takeover", "rotate_writers"):
+        setattr(config.execution, setting, getattr(source_config.execution, setting))
     config.execution.max_runtime_minutes = budget_minutes
     config.execution.max_tasks_per_run = max(len(tasks), config.execution.max_tasks_per_run)
     config.execution.auto_push = False
