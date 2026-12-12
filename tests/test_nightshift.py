@@ -675,7 +675,8 @@ class Workspace(unittest.TestCase):
             self.assertTrue(editor.implement(Plan("Fix", "Return 42", ["app.py", "new.py"]), self.repo).ok)
         self.assertIn("=== app.py ===\ndef answer():\n    return 41", seen["prompt"])
         self.assertIn("=== new.py (does not exist yet; create it) ===", seen["prompt"])
-        self.assertIn("include_apply_patch_tool=true", seen["argv"])
+        # Codex 0.177 has apply_patch built in and rejects the old include_apply_patch_tool setting.
+        self.assertNotIn("include_apply_patch_tool=true", seen["argv"])
         self.assertEqual(seen["argv"][seen["argv"].index("shell_tool") - 1], "--disable")
 
     def test_requeued_task_resumes_its_night_branch(self):

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import tomllib
 
 from ..config import ArchitectSettings, invalid
@@ -11,8 +10,11 @@ from ..config import ArchitectSettings, invalid
 _PROVIDER = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _SECRET_ENV = re.compile(r"token|secret|pass(?:word|wd)?|api[_-]?key|credential", re.I)
-_KEY_PATH = re.compile(r"^(model_provider|model_providers\.([A-Za-z][A-Za-z0-9_-]*)\.(name|base_url|env_key|wire_api|query_params|http_headers|auth\.command))$")
-_KEYCHAIN_COMMAND = ["security", "find-generic-password", "-s", "elm-api-key", "-w"]
+_KEY_PATH = re.compile(r"^(model_provider|model_providers\.([A-Za-z][A-Za-z0-9_-]*)\.(name|base_url|env_key|wire_api|query_params|http_headers|auth\.command|auth\.args))$")
+# Codex reads auth as a program and its arguments, as in the user's own ~/.codex/config.toml:
+# [model_providers.elm.auth] command = "/usr/bin/security", args = [...].
+_KEYCHAIN_PROGRAM = "/usr/bin/security"
+_KEYCHAIN_ARGS = ["find-generic-password", "-s", "elm-api-key", "-w"]
 
 
 def _parse_config(value: str) -> tuple[str, object]:
@@ -41,8 +43,10 @@ def _parse_config(value: str) -> tuple[str, object]:
     if match.group(3) == "env_key" and (
             not _ENV_NAME.fullmatch(value_parsed) or not _SECRET_ENV.search(value_parsed)):
         raise invalid("Codex env_key must name a secret environment variable, such as ELM_API_KEY.")
-    if match.group(3) == "auth.command" and value_parsed != _KEYCHAIN_COMMAND:
-        raise invalid("Codex auth.command is restricted to the elm-api-key macOS Keychain lookup.")
+    if (match.group(3) == "auth.command" and value_parsed != _KEYCHAIN_PROGRAM) or (
+            match.group(3) == "auth.args" and value_parsed != _KEYCHAIN_ARGS):
+        raise invalid("Codex auth is restricted to the elm-api-key macOS Keychain lookup "
+                      f"({_KEYCHAIN_PROGRAM} {' '.join(_KEYCHAIN_ARGS)}).")
     return key, value_parsed
 
 
@@ -84,6 +88,9 @@ def settings_info(settings: ArchitectSettings) -> dict:
                 elif key.endswith(".auth.command"):
                     command_auth = True
         index += 2
+    auth_keys = {key for key in seen if key.endswith((".auth.command", ".auth.args"))}
+    if auth_keys and len(auth_keys) != 2:
+        raise invalid("Codex Keychain auth needs both auth.command and auth.args.")
     if provider_names and (not provider or provider_names != {provider}):
         raise invalid("Codex model_providers settings must match the configured model_provider.")
     if env_key and command_auth:
@@ -107,7 +114,7 @@ def credential_status(settings: ArchitectSettings) -> tuple[bool, str]:
     if not info["custom"]:
         return True, ""
     if info["command_auth"]:
-        if not shutil.which("security"):
+        if not os.access(_KEYCHAIN_PROGRAM, os.X_OK):
             return False, "The macOS Keychain command is unavailable."
         return True, ""
     name = info["env_key"]

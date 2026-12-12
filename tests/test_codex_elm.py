@@ -45,9 +45,20 @@ class CodexElmSettings(unittest.TestCase):
     def test_keychain_command_is_narrowly_allowed(self):
         settings = ArchitectSettings("codex", args=[
             "--config", 'model_provider="elm"', "--config",
-            'model_providers.elm.auth.command=["security", "find-generic-password", "-s", "elm-api-key", "-w"]',
+            'model_providers.elm.auth.command="/usr/bin/security"', "--config",
+            'model_providers.elm.auth.args=["find-generic-password", "-s", "elm-api-key", "-w"]',
         ])
         self.assertTrue(settings_info(settings)["command_auth"])
+        for auth in (['model_providers.elm.auth.command="/usr/bin/security"'],
+                     ['model_providers.elm.auth.command="/bin/sh"',
+                      'model_providers.elm.auth.args=["find-generic-password", "-s", "elm-api-key", "-w"]'],
+                     ['model_providers.elm.auth.command="/usr/bin/security"',
+                      'model_providers.elm.auth.args=["find-generic-password", "-s", "other", "-w"]']):
+            args = ["--config", 'model_provider="elm"']
+            for item in auth:
+                args += ["--config", item]
+            with self.subTest(auth=auth), self.assertRaises(NightShiftError):
+                settings_info(ArchitectSettings("codex", args=args))
 
     def test_credential_environment_is_minimal(self):
         settings = ArchitectSettings("codex", args=ELM_ARGS)

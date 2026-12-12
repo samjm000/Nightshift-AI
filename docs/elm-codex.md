@@ -15,7 +15,7 @@ architect:
       timeout_seconds: 900
       args:
         - --model
-        - gpt-6-luna
+        - gpt-6.2-sol
         - --config
         - model_provider="elm"
         - --config
@@ -25,10 +25,13 @@ architect:
         - --config
         - model_providers.elm.wire_api="responses"
         - --config
-        - model_providers.elm.auth.command=["security", "find-generic-password", "-s", "elm-api-key", "-w"]
+        - model_providers.elm.auth.command="/usr/bin/security"
+        - --config
+        - model_providers.elm.auth.args=["find-generic-password", "-s", "elm-api-key", "-w"]
 ```
 
-The Keychain command is deliberately fixed to the `elm-api-key` service. NightShift does not read
+Codex CLI 0.177 reads `auth.command` as one program and `auth.args` as its arguments, as in
+`~/.codex/config.toml`; it rejects a list in `auth.command`. The Keychain command is deliberately fixed to the `elm-api-key` service. NightShift does not read
 the key from Keychain or place it in its config; Codex invokes the command when it needs the key.
 The provider config parser rejects other `auth.command` values and any Codex args that could
 override the sandbox, approval policy, or disabled tools.

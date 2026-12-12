@@ -149,8 +149,6 @@ class CodexEditor(Executor):
                 self.settings.executable, "exec", "--sandbox", "workspace-write", "--ephemeral",
                 "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--color", "never",
                 "--config", 'web_search="disabled"', "--config", 'approval_policy="never"',
-                # Its own patch tool: without it, edits go through the shell, which is off, and Codex hangs.
-                "--config", "include_apply_patch_tool=true",
                 "--config", f"sqlite_home={json.dumps(str(runtime))}",
                 "--config", f"log_dir={json.dumps(str(runtime))}",
                 *(value for feature in CODEX_DISABLED for value in ("--disable", feature)),
