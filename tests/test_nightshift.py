@@ -103,6 +103,8 @@ class Workspace(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", task.branch), task.commit_sha)
         self.assertRegex(task.branch, r"^nightshift/\d{2}-\d{2}-\d{4}$")
         self.assertEqual(git(self.repo, "log", "-1", "--format=%s", task.branch), "Demo task")
+        self.assertEqual(task.report["accepted_commits"][0]["sha"], task.commit_sha)
+        self.assertTrue(task.report["accepted_commits"][0]["time"])
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         out = self.home / "reports"
         self.assertIn("completed", write_reports(out, [task]).read_text())
@@ -886,6 +888,8 @@ class Workspace(unittest.TestCase):
         self.assertEqual([step["description"] for step in task.report["steps"]],
                          ["Add the walk map", "Use it for the player"])
         self.assertTrue(all(step.get("commit") for step in task.report["steps"]))
+        self.assertTrue(all(step.get("commit_at") and isinstance(step.get("file_sizes"), dict)
+                            for step in task.report["steps"]))
         self.assertEqual([attempt["step"] for attempt in task.report["attempts"]], [1, 2])
         # Only the first plan may split; steps aren't split again.
         self.assertEqual(seen[0], (None, True))

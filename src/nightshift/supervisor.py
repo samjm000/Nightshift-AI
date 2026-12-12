@@ -598,8 +598,17 @@ class Supervisor:
         step = task.next_step
         if step is not None:
             steps = report["steps"]
+            accepted_at = timestamp()
+            paths = sorted(set(plan.files))
+            sizes = {}
+            for name in paths:
+                path = root / name
+                try:
+                    sizes[name] = path.stat().st_size if path.is_file() else None
+                except OSError:
+                    sizes[name] = None
             steps[step - 1].update(
-                completed_at=timestamp(), architect=task.architect, files=sorted(set(plan.files)),
+                completed_at=accepted_at, architect=task.architect, files=paths, file_sizes=sizes,
                 tree=tree, review=review.summary, validation_commands=len(attempt.get("tests", [])),
             )
             if step < len(steps) and not auto_commit:
@@ -647,6 +656,7 @@ class Supervisor:
         if not checkpoint["auto_commit"] and self.git.run(root, "write-tree").strip() != checkpoint["tree"]:
             raise NightShiftError("Validated index changed before completion.", "permission")
         commit = self.git.commit(task, root, checkpoint["tree"], step) if checkpoint["auto_commit"] else None
+        committed_at = timestamp() if commit else None
         report = task.report
         report.pop("error", None)
         steps = report.get("steps", [])
@@ -655,6 +665,10 @@ class Supervisor:
         commits = report.setdefault("commits", [])
         if commit and commit not in commits:
             commits.append(commit)
+        if commit:
+            report.setdefault("accepted_commits", []).append({"sha": commit, "time": committed_at, "step": step})
+        if step is not None and steps:
+            steps[step - 1]["commit_at"] = committed_at
         if step is not None and step < len(steps):
             # The next step builds on this commit; the worktree's HEAD already points at it.
             state = State.PLANNING if task.status in ACTIVE else State.PENDING
@@ -724,18 +738,24 @@ class Supervisor:
                 reason = "reserve"
                 failure = NightShiftError(f"{connection.name}: {reserved}.", "rate_limit")
             else:
-                def record_call(tokens, error, retry_index, elapsed):
+                def record_call(tokens, error, retry_index, call_started_at, call_started):
                     nonlocal task
                     report = task.report
+                    finished_at = timestamp()
+                    elapsed = max(0.0, monotonic() - call_started)
+                    output_tokens = (tokens or {}).get("output")
                     call = {
                         "architect": connection.name, "phase": task.status.value, "step": request.step,
-                        "attempt": request.attempt, "seconds": round(elapsed, 2),
+                        "attempt": request.attempt, "started_at": call_started_at,
+                        "finished_at": finished_at, "seconds": round(elapsed, 3),
                         "corrective": request.feedback.get("outcome") in {"failed", "no_changes"}
                         and task.status == State.PLANNING,
-                        "time": timestamp(), "tokens": tokens,
+                        "time": finished_at, "tokens": tokens,
                         "outcome": "failed" if error else "success",
                         "error_kind": getattr(error, "kind", "unexpected") if error else None,
                         "retry_index": retry_index,
+                        "output_tokens_per_second": round(output_tokens / elapsed, 2)
+                        if output_tokens and elapsed > 0 else None,
                     }
                     report.setdefault("architect_calls", []).append(call)
                     task = self.update(task, report=redact(report))
@@ -744,19 +764,19 @@ class Supervisor:
                     asked = replace(request, handovers=task.report.get("handovers", []), ledger=render_ledger(task))
                     for retry_index in range(2):
                         connection.adapter.last_tokens = None
-                        started = monotonic()
+                        call_started_at, started = timestamp(), monotonic()
                         try:
                             decision = connection.adapter.decide(asked)
                         except Exception as exc:
                             record_call(getattr(connection.adapter, "last_tokens", None), exc,
-                                        retry_index, monotonic() - started)
+                                        retry_index, call_started_at, started)
                             # A garbled reply is usually a one-off: ask the same architect once more
                             # before handing the task to the next one.
                             if isinstance(exc, NightShiftError) and exc.kind == "protocol" and retry_index == 0:
                                 continue
                             raise
                         record_call(getattr(connection.adapter, "last_tokens", None), None,
-                                    retry_index, monotonic() - started)
+                                    retry_index, call_started_at, started)
                         break
                     return task, decision
                 except NightShiftError as exc:
