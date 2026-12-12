@@ -1171,14 +1171,14 @@ function renderUsageRows() {
         <div class="read">${row.fetched_at ? `Read ${agoText(row.fetched_at)}` : "Not read yet: press Refresh."}</div>
         <div class="gauges">${gauge(row, "five_hour")}${gauge(row, "weekly")}</div>
         ${row.at_reserve ? `<div class="warning">At your reserve: ${escapeHtml(row.at_reserve)}. Tonight its work goes to the next architect.</div>` : ""}`
-      : `<div class="silent">${escapeHtml(row.label)} doesn't report its limits, so NightShift can't keep a reserve for it.</div>`}
+      : `<div class="silent">${escapeHtml(row.note || `${row.label} doesn't report its limits, so NightShift can't keep a reserve for it.`)}</div>`}
     </div>`).join("")
     : `<div class="empty"><svg><use href="#i-gauge"/></svg><strong>No architects yet</strong>Choose them in Setup.</div>`;
   setHtml($("#usage"), "usage", html);
 }
 
 async function renderUsage(refreshNow = false) {
-  if (refreshNow) say("Asking Claude and Codex…");
+  if (refreshNow) say("Refreshing reported plan limits…");
   const data = await api("usage", refreshNow);
   usageRows = data.rows;
   renderUsageRows();

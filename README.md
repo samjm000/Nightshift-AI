@@ -191,7 +191,7 @@ Use the official CLI sign-in for each additional architect you want in your queu
 
 | Architect | Setup |
 | --- | --- |
-| Codex | Run `codex login` and complete ChatGPT sign-in. `nightshift architect check codex` sends one synthetic planning request. [Codex authentication](https://learn.chatgpt.com/docs/auth) |
+| Codex | Run `codex login` for ChatGPT sign-in, or configure an API-compatible provider. `nightshift architect check codex` sends one synthetic planning request. See [ELM with Codex](docs/elm-codex.md). [Codex authentication](https://learn.chatgpt.com/docs/auth) |
 | Antigravity | Start `agy` to complete browser sign-in. Configure the planning-only rules below before running `nightshift architect check agy`. [Antigravity headless mode](https://antigravity.google/docs/cli/headless/) |
 | Grok Build | Run `GROK_HOME="$HOME/.nightshift/provider-homes/grok" grok login`. Use the matching path if you set `NIGHTSHIFT_HOME` or `--home`. This keeps the NightShift login profile separate from everyday Grok plugins and settings. Then run `nightshift architect check grok`. [Grok CLI settings](https://docs.grok.com/build/settings) |
 
@@ -416,21 +416,26 @@ the run stays attached to the terminal, and Ctrl+C stops it the same safe way as
 
 ## Plan usage and reserves
 
-The **Usage** tab shows how much of each AI plan's 5-hour and weekly limits is used, as a dial
-per window, with when each resets. Set a **reserve** to keep part of a plan for yourself: once
+The **Usage** tab shows how much of each reported AI plan's 5-hour and weekly limits is used, as a dial
+per window, with when each resets. API-key providers such as ELM show that tokens are counted but
+have no plan limits. Set a **reserve** to keep part of a plan for yourself: once
 only the reserve is left, NightShift hands that architect's work to the next one in the queue,
 and if every architect is at its reserve the night stops and says why. Unset reserves are 5%.
 
 Claude Code reports its limits on every call, so a night keeps the reading fresh at no cost.
-Codex only saves them in a session, so NightShift asks it with a tiny prompt at most every half
-hour (and on **Refresh**), then removes that session. Antigravity doesn't report its limits.
+Codex signed in through ChatGPT only saves them in a session, so NightShift asks it with a tiny
+prompt at most every half hour (and on **Refresh**), then removes that session. API-key Codex
+providers don't use these plan readings. Antigravity doesn't report its limits.
 
 ```sh
 nightshift usage                                   # the latest readings and reserves
-nightshift usage --refresh                         # ask Claude and Codex now
+nightshift usage --refresh                         # refresh the available plan readings
 nightshift usage reserve codex --weekly 20         # keep 20% of Codex's week for yourself
 nightshift usage reserve claude --five-hour 10 --weekly 25
 ```
+
+Plan reserves apply to ChatGPT-plan Codex sign-in. An API-key Codex provider such as ELM has no
+plan reserve; its reported tokens are still counted. See [ELM with Codex](docs/elm-codex.md).
 
 ## Run and recover
 

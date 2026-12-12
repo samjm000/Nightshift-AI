@@ -182,6 +182,17 @@ def reserves(config, name: str) -> dict:
     return {window: int(chosen.get(window, DEFAULT_RESERVE)) for window in WINDOWS}
 
 
+def reports_plan_limits(config, name: str) -> bool:
+    """Custom Codex providers have API usage, not the user's ChatGPT plan windows."""
+    if name not in REPORTED:
+        return False
+    if name == "codex":
+        from .providers.codex_settings import settings_info
+        if settings_info(config.architect.for_provider(name))["custom"]:
+            return False
+    return True
+
+
 def at_reserve(snapshot: dict | None, reserve: dict) -> str:
     """Why this architect should be left alone now, or '' if it has room."""
     for window in WINDOWS:
@@ -202,7 +213,7 @@ def guard(home: Path, config, name: str, runner, executable: str = "") -> Callab
     """Checked before each call to an architect: refreshes a stale reading, then compares it
     with the reserve. A tool that can't be read never blocks the night."""
     def check() -> str:
-        if name not in REPORTED:
+        if not reports_plan_limits(config, name):
             return ""
         snapshot = current(home, name)
         if snapshot is None or now() - snapshot.get("fetched_at", 0) > STALE_SECONDS:
@@ -222,15 +233,18 @@ def overview(home: Path, config) -> list[dict]:
     for name in config.architect.preferred():
         if name == "mock":
             continue
-        snapshot = current(home, name)
-        reserve = reserves(config, name)
+        reported = reports_plan_limits(config, name)
+        snapshot = current(home, name) if reported else None
+        reserve = reserves(config, name) if reported else {}
         rows.append({
-            "key": name, "label": ARCHITECT_LABELS.get(name, name), "reported": name in REPORTED,
+            "key": name, "label": ARCHITECT_LABELS.get(name, name), "reported": reported,
+            "note": "ELM: tokens counted, no plan limits" if name == "codex" and not reported else "",
             "plan": (snapshot or {}).get("plan", ""),
             "fetched_at": (snapshot or {}).get("fetched_at"),
-            "windows": {window: (snapshot or {}).get("windows", {}).get(window) for window in WINDOWS},
+            "windows": ({window: (snapshot or {}).get("windows", {}).get(window) for window in WINDOWS}
+                        if reported else {}),
             "reserve": reserve,
-            "at_reserve": at_reserve(snapshot, reserve),
+            "at_reserve": at_reserve(snapshot, reserve) if reported else "",
         })
     return rows
 

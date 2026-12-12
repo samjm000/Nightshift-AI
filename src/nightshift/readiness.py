@@ -25,6 +25,7 @@ from .managed_tools import find_github_cli
 from .process import Runner, redact
 from .providers.base import ArchitectRequest
 from .providers.registry import architect_for
+from .providers.codex_settings import credential_status, settings_info
 from .test_runner import validate
 from .executors.aider import CHARS_PER_TOKEN, file_budget, needed_tokens
 
@@ -62,6 +63,14 @@ def architect_signed_in(name: str, config: Config, runner: Runner, home: Path, c
         method = data.get("authMethod") or data.get("subscriptionType") or ""
         return "ok", "Signed in" + (f" ({method})" if isinstance(method, str) and method else "") + "."
     if name == "codex":
+        info = settings_info(settings)
+        if info["custom"]:
+            configured, detail = credential_status(settings)
+            if not configured:
+                return "fail", detail
+            # A provider-backed API key has no Codex login status. Prove auth and structured
+            # output with the same tiny request used by the explicit live check.
+            return live_check(name, config, home)
         result = runner.run([settings.executable, "login", "status"], cwd, 15, env=adapter.environment())
         if not result.ok:
             return "fail", "Codex is signed out."
@@ -172,7 +181,8 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
                 continue
             try:
                 state, detail = architect_signed_in(name, config, runner, home, Path(directory))
-                if live and state != "fail":
+                custom_codex = (name == "codex" and settings_info(config.architect.for_provider(name))["custom"])
+                if live and state != "fail" and not custom_codex:
                     state, detail = live_check(name, config, home)
             except NightShiftError as exc:
                 state, detail = "fail", str(exc)

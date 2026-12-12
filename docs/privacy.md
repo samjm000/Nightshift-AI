@@ -15,9 +15,11 @@ Night Shift does not:
 - send telemetry, crash reports or usage statistics;
 - upload benchmark results;
 - include advertising or tracking code;
-- ask for, read or store provider passwords or tokens. Every sign-in happens in the
+- ask for or store provider passwords or tokens. Sign-in normally happens in the
   provider's own official tool (`claude auth login`, `codex login`, `gh auth login` and
-  so on). Night Shift only asks those tools whether you are signed in.
+  so on). For an API-key Codex provider, NightShift can pass a specifically configured
+  environment variable to Codex without saving it; the Keychain `auth.command` option
+  lets Codex retrieve the key directly instead.
 
 ## What the providers you choose receive
 
@@ -26,12 +28,12 @@ part of the work, under its own terms and data policy:
 
 | Tool | Receives |
 |---|---|
-| Your architect (Claude Code, OpenAI Codex, Google Antigravity) | The task, its checklist and notes, a bounded list of file names and excerpts, the ledger, validation output and the proposed change for review. Files that look like credentials (`.env*`, keys, `.ssh`, `.aws`) are never offered. |
+| Your architect (Claude Code, OpenAI Codex, Google Antigravity) | The task, its checklist and notes, a bounded list of file names and excerpts, the ledger, validation output and the proposed change for review. Files that look like credentials (`.env*`, keys, `.ssh`, `.aws`) are never offered. A configured API-key Codex provider also receives its credential from the configured environment variable or Keychain command. |
 | Your local model (LM Studio, Ollama) | The files it is asked to edit, with the architect's instructions. It runs on your computer or your private network; Night Shift refuses public internet addresses. |
 | GitHub, through GitHub CLI and Git | The commits on the `nightshift/` branch and the draft pull request's title and summary, when publishing is on. |
 
-Logs and reports pass through redaction for common secret formats, but project-specific
-secrets may use other formats: review reports before sharing them.
+Logs and reports pass through redaction for common secret formats, including ELM key strings,
+but project-specific secrets may use other formats: review reports before sharing them.
 
 ## Sharing results
 

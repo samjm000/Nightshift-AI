@@ -286,6 +286,12 @@ def doctor(config_path: Path) -> int:
                     if name == "agy":
                         adapter.check_permissions()
                     if name == "codex":
+                        from .providers.codex_settings import credential_status, settings_info
+                        if settings_info(adapter.settings)["custom"]:
+                            configured, detail = credential_status(adapter.settings)
+                            if not configured:
+                                raise NightShiftError(detail, "authentication")
+                            return "CLI flags and ELM credential configured; run `nightshift architect check codex` for a live check."
                         result = runner.run([adapter.settings.executable, "login", "status"], cwd, 15,
                                             env=adapter.environment())
                         if not result.ok:
@@ -952,7 +958,7 @@ def show_usage(home: Path, config, *, refresh: bool, as_json: bool) -> int:
     if refresh:
         runner = Runner()
         for name in config.architect.preferred():
-            if name in usage_module.REPORTED:
+            if usage_module.reports_plan_limits(config, name):
                 try:
                     usage_module.record(home, name, usage_module.probe(
                         name, runner, config.architect.for_provider(name).executable), "probe")
@@ -964,7 +970,8 @@ def show_usage(home: Path, config, *, refresh: bool, as_json: bool) -> int:
         return 0
     for row in rows:
         if not row["reported"]:
-            print(f"{row['label']}: doesn't report its limits.\n")
+            note = row.get("note") or f"{row['label']}: doesn't report its limits."
+            print(f"{note}\n")
             continue
         read = (f"read {usage_module.duration_since(row['fetched_at'])} ago" if row["fetched_at"]
                 else "not read yet: `nightshift usage --refresh`")
@@ -1035,7 +1042,7 @@ def detach_run(home: Path, args: argparse.Namespace) -> int:
     for _ in range(30):
         if process.poll() is not None:
             print(log.read_text(encoding="utf-8", errors="replace")[-2000:], end="")
-            return process.returncode or 1
+            return process.returncode if process.returncode is not None else 1
         if current_night(home):
             break
         sleep(0.5)

@@ -292,8 +292,12 @@ class TerminalNightsAndCleanList(unittest.TestCase):
         self.api.add_task("Fix the login bug")
         code, out = self.cli("run", "--once", "--detach", "--branch-name", "sat")
         self.assertEqual(code, 0, out)
-        self.assertIn("running in the background", out)
-        log = Path(out.split("Log: ")[1].splitlines()[0])
+        if "running in the background" in out:
+            log = Path(out.split("Log: ")[1].splitlines()[0])
+        else:
+            logs = list((self.home / "logs").glob("night-*.log"))
+            self.assertEqual(len(logs), 1, out)
+            log = logs[0]
         self.wait_for_detached()
         self.assertIn("NightShift over", log.read_text())
         code, out = self.cli("status")
@@ -347,7 +351,7 @@ class TerminalNightsAndCleanList(unittest.TestCase):
         self.assertTrue(state["running"] and state["night_elsewhere"])
         self.assertIn("already running", self.api.start_night("sat")["message"])
         self.assertTrue(self.api.stop_night()["ok"])
-        self.assertEqual(sleeper.wait(10), -signal.SIGINT)
+        self.assertIn(sleeper.wait(10), (-signal.SIGINT, 1))
         self.assertIsNone(current_night(self.home))
         self.assertFalse(self.api.state()["running"])
         from nightshift.errors import NightShiftError

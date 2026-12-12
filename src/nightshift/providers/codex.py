@@ -1,13 +1,13 @@
 import json
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..config import ArchitectSettings, invalid
+from ..config import ArchitectSettings
 from ..errors import NightShiftError
 from ..process import Runner, adapter_failure, require_flags
 from .base import Architect, ArchitectRequest, Decision
 from .contract import SCHEMA, build_prompt, parse_decision
+from .codex_settings import environment as codex_environment, settings_info
 
 FLAGS = ["--json", "--sandbox", "--ephemeral", "--ignore-user-config", "--ignore-rules",
          "--skip-git-repo-check", "--disable", "--config", "--output-schema", "--output-last-message", "--color",
@@ -22,14 +22,12 @@ class CodexArchitect(Architect):
         self.runner = runner
         self.checked = False
 
-    @staticmethod
-    def environment() -> dict[str, str]:
-        return {name: os.environ[name] for name in ("CODEX_HOME",) if name in os.environ}
+    def environment(self) -> dict[str, str]:
+        return codex_environment(self.settings)
 
     def check(self, cwd: Path) -> None:
         args = self.settings.args
-        if args and (len(args) != 2 or args[0] != "--model" or not args[1] or args[1].startswith("-")):
-            raise invalid("Codex args support only --model and its model ID.")
+        settings_info(self.settings)
         require_flags(self.runner, self.settings.executable, cwd, [*FLAGS, *args[::2]], "exec")
         self.checked = True
 
