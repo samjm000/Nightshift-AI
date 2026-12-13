@@ -36,6 +36,12 @@ MAX_SPLIT = 8
 MAX_INCREMENTS = 10
 
 
+def session_key(task: Task) -> str:
+    """Architect sessions last one checklist step: each step starts with the full briefing, and
+    its history is only about that step."""
+    return f"{task.id}:step{task.next_step or 0}"
+
+
 class Supervisor:
     def __init__(self, db: Database, config: Config, home: Path, *,
                  architect: Architect | None = None, executor: Executor | None = None,
@@ -446,7 +452,7 @@ class Supervisor:
                 editor = self.editor(writer)
                 editor.feedback = {**feedback, "originals": self.originals(root, plan, accepted_tree)}
                 editor.last_tokens = None
-                editor.session = task.id
+                editor.session = session_key(task)
                 try:
                     result = editor.implement(plan, root)
                 except NightShiftError as exc:
@@ -849,7 +855,7 @@ class Supervisor:
         images = [(label, str(path)) for label, path in images]
         if all(isinstance(connection.adapter, MockArchitect) for connection in self.architects.values()):
             return ArchitectRequest(description, number, [], {}, previous, feedback, step=step,
-                                    brief=brief, images=images, can_split=can_split, session=task.id)
+                                    brief=brief, images=images, can_split=can_split, session=session_key(task))
         tracked = [name for name in self.git.tracked(root) if shareable(name)]
         needles = set(description.lower().split())
         tracked.sort(key=lambda name: (
@@ -878,7 +884,7 @@ class Supervisor:
         return ArchitectRequest(redact(description), number, tracked[:600], redact(excerpts),
                                 previous, redact(feedback), step=step, brief=redact(brief), images=images,
                                 local_model=self.local_model(root, tracked), can_split=can_split,
-                                session=task.id)
+                                session=session_key(task))
 
     def local_model(self, root: Path, tracked: list[str]) -> dict:
         """What the local model can hold, for plans that fit it: the limit and the larger files."""

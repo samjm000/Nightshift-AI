@@ -6,7 +6,7 @@ from ..config import ArchitectSettings
 from ..errors import NightShiftError
 from ..process import Runner, adapter_failure, require_flags
 from .base import Architect, ArchitectRequest, Decision
-from .codex_sessions import CodexSessions, Session, thread_id
+from .codex_sessions import CodexSessions, Session, thread_id, this_turn
 from .contract import SCHEMA, build_prompt, continue_prompt, parse_decision, request_fields
 from .codex_settings import environment as codex_environment, settings_info
 
@@ -140,7 +140,7 @@ class CodexArchitect(Architect):
         result = self.runner.run(argv, cwd, self.settings.timeout_seconds, input_text=prompt,
                                  env=self.environment())
         from ..tokens import from_codex
-        self.last_tokens = from_codex(result.stdout)
+        self.last_tokens = this_turn(session, from_codex(result.stdout))
         session.thread = session.thread or thread_id(result.stdout)
         session.turns = turn
         if schema is None:

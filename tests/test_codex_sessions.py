@@ -17,8 +17,10 @@ from nightshift.providers.codex_sessions import changes
 PLAN = {"status": "implement", "summary": "Add a greeting", "instructions": "Write one line",
         "files": ["hello.txt"]}
 THREAD = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000"
-USAGE = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 80,
-                                                        "output_tokens": 5}})
+def usage(turns):
+    """Codex's report after a turn of a kept session: running totals for the whole session."""
+    return json.dumps({"type": "turn.completed", "usage": {
+        "input_tokens": 100 * turns, "cached_input_tokens": 80 * turns, "output_tokens": 5 * turns}})
 
 
 class Sessions(unittest.TestCase):
@@ -38,7 +40,8 @@ class Sessions(unittest.TestCase):
             Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(PLAN))
         self.rollout.write_text("{}")
         started = json.dumps({"type": "thread.started", "thread_id": THREAD})
-        return Result(argv, 0, started + "\n" + USAGE, "", False, 0)
+        turns = 1 + sum("resume" in call[0] for call in self.calls)
+        return Result(argv, 0, started + "\n" + usage(turns), "", False, 0)
 
     def test_a_task_keeps_one_session_and_later_calls_send_only_what_changed(self):
         adapter = CodexArchitect(ArchitectSettings("codex", executable="codex"), self.runner)
@@ -62,7 +65,9 @@ class Sessions(unittest.TestCase):
         self.assertEqual(sent["ledger_added"], "Attempt 1 failed\n")
         self.assertNotIn("files", sent)
         self.assertNotIn("task", sent)
+        # The second turn's own tokens, not the session's running total.
         self.assertEqual(adapter.last_tokens["total"], 105)
+        self.assertEqual(adapter.last_tokens["output"], 5)
         # The task leaves the run: the session and Codex's saved copy are gone.
         adapter.end_task("task1")
         self.assertFalse(self.rollout.exists())

@@ -26,6 +26,8 @@ class Session:
     # What the session has already been shown: the last request fields, and file hashes.
     sent: dict = field(default_factory=dict)
     seen: dict[str, str] = field(default_factory=dict)
+    # Codex reports a resumed session's usage as running totals for the whole session.
+    usage: dict = field(default_factory=dict)
 
 
 class CodexSessions:
@@ -110,3 +112,13 @@ def file_hash(path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         return ""
+
+
+def this_turn(session: Session, reported: dict | None) -> dict | None:
+    """One turn's tokens from the session's running totals: what's new since the last turn."""
+    if not reported:
+        return reported
+    turn = {key: max(0, (value or 0) - (session.usage.get(key) or 0)) if isinstance(value, (int, float))
+            else value for key, value in reported.items()}
+    session.usage = dict(reported)
+    return turn
