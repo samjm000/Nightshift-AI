@@ -8,6 +8,8 @@ from ..providers.base import Plan
 class Executor(ABC):
     # Tokens an architect editor's last attempt used, in the shared token categories; local models: None.
     last_tokens: dict | None = None
+    # The task an architect editor is working on, for editors that keep a session per task.
+    session: str = ""
 
     @abstractmethod
     def implement(self, plan: Plan, worktree: Path) -> Result:

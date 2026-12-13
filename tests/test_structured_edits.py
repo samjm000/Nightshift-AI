@@ -47,7 +47,7 @@ class StructuredEdits(unittest.TestCase):
         editor = StructuredEditor(codex("Qwen/Qwen3.5-397B-A17B-FP8").for_provider("codex"), None)
         prompts = []
 
-        def complete(prompt, schema, images=()):
+        def complete(prompt, schema, images=(), session=None):
             prompts.append(prompt)
             return {"summary": "Fixed add.", "edits": [
                 {"path": "calc.py", "search": "a - b", "replace": "a + b"}]}

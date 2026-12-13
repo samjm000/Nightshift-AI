@@ -141,10 +141,23 @@ class Supervisor:
             ran.add(task.id)
             if self.merged(task):
                 task = self.rehome(task)
-            completed.append(self.run_task(task))
+            try:
+                completed.append(self.run_task(task))
+            finally:
+                self.end_sessions(task.id)
             if self.stops_night(completed):
                 break
         return completed
+
+    def end_sessions(self, task_id: str) -> None:
+        """Close the sessions architects and editors kept for a task that has left the run."""
+        adapters = [connection.adapter for connection in self.architects.values()]
+        for holder in [*adapters, *(editor for editor in self.editors.values() if editor is not None)]:
+            if end := getattr(holder, "end_task", None):
+                try:
+                    end(task_id)
+                except OSError:
+                    pass
 
     @staticmethod
     def stops_night(run: list[Task]) -> bool:
@@ -433,6 +446,7 @@ class Supervisor:
                 editor = self.editor(writer)
                 editor.feedback = {**feedback, "originals": self.originals(root, plan, accepted_tree)}
                 editor.last_tokens = None
+                editor.session = task.id
                 try:
                     result = editor.implement(plan, root)
                 except NightShiftError as exc:
@@ -835,7 +849,7 @@ class Supervisor:
         images = [(label, str(path)) for label, path in images]
         if all(isinstance(connection.adapter, MockArchitect) for connection in self.architects.values()):
             return ArchitectRequest(description, number, [], {}, previous, feedback, step=step,
-                                    brief=brief, images=images, can_split=can_split)
+                                    brief=brief, images=images, can_split=can_split, session=task.id)
         tracked = [name for name in self.git.tracked(root) if shareable(name)]
         needles = set(description.lower().split())
         tracked.sort(key=lambda name: (
@@ -863,7 +877,8 @@ class Supervisor:
                 continue
         return ArchitectRequest(redact(description), number, tracked[:600], redact(excerpts),
                                 previous, redact(feedback), step=step, brief=redact(brief), images=images,
-                                local_model=self.local_model(root, tracked), can_split=can_split)
+                                local_model=self.local_model(root, tracked), can_split=can_split,
+                                session=task.id)
 
     def local_model(self, root: Path, tracked: list[str]) -> dict:
         """What the local model can hold, for plans that fit it: the limit and the larger files."""

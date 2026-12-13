@@ -54,13 +54,27 @@ def takeover_prompt(plan: Plan, feedback: dict,
     return "\n".join(lines)
 
 
+def session_files(session, plan: Plan, worktree: Path) -> set[str]:
+    """Plan files the session has already seen exactly as they are now."""
+    from ..providers.codex_sessions import file_hash
+    return {name for name in plan.files
+            if session.seen.get(name) and session.seen[name] == file_hash(safe_path(worktree, name))}
+
+
+def remember_files(session, plan: Plan, worktree: Path) -> None:
+    """After a turn the session knows the plan's files as they now are, its own edits included."""
+    from ..providers.codex_sessions import file_hash
+    for name in plan.files:
+        session.seen[name] = file_hash(safe_path(worktree, name))
+
+
 # The most file text pasted into a prompt for an editor with no way to read files itself.
 MAX_INLINE = 600_000
 
 
 def with_files(prompt: str, plan: Plan, worktree: Path,
                how: str = "You can't read files in this session, so here they are as they are now. Edit them "
-                          "with apply_patch.") -> str:
+                          "with apply_patch.", unchanged: set[str] = frozenset()) -> str:
     """The prompt followed by the plan's files as they are now, for an editor that can patch
     files but not read them (Codex with its shell off)."""
     parts, budget = [], MAX_INLINE
@@ -68,6 +82,9 @@ def with_files(prompt: str, plan: Plan, worktree: Path,
         path = safe_path(worktree, name)
         if not path.is_file():
             parts.append(f"=== {name} (does not exist yet; create it) ===")
+            continue
+        if name in unchanged:
+            parts.append(f"=== {name} (unchanged since you last saw it in this session) ===")
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         if len(text) > budget:
@@ -137,14 +154,19 @@ class CodexEditor(Executor):
     Without a shell it has no way to read files, so the prompt carries them."""
 
     def __init__(self, settings: ArchitectSettings, runner: Runner):
+        from ..providers.codex import CodexArchitect
         self.settings = settings
         self.runner = runner
         self.feedback: dict = {}
+        # Runs the kept editing sessions; its own planning sessions aren't used.
+        self.planner = CodexArchitect(settings, runner)
 
     def implement(self, plan: Plan, worktree: Path) -> Result:
         settings_info(self.settings)
         for name in plan.files:
             safe_path(worktree, name)
+        if self.session:
+            return self.in_session(plan, worktree)
         with TemporaryDirectory(prefix="nightshift-codex-edit-") as directory:
             runtime = Path(directory)
             result = self.runner.run([
@@ -166,6 +188,39 @@ class CodexEditor(Executor):
             if error.blocks:
                 raise error
         return result
+
+    def in_session(self, plan: Plan, worktree: Path) -> Result:
+        """Edit in the task's editing session: later turns carry only the files that changed since
+        the session last saw them."""
+        sessions = self.planner.sessions
+        key = f"{self.session}:edit"
+        session = sessions.get(key)
+        resumed = session is not None
+        session = session or sessions.start(key)
+        unchanged = session_files(session, plan, worktree) if resumed else set()
+        prompt = with_files(takeover_prompt(plan, self.feedback), plan, worktree, unchanged=unchanged)
+        result = self.planner.session_turn(prompt, None, (), session, "workspace-write", worktree)
+        self.last_tokens = self.planner.last_tokens
+        if not result.ok and resumed:
+            # The kept session couldn't be resumed: once more in a fresh one, with every file.
+            sessions.end(key)
+            spent = self.last_tokens
+            session = sessions.start(key)
+            prompt = with_files(takeover_prompt(plan, self.feedback), plan, worktree)
+            result = self.planner.session_turn(prompt, None, (), session, "workspace-write", worktree)
+            from ..providers.codex import add_tokens
+            self.last_tokens = add_tokens(spent, self.planner.last_tokens)
+        remember_files(session, plan, worktree)
+        result = replace(result, stdout=codex_messages(result.stdout))
+        if not result.ok:
+            sessions.end(key)
+            error = adapter_failure(result, "Codex")
+            if error.blocks:
+                raise error
+        return result
+
+    def end_task(self, task_id: str) -> None:
+        self.planner.sessions.end_task(task_id)
 
 
 EDIT_SCHEMA = {
@@ -231,12 +286,19 @@ class StructuredEditor(Executor):
         for name in plan.files:
             safe_path(worktree, name)
         started = time.monotonic()
-        prompt = with_files(takeover_prompt(plan, self.feedback, EDIT_FINISH), plan, worktree,
-                            "Here are the files as they are now.")
         argv = [self.settings.executable, "exec", "(structured edits)"]
+        sessions, key = self.architect.sessions, f"{self.session}:edit"
+        session = sessions.get(key) if self.session else None
+        if self.session and session is None:
+            session = sessions.start(key)
+        unchanged = session_files(session, plan, worktree) if session and session.turns else set()
+        prompt = with_files(takeover_prompt(plan, self.feedback, EDIT_FINISH), plan, worktree,
+                            "Here are the files as they are now.", unchanged)
         try:
-            answer = self.architect.complete(prompt, EDIT_SCHEMA)
+            answer = self.architect.complete(prompt, EDIT_SCHEMA, session=session)
         except NightShiftError as error:
+            if session is not None:
+                sessions.end(key)
             if error.blocks:
                 raise
             return Result(argv, 1, "", str(error), False, time.monotonic() - started)
@@ -247,9 +309,15 @@ class StructuredEditor(Executor):
         if not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
             return Result(argv, 1, "", "The model returned no edits.", False, seconds)
         problems = apply_edits(edits, plan, worktree)
+        if session is not None:
+            remember_files(session, plan, worktree)
         if problems:
             return Result(argv, 1, "", "No edits were applied:\n" + "\n".join(problems), False, seconds)
         return Result(argv, 0, str(answer.get("summary", "")), "", False, seconds)
+
+    def end_task(self, task_id: str) -> None:
+        self.architect.sessions.end_task(task_id)
+
 
 
 class AntigravityEditor(Executor):

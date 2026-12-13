@@ -30,6 +30,8 @@ class ArchitectRequest:
     local_model: dict = field(default_factory=dict)
     # True on a task's first plan when it has no steps yet: the architect may split it.
     can_split: bool = False
+    # The task this call belongs to: architects that keep a session per task resume it.
+    session: str = ""
 
 
 @dataclass(frozen=True)
