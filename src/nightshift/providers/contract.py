@@ -1,7 +1,7 @@
 import json
 from dataclasses import asdict
 
-from .base import ArchitectRequest, Decision, Plan
+from .base import MAX_PLAN_FILES, ArchitectRequest, Decision, Plan
 
 SCHEMA = {
     "type": "object",
@@ -39,6 +39,9 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
         "of that, and indentation, when present, says which file types are indented with tabs or spaces: "
         "where it says tabs, tell the executor to indent with tabs and copy the existing indentation. "
         "Keep every plan within the limit; if a change needs more, plan the part that fits now. "
+        f"A plan lists between 1 and {MAX_PLAN_FILES} files: every file to create, edit or delete. When the "
+        "change needs more, plan a part that fits and passes the tests on its own; it is kept, and you "
+        "plan the rest next. "
         "When can_split is true and the task is more than one focused change, return 2 to 8 steps, in "
         "order, each small enough to plan within the limit and to test and commit on its own, and plan "
         "only the first; otherwise return an empty steps list. "
@@ -62,7 +65,7 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
         "failed/blocked with an explanation. Include every previously edited file in repair scope. An "
         "outcome of no_changes means the executor edited nothing; its reply says why, often that the files "
         "didn't reach it, so plan fewer or smaller files. An outcome of too_large means the last plan didn't "
-        "fit the local model. An outcome of blocked_once means your last answer blocked: unless the block "
+        "fit the local model. reverted_outside_plan lists files the last attempt changed outside its plan; those edits were undone, so if one is needed, put it in the plan. An outcome of invalid_plan means your last plan broke a rule that detail names; plan again within it. An outcome of blocked_once means your last answer blocked: unless the block "
         "is for a reason a guess can't fix, plan your best guess this time and list it in assumptions. "
         "An outcome of incomplete means the last change passed its checks but your review found it "
         "unfinished or not right; that change stays in place and review says what's missing, so plan "

@@ -16,7 +16,7 @@ from .executors.base import Executor
 from .executors.mock import MockExecutor
 from .git_manager import Git, safe_path
 from .process import Runner, redact
-from .providers.base import Architect, ArchitectConnection, ArchitectRequest, Decision, Plan
+from .providers.base import MAX_PLAN_FILES, Architect, ArchitectConnection, ArchitectRequest, Decision, Plan
 from .providers.mock import MockArchitect
 from .providers.registry import architect_for
 from .reporting import executor_tokens, render_ledger, write_ledger
@@ -414,7 +414,8 @@ class Supervisor:
             if decision.status == "completed" and task.next_step is not None and not self.git.changed_paths(root):
                 # The architect found this step already done by the code as it is: nothing to change.
                 return self.skip_step(task, root, decision)
-            plan = self.plan(decision, root, previous_plan, accepted_tree, kept_files)
+            task, plan = self.planned(task, request, decision, can_split, root, previous_plan,
+                                      accepted_tree, kept_files)
             too_large = "" if takeover else self.executor.too_large(plan, root)
             if too_large:
                 # One more plan, told it didn't fit, before the architect writes it instead.
@@ -423,7 +424,8 @@ class Supervisor:
                 }))
                 task = self.record_assumptions(task, decision)
                 task = self.take_steps(task, decision, can_split)
-                plan = self.plan(decision, root, previous_plan, accepted_tree, kept_files)
+                task, plan = self.planned(task, request, decision, can_split, root, previous_plan,
+                                          accepted_tree, kept_files)
                 too_large = self.executor.too_large(plan, root)
             skipped = too_large or ("The local model changed nothing or ran out of time in its last two "
                                     "attempts." if idle >= 2 and not takeover else "")
@@ -471,6 +473,11 @@ class Supervisor:
                 if repaired := indentation.repair_files(root, before_edit):
                     attempt["indentation_repaired"] = repaired
             attempt["executor"] = asdict(result)
+            # Edits outside the plan are undone rather than ending the task; the next plan hears which.
+            if stray := sorted(self.git.changed_paths(root) - set(plan.files) - accepted_paths):
+                for name in stray:
+                    self.git.restore(root, accepted_tree, name)
+                attempt["outside_plan"] = stray
             # Count before redaction, which masks the "Tokens: …" lines.
             if not takeover and any(executor_tokens(result.stdout)):
                 sent, received = executor_tokens(result.stdout)
@@ -823,6 +830,23 @@ class Supervisor:
             task = self.update(task, architect=successor, report=redact(report))
         raise AssertionError("Architect selection did not terminate")
 
+    def planned(self, task: Task, request: ArchitectRequest, decision: Decision, can_split: bool,
+                root: Path, previous: Plan | None, accepted_tree: str,
+                kept: set[str] = frozenset()) -> tuple[Task, Plan]:
+        """The decision's plan, checked. A plan that breaks the rules (no instructions, no files or
+        too many) goes back to the architect once, told why, before the task fails."""
+        try:
+            return task, self.plan(decision, root, previous, accepted_tree, kept)
+        except NightShiftError as exc:
+            if exc.kind != "protocol":
+                raise
+            task, decision = self.ask_architect(task, replace(request, feedback={
+                **request.feedback, "outcome": "invalid_plan", "detail": str(exc),
+            }))
+            task = self.record_assumptions(task, decision)
+            task = self.take_steps(task, decision, can_split)
+            return task, self.plan(decision, root, previous, accepted_tree, kept)
+
     def plan(self, decision: Decision, root: Path, previous: Plan | None, accepted_tree: str,
              kept: set[str] = frozenset()) -> Plan:
         plan = decision.plan
@@ -832,8 +856,9 @@ class Supervisor:
         # committed with it) even when the plan for what's left doesn't name them.
         if missing := sorted(kept - set(plan.files)):
             plan = replace(plan, files=[*plan.files, *missing])
-        if not plan.instructions.strip() or not 1 <= len(plan.files) <= 24:
-            raise NightShiftError("Plan must specify instructions and 1–24 file paths.", "protocol")
+        if not plan.instructions.strip() or not 1 <= len(plan.files) <= MAX_PLAN_FILES:
+            raise NightShiftError(f"Plan must specify instructions and 1–{MAX_PLAN_FILES} file paths "
+                                  f"(it listed {len(plan.files)}).", "protocol")
         for name in plan.files:
             safe_path(root, name)
             if not shareable(name):
@@ -917,6 +942,8 @@ class Supervisor:
         }
         if attempt.get("review"):
             feedback["review"] = attempt["review"]
+        if attempt.get("outside_plan"):
+            feedback["reverted_outside_plan"] = attempt["outside_plan"]
         return feedback
 
 

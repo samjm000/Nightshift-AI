@@ -1288,7 +1288,7 @@ class Workspace(unittest.TestCase):
 
             def decide(self, request):
                 Unplanned.calls += 1
-                if Unplanned.calls == 1:
+                if Unplanned.calls <= 2:  # the plan, and the one re-ask after it
                     return Decision("implement", "No files", Plan("No files", "Do it", []))
                 return super().decide(request)
 
@@ -1491,15 +1491,38 @@ class Workspace(unittest.TestCase):
             with self.assertRaises(NightShiftError):
                 safe_path(Path(task.worktree), name)
 
-    def test_out_of_scope_edit_blocks(self):
+    def test_out_of_scope_edit_is_undone(self):
         class OutOfScope(MockExecutor):
             def implement(self, plan, worktree):
                 (worktree / "README.md").write_text("Unauthorized edit\n")
+                (worktree / "stray.py").write_text("x = 1\n")
                 return super().implement(plan, worktree)
         self.add()
+        readme = (self.repo / "README.md").read_text()
         task = self.run_one(executor=OutOfScope())
-        self.assertEqual(task.status, State.BLOCKED)
-        self.assertIn("outside planned files", task.report["error"]["message"])
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.report["attempts"][0]["outside_plan"], ["README.md", "stray.py"])
+        committed = git(self.repo, "ls-tree", "-r", "--name-only", task.commit_sha).split()
+        self.assertNotIn("stray.py", committed)
+        self.assertEqual(git(self.repo, "show", f"{task.commit_sha}:README.md"), readme.strip())
+
+    def test_a_plan_that_breaks_the_rules_is_asked_for_again(self):
+        class TooMany(MockArchitect):
+            requests = []
+
+            def decide(self, request):
+                TooMany.requests.append(request)
+                if len(TooMany.requests) == 1:
+                    return Decision("implement", "Too many",
+                                    Plan("Too many", "Do it", [f"f{n}.txt" for n in range(25)]))
+                return super().decide(request)
+
+        self.add()
+        task = self.run_one(architect=TooMany())
+        self.assertEqual(task.status, State.COMPLETED)
+        retry = TooMany.requests[1].feedback
+        self.assertEqual(retry["outcome"], "invalid_plan")
+        self.assertIn("it listed 25", retry["detail"])
 
     def test_allowlist_is_rechecked(self):
         self.add()

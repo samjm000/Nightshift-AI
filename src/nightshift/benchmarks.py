@@ -88,7 +88,9 @@ def enqueue(home: Path, db: Database, config, name: str) -> str:
     if suite["validation_commands"] != config.validation.commands:
         raise NightShiftError("The validation command has changed since the suite was saved, so results "
                               "would not be comparable.", "configuration")
-    model = re.sub(r"[^a-z0-9]+", "-", (config.executor.model or "mock").lower()).strip("-")[:20]
+    # With no local attempts the local model never runs, so the branch shouldn't carry its name.
+    writer = config.executor.model if config.execution.max_attempts else "architects-only"
+    model = re.sub(r"[^a-z0-9]+", "-", (writer or "mock").lower()).strip("-")[:20]
     label = f"bench-{name}-{model}-{date.today().strftime('%m%d')}-{uuid4().hex[:4]}"
     experiment_run_id = ""
     experiment_plan = home / "experiment.json"

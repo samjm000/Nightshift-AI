@@ -3,6 +3,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+# The most files one plan may list.
+MAX_PLAN_FILES = 24
+
 
 @dataclass(frozen=True)
 class Plan:
