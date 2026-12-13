@@ -1506,6 +1506,21 @@ class Workspace(unittest.TestCase):
         self.assertNotIn("stray.py", committed)
         self.assertEqual(git(self.repo, "show", f"{task.commit_sha}:README.md"), readme.strip())
 
+    def test_a_plan_naming_a_folder_is_asked_for_again(self):
+        class Folder(MockArchitect):
+            requests = []
+
+            def decide(self, request):
+                Folder.requests.append(request)
+                if len(Folder.requests) == 1:
+                    return Decision("implement", "Folder", Plan("Folder", "Do it", ["src/"]))
+                return super().decide(request)
+
+        self.add()
+        task = self.run_one(architect=Folder())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(Folder.requests[1].feedback["outcome"], "invalid_plan")
+
     def test_a_plan_that_breaks_the_rules_is_asked_for_again(self):
         class TooMany(MockArchitect):
             requests = []

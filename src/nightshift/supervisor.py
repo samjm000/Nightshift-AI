@@ -860,7 +860,12 @@ class Supervisor:
             raise NightShiftError(f"Plan must specify instructions and 1–{MAX_PLAN_FILES} file paths "
                                   f"(it listed {len(plan.files)}).", "protocol")
         for name in plan.files:
-            safe_path(root, name)
+            try:
+                safe_path(root, name)
+            except NightShiftError as exc:
+                # A folder, or a path written wrongly: the plan is at fault, so it can be asked for again.
+                raise NightShiftError(f"Plan files must be file paths relative to the repository root; "
+                                      f"{exc}", "protocol") from exc
             if not shareable(name):
                 raise NightShiftError(f"Restricted plan path: {name!r}", "permission")
         # A repair plan that drops a file an earlier attempt edited doesn't want those edits:
