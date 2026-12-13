@@ -4,7 +4,17 @@ NightShift can run Codex through an OpenAI-compatible provider that supports the
 The planner and Codex takeover editor use the same provider settings. NightShift still runs both
 with its fixed sandbox and disabled tools.
 
-Add a Codex provider under `architect.providers` in `~/.nightshift/config.yaml`. Replace the model
+The quickest way is the app: **Setup → Add an architect → "ELM, University of Edinburgh (through
+Codex)"**, enter the model ID (default `gpt-6.2-sol`), store your key if you haven't (step 2 opens
+a terminal running `security add-generic-password -U -s elm-api-key -a "$USER" -w`), then
+**Test and add**. The list then shows `OpenAI Codex (ELM · <model>)`. From the terminal:
+
+```sh
+nightshift architect elm --model gpt-6.2-sol   # route Codex through ELM
+nightshift architect elm --off                 # back to your own ChatGPT sign-in
+```
+
+Either writes the settings below. To write them by hand, add a Codex provider under `architect.providers` in `~/.nightshift/config.yaml`. Replace the model
 ID with the one selected for the study:
 
 ```yaml

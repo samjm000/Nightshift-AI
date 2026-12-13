@@ -86,6 +86,9 @@ def parser() -> argparse.ArgumentParser:
     architect.add_parser("check", help="Send one synthetic planning request without repository context").add_argument(
         "provider", choices=ARCHITECT_LABELS,
     )
+    elm = architect.add_parser("elm", help="Route OpenAI Codex through ELM (University of Edinburgh), or back")
+    elm.add_argument("--model", default="", help="ELM model ID (default gpt-6.2-sol)")
+    elm.add_argument("--off", action="store_true", help="Use your own ChatGPT sign-in for Codex again")
     model = sub.add_parser("local").add_subparsers(dest="action", required=True)
     model.add_parser("models", help="List model IDs from the local endpoint").add_argument("--url")
     model.add_parser("detect", help="Detect and test the one chat model loaded in LM Studio").add_argument("--url", required=True)
@@ -537,7 +540,7 @@ def execute(args: argparse.Namespace) -> int:
                 raise NightShiftError(f"{ARCHITECT_LABELS[args.provider]} did not return a plan: {decision.summary}")
             print(f"{ARCHITECT_LABELS[args.provider]} returned a valid test plan.")
             return 0
-        if not args.providers:
+        if args.action == "queue" and not args.providers:
             print(" → ".join(load(config_path).architect.preferred()))
             return 0
     if args.command == "project" and args.action == "branches" and not args.fetch:
@@ -699,6 +702,20 @@ def execute(args: argparse.Namespace) -> int:
             report_directory(home, config)
             save(config_path, config)
             print(f"Registered {repo} ({branch})")
+        elif args.command == "architect" and args.action == "elm":
+            from .providers.codex_settings import ELM_DEFAULT_MODEL, elm_args
+            codex = dict(config.architect.providers.get("codex") or {})
+            if args.off:
+                codex.pop("args", None)
+                print("OpenAI Codex uses your own sign-in again.")
+            else:
+                codex["args"] = elm_args(args.model.strip() or ELM_DEFAULT_MODEL)
+                codex.setdefault("timeout_seconds", 900)
+                print(f"OpenAI Codex now goes through ELM ({codex['args'][1]}).")
+            config.architect.providers = {**config.architect.providers, "codex": codex}
+            if not codex:
+                config.architect.providers.pop("codex")
+            save(config_path, config)
         elif args.command == "architect":
             validate_architect_order(args.providers, config.executor.provider)
             config.architect.order = args.providers

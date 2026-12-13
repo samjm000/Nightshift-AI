@@ -167,6 +167,25 @@ class WindowBridge(unittest.TestCase):
         self.assertTrue(self.api.save_architects([])["ok"])
         self.assertEqual([a["key"] for a in self.api.state()["architects"]], ["mock"])
 
+    def test_elm_can_be_chosen_as_the_codex_route_and_undone(self):
+        from nightshift.config import load
+        from nightshift.providers.codex_settings import settings_info
+        keys = [item["key"] for item in self.api.state()["available_architects"]]
+        self.assertIn("elm", keys)
+        self.assertTrue(self.api.set_codex_route("elm", "gpt-6.2-sol")["ok"])
+        codex = load(self.home / "config.yaml").architect.for_provider("codex")
+        self.assertEqual(settings_info(codex)["provider"], "elm")
+        self.assertTrue(settings_info(codex)["command_auth"])
+        self.assertTrue(self.api.save_architects(["codex"])["ok"])
+        state = self.api.state()
+        self.assertEqual(state["architects"], [{"key": "codex", "label": "OpenAI Codex (ELM · gpt-6.2-sol)"}])
+        self.assertNotIn("elm", [item["key"] for item in state["available_architects"]])
+        self.assertFalse(self.api.set_codex_route("elm", "bad model; rm -rf")["ok"])
+        self.assertTrue(self.api.set_codex_route("plan")["ok"])
+        codex = load(self.home / "config.yaml").architect.for_provider("codex")
+        self.assertFalse(settings_info(codex)["custom"])
+        self.assertEqual(self.api.state()["architects"][0]["label"], "OpenAI Codex")
+
     def test_lights_dashboard_history_and_share_card(self):
         self.connect()
         self.api.add_task("Fix the login bug")

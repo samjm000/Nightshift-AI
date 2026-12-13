@@ -76,6 +76,15 @@ def task_lines(text: str) -> list[str]:
 # pywebview allows only letters, digits and spaces before the pattern list.
 ATTACHMENT_FILTER = f"Pictures videos text and zips ({';'.join(f'*{suffix}' for suffix in attachments.ACCEPTED)})"
 
+
+def architect_label(config, key: str) -> str:
+    """The architect's name, showing ELM (and its model) when Codex is routed through it."""
+    if key == "codex":
+        from ..providers.codex_settings import provider_label
+        if custom := provider_label(config.architect.for_provider("codex")):
+            return f"OpenAI Codex ({custom})"
+    return ARCHITECT_LABELS.get(key, key)
+
 class Api:
     def __init__(self, home: Path):
         self.home = home
@@ -152,9 +161,11 @@ class Api:
                         "source": source_label(source) if source else "", "source_ref": source,
                         "validation": shlex.join(config.validation.commands[0])
                         if len(config.validation.commands) == 1 else ""},
-            "architects": [{"key": key, "label": ARCHITECT_LABELS[key]} for key in config.architect.preferred()],
+            "architects": [{"key": key, "label": architect_label(config, key)} for key in config.architect.preferred()],
             "available_architects": [{"key": key, "label": label} for key, label in ARCHITECT_LABELS.items()
-                                     if key != "mock" and key not in config.architect.preferred()],
+                                     if key != "mock" and key not in config.architect.preferred()]
+            + ([{"key": "elm", "label": "ELM, University of Edinburgh (through Codex)"}]
+               if "codex" not in config.architect.preferred() else []),
             "local": {"endpoint": config.executor.base_url,
                       "model": config.executor.model if config.executor.provider == "aider" else "",
                       "provider": config.executor.provider},
@@ -525,6 +536,14 @@ class Api:
 
     # ---- architects and local model --------------------------------------------------
 
+    def set_codex_route(self, route: str, model: str = "") -> dict:
+        """Point OpenAI Codex at ELM ('elm', with a model ID) or back at the user's own sign-in ('plan')."""
+        if route == "elm":
+            return self.command(["architect", "elm", f"--model={model.strip()}"], "Connecting ELM")
+        if route == "plan":
+            return self.command(["architect", "elm", "--off"], "Using your Codex sign-in")
+        return {"ok": False, "message": "Unknown Codex route."}
+
     def save_architects(self, keys: list[str]) -> dict:
         return self.command(["architect", "queue", *(keys or ["mock"])], "Saving architect order")
 
@@ -546,6 +565,13 @@ class Api:
 
     def architect_sign_in(self, key: str) -> dict:
         format_command = subprocess.list2cmdline if sys.platform == "win32" else shlex.join
+        if key == "elm":
+            from ..providers.codex_settings import ELM_KEY_COMMAND
+            opened = sys.platform == "darwin" and open_login_terminal(ELM_KEY_COMMAND)
+            return {"ok": True, "command": ELM_KEY_COMMAND, "opened": opened,
+                    "message": ("Paste your ELM API key into the terminal that opened; it is stored in your "
+                                "login Keychain, never in NightShift." if opened else
+                                "Run this command in a terminal and paste your ELM API key when asked.")}
         try:
             provider = load(self.config_path).architect.for_provider(key)
             args = architect_login(provider, self.home)

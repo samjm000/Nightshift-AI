@@ -123,3 +123,42 @@ def credential_status(settings: ArchitectSettings) -> tuple[bool, str]:
     if not os.environ.get(name):
         return False, f"{name} is not set."
     return True, ""
+
+
+# The University of Edinburgh's ELM gateway, reached through the Codex CLI (Responses API).
+ELM_BASE_URL = "https://elm.edina.ac.uk/api/v1"
+ELM_DEFAULT_MODEL = "gpt-6.2-sol"
+_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
+
+
+def elm_args(model: str = ELM_DEFAULT_MODEL) -> list[str]:
+    """Codex args that route planning and takeovers through ELM, with the key read from the
+    login Keychain (service elm-api-key) by Codex itself."""
+    if not _MODEL_ID.fullmatch(model):
+        raise invalid("Enter an ELM model ID, such as gpt-6.2-sol.")
+    return [
+        "--model", model,
+        "--config", 'model_provider="elm"',
+        "--config", 'model_providers.elm.name="ELM"',
+        "--config", f'model_providers.elm.base_url="{ELM_BASE_URL}"',
+        "--config", 'model_providers.elm.wire_api="responses"',
+        "--config", f'model_providers.elm.auth.command="{_KEYCHAIN_PROGRAM}"',
+        "--config", "model_providers.elm.auth.args=" + "[" + ", ".join(f'"{arg}"' for arg in _KEYCHAIN_ARGS) + "]",
+    ]
+
+
+def provider_label(settings: ArchitectSettings) -> str | None:
+    """'ELM · <model>' (or '<provider> · <model>') when Codex uses a custom provider, else None."""
+    try:
+        info = settings_info(settings)
+    except Exception:
+        return None
+    if not info["custom"]:
+        return None
+    args = settings.args
+    model = args[args.index("--model") + 1] if "--model" in args else ""
+    name = "ELM" if info["provider"] == "elm" else info["provider"]
+    return f"{name} · {model}" if model else name
+
+
+ELM_KEY_COMMAND = 'security add-generic-password -U -s elm-api-key -a "$USER" -w'

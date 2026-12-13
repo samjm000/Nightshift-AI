@@ -887,7 +887,9 @@ function architectDialog() {
   const named = () => { add.textContent = `Test and add ${label()}`; };
   // Antigravity only works with NightShift's rules in its own settings: show the choice.
   const rules = $('[data-part="agy"]', modal);
+  const elm = $('[data-part="elm"]', modal);
   const showRules = async () => {
+    elm.hidden = provider.value !== "elm";
     rules.hidden = provider.value !== "agy";
     if (rules.hidden) return;
     const status = await api("antigravity_rules");
@@ -933,13 +935,22 @@ function architectDialog() {
         }
       }
       if (action === "add") {
-        // Only an architect that answers a test request joins the list.
-        const key = provider.value;
+        // Only an architect that answers a test request joins the list. ELM is Codex routed
+        // through the university gateway, so it joins the list as Codex.
+        const choice = provider.value;
+        const key = choice === "elm" ? "codex" : choice;
+        if (key === "codex") {
+          const routed = await api("set_codex_route", choice === "elm" ? "elm" : "plan",
+                                   choice === "elm" ? $('[name="elm-model"]', modal).value : "");
+          if (!routed.ok) { notice(modal, routed.message, "error"); return; }
+        }
         notice(modal, `Testing ${label()}… this can take up to a minute.`);
         const checked = await api("check_architect", key);
         if (!checked.ok) {
           notice(modal, key === "agy" && /deny rules/.test(checked.message)
             ? "Antigravity is signed in but needs NightShift's safety rules: choose one in step 2, then try again."
+            : choice === "elm"
+            ? `${checked.message} Check the model ID and that your ELM key is stored (step 2), then try again.`
             : `${checked.message} Sign in (step 2), then try again.`, "error");
           return;
         }
