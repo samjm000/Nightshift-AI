@@ -32,6 +32,8 @@ FAILURES_IN_A_ROW = 3
 ORIGINALS_LIMIT = 300_000
 # The most steps an architect may split one task into.
 MAX_SPLIT = 8
+# Passing-but-unfinished increments kept on one step before it is given up, in every arm alike.
+MAX_INCREMENTS = 10
 
 
 class Supervisor:
@@ -357,12 +359,12 @@ class Supervisor:
         if kept:
             untouched = kept[-1]
         # Earlier runs' attempts stay in the handover, but a retry gets the full number again.
-        for attempt_number in range(len(task.run_attempts) + 1, limit + 1):
+        for attempt_number in range(len(task.counted_attempts) + 1, limit + 1):
             # The local model gets the first attempts; after that the architect writes the change itself.
             takeover = attempt_number > local_limit
             # With rotation on, each written attempt that fails passes to the next architect that can
             # edit; otherwise the same one keeps the step and builds on what it learned.
-            written = (sum(item.get("by", "").startswith("architect:") for item in task.run_attempts)
+            written = (sum(item.get("by", "").startswith("architect:") for item in task.counted_attempts)
                        if self.config.execution.rotate_writers else 0)
             writer = self.takeover_by(task.architect, written) if takeover else None
             if takeover and writer is None and local_limit == 0:
@@ -412,7 +414,7 @@ class Supervisor:
                     raise NightShiftError(f"{skipped} None of tonight's architects can take over (only Claude "
                                           f"Code and Codex can edit files).", "attempt_limit")
                 takeover = True
-            used = sum(item.get("by", "").startswith("architect:") for item in task.run_attempts)
+            used = sum(item.get("by", "").startswith("architect:") for item in task.counted_attempts)
             if takeover and used >= takeovers:
                 raise NightShiftError(f"{skipped or ('Architects only.' if not local_limit else 'The local model used all its attempts.')} The architect has "
                                       f"already written {used} attempts on this step.", "attempt_limit")
@@ -582,9 +584,10 @@ class Supervisor:
         task, review = self.ask_architect(task, request)
         task = self.record_assumptions(task, review)
         report = task.report
-        left = (self.config.execution.max_attempts + self.config.execution.architect_takeover
-                - len(task.run_attempts))
-        if review.status in {"implement", "failed"} and left > 0:
+        if review.status in {"implement", "failed"} and task.increments >= MAX_INCREMENTS:
+            raise NightShiftError(f"The step was still unfinished after {MAX_INCREMENTS} passing increments.",
+                                  "attempt_limit")
+        if review.status in {"implement", "failed"}:
             # Passing but unfinished or not right yet: keep the work and plan what's left, rather than
             # throwing away a change that passed its checks.
             latest = report["attempts"][-1]

@@ -88,6 +88,22 @@ class Task:
         return [attempt for attempt in self.step_attempts if attempt.get("run", 0) == self.run]
 
     @property
+    def counted_attempts(self) -> list[dict]:
+        """The attempts the limits count: this run's attempts on the current step since its last
+        increment. An increment is an attempt that passed the checks and that the architect kept
+        as progress while planning what's left ("incomplete"); like a finished step, it starts a
+        fresh round of attempts instead of using one up."""
+        attempts = self.run_attempts
+        last = max((index for index, item in enumerate(attempts) if item.get("outcome") == "incomplete"),
+                   default=-1)
+        return attempts[last + 1:]
+
+    @property
+    def increments(self) -> int:
+        """Passing, unfinished attempts kept as progress on the current step in this run."""
+        return sum(item.get("outcome") == "incomplete" for item in self.run_attempts)
+
+    @property
     def finished_at(self) -> str:
         """When the task last completed, or '' if it hasn't."""
         if self.status != State.COMPLETED:

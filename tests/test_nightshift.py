@@ -1153,6 +1153,45 @@ class Workspace(unittest.TestCase):
         self.assertIn("map isn't interactive", attempts[0]["review"])
         self.assertTrue(task.commit_sha)
 
+    def test_passing_increments_do_not_use_up_attempts_but_are_capped(self):
+        from nightshift import supervisor as supervisor_module
+
+        def partial(unfinished):
+            reviews = []
+
+            class Partial(MockArchitect):
+                def decide(self, request):
+                    if request.feedback.get("outcome") == "passed":
+                        reviews.append(1)
+                        if len(reviews) <= unfinished:
+                            return Decision("implement", f"Increment {len(reviews)} is in; more to do.")
+                    return super().decide(request)
+            return Partial()
+
+        class Adding(MockExecutor):
+            ran = 0
+
+            def implement(self, plan, worktree):
+                Adding.ran += 1
+                (worktree / "nightshift-demo.txt").write_text("Demo task\n" * Adding.ran)
+                return Result(["mock"], 0, "", "", False, 0)
+
+        self.config.validation.commands = [[sys.executable, "-c", "import pathlib; pathlib.Path('nightshift-demo.txt').read_text()"]]
+        # One attempt per round, yet four passing increments and a finish: increments start a new round.
+        self.config.execution.max_attempts, self.config.execution.architect_takeover = 1, 0
+        self.add()
+        task = self.run_one(architect=partial(4), executor=Adding())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual([attempt["outcome"] for attempt in task.report["attempts"]],
+                         ["incomplete"] * 4 + ["passed"])
+        # A step that never finishes stops at the cap, the same in every arm.
+        self.add()
+        with patch.object(supervisor_module, "MAX_INCREMENTS", 3):
+            task = self.run_one(architect=partial(99), executor=Adding())
+        self.assertNotEqual(task.status, State.COMPLETED)
+        self.assertEqual(task.report["error"]["kind"], "attempt_limit")
+        self.assertEqual([attempt["outcome"] for attempt in task.report["attempts"]].count("incomplete"), 3)
+
     def test_a_retried_task_continues_from_work_committed_after_it_failed(self):
         class Broken(MockExecutor):
             def implement(self, plan, worktree):
