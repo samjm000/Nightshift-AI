@@ -375,8 +375,9 @@
         <select class="field" name="provider"></select>
         <div class="rules" data-part="elm" hidden>
           <b>ELM model</b>
-          <input class="field mono" name="elm-model" value="gpt-6.2-sol" spellcheck="false" autocomplete="off">
-          <span class="hint">Runs through the Codex CLI with your ELM API key, read from your login Keychain. Usage is counted in tokens; there are no plan limits.</span>
+          <select class="field" name="elm-model"><option value="gpt-6.2-sol">Loading ELM's models…</option></select>
+          <span class="hint" data-part="elm-key">Checking your Keychain for the ELM key…</span>
+          <span class="hint">Runs through the Codex CLI with your ELM key from the login Keychain (password item <span class="mono">elm-api-key</span>). Usage is counted in tokens; there are no plan limits.</span>
         </div>
       </li>
       <li>

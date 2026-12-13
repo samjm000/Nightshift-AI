@@ -152,3 +152,32 @@ class CodexElmUsage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ElmModelList(unittest.TestCase):
+    IDS = ["gpt-6.2-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-4o", "gpt-4o-mini-tts", "whisper-1", "o3",
+           "claude-opus-5-5", "Qwen/Qwen3.5-397B-A17B-FP8", "text-embedding-3-large", "omni-moderation-latest",
+           "gpt-3.5-turbo-instruct", "meta-llama/Llama-3.3-70B-Instruct", "gpt-realtime-mini", "codex-auto-review", "gpt-5.3-codex"]
+
+    def test_only_chat_models_grouped_by_family_newest_first(self):
+        from nightshift.providers.elm import group_models
+        self.assertEqual(group_models(self.IDS), [
+            {"label": "GPT-6", "models": ["gpt-6.2-sol", "gpt-6-sol"]},
+            {"label": "GPT-5", "models": ["gpt-5.6-sol", "gpt-5.3-codex"]},
+            {"label": "GPT-4", "models": ["gpt-4o"]},
+            {"label": "OpenAI reasoning", "models": ["o3"]},
+            {"label": "Claude", "models": ["claude-opus-5-5"]},
+            {"label": "Open models", "models": ["meta-llama/Llama-3.3-70B-Instruct", "Qwen/Qwen3.5-397B-A17B-FP8"]},
+        ])
+
+    def test_model_list_errors_never_carry_the_key(self):
+        import urllib.error
+        from nightshift.providers import elm
+        secret = "elm-test-secret-value-123"
+        error = urllib.error.HTTPError("https://elm.example/models", 401, f"bad key {secret}", {}, None)
+        with patch.object(elm, "_read_key", return_value=secret), \
+                patch.object(elm.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaises(RuntimeError) as caught:
+                elm.list_models()
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertIn("401", str(caught.exception))

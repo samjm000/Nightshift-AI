@@ -888,8 +888,28 @@ function architectDialog() {
   // Antigravity only works with NightShift's rules in its own settings: show the choice.
   const rules = $('[data-part="agy"]', modal);
   const elm = $('[data-part="elm"]', modal);
+  // ELM: find the key in the Keychain and list its chat models by family, once per dialog.
+  const signin = $('[data-act="signin"]', modal);
+  let elmOptions = null;
+  const loadElm = async () => {
+    if (!elmOptions) {
+      elmOptions = await api("elm_options");
+      const select = $('[name="elm-model"]', modal);
+      const fallback = `<option value="${escapeHtml(elmOptions.default)}">${escapeHtml(elmOptions.default)}</option>`;
+      select.innerHTML = elmOptions.groups.length ? elmOptions.groups.map(group =>
+        `<optgroup label="${escapeHtml(group.label)}">${group.models.map(model =>
+          `<option value="${escapeHtml(model)}"${model === elmOptions.default ? " selected" : ""}>${escapeHtml(model)}</option>`
+        ).join("")}</optgroup>`).join("") : fallback;
+      $('[data-part="elm-key"]', modal).textContent = elmOptions.key_stored
+        ? `✓ ELM key found in your login Keychain.${elmOptions.message ? " " + elmOptions.message : ""}`
+        : elmOptions.message;
+    }
+    if (provider.value === "elm") signin.textContent = elmOptions.key_stored ? "Replace the stored key" : "Store your ELM key";
+  };
   const showRules = async () => {
     elm.hidden = provider.value !== "elm";
+    signin.textContent = "Sign in";
+    if (!elm.hidden) loadElm();
     rules.hidden = provider.value !== "agy";
     if (rules.hidden) return;
     const status = await api("antigravity_rules");

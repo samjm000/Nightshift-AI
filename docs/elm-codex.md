@@ -5,9 +5,9 @@ The planner and Codex takeover editor use the same provider settings. NightShift
 with its fixed sandbox and disabled tools.
 
 The quickest way is the app: **Setup → Add an architect → "ELM, University of Edinburgh (through
-Codex)"**, enter the model ID (default `gpt-6.2-sol`), store your key if you haven't (step 2 opens
-a terminal running `security add-generic-password -U -s elm-api-key -a "$USER" -w`), then
-**Test and add**. The list then shows `OpenAI Codex (ELM · <model>)`. From the terminal:
+Codex)"**, pick a model from ELM's chat models, grouped by family (default `gpt-6.2-sol`). The dialog finds
+your key in the login Keychain; only if it is missing, step 2 opens a terminal running
+`security add-generic-password -U -s elm-api-key -a "$USER" -w` to store it. Then **Test and add**. The list then shows `OpenAI Codex (ELM · <model>)`. From the terminal:
 
 ```sh
 nightshift architect elm --model gpt-6.2-sol   # route Codex through ELM
@@ -41,8 +41,10 @@ architect:
 ```
 
 Codex CLI 0.177 reads `auth.command` as one program and `auth.args` as its arguments, as in
-`~/.codex/config.toml`; it rejects a list in `auth.command`. The Keychain command is deliberately fixed to the `elm-api-key` service. NightShift does not read
-the key from Keychain or place it in its config; Codex invokes the command when it needs the key.
+`~/.codex/config.toml`; it rejects a list in `auth.command`. The Keychain command is deliberately fixed to the `elm-api-key` service (a password item in your login
+Keychain). Codex invokes the command when it needs the key. NightShift never places the key in its
+config; the app reads it only to fetch ELM's model list for the model picker, holding it in memory for
+that one request.
 The provider config parser rejects other `auth.command` values and any Codex args that could
 override the sandbox, approval policy, or disabled tools.
 

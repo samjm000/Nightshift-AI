@@ -536,6 +536,20 @@ class Api:
 
     # ---- architects and local model --------------------------------------------------
 
+    def elm_options(self) -> dict:
+        """Whether the ELM key is in the Keychain, and ELM's chat models grouped by family."""
+        from ..providers import elm
+        from ..providers.codex_settings import ELM_DEFAULT_MODEL
+        if not elm.key_stored():
+            return {"ok": True, "key_stored": False, "groups": [], "default": ELM_DEFAULT_MODEL,
+                    "message": "No ELM key in your login Keychain yet: store it in step 2."}
+        try:
+            groups = elm.group_models(elm.list_models())
+        except RuntimeError as exc:
+            return {"ok": True, "key_stored": True, "groups": [], "default": ELM_DEFAULT_MODEL,
+                    "message": redact(str(exc))}
+        return {"ok": True, "key_stored": True, "groups": groups, "default": ELM_DEFAULT_MODEL, "message": ""}
+
     def set_codex_route(self, route: str, model: str = "") -> dict:
         """Point OpenAI Codex at ELM ('elm', with a model ID) or back at the user's own sign-in ('plan')."""
         if route == "elm":
