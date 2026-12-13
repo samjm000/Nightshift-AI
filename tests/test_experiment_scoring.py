@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from nightshift.experiments import is_pytest, pytest_files
+from nightshift.experiments import is_pytest, pytest_cases, pytest_files
 
 REPORT = """<?xml version="1.0" encoding="utf-8"?>
 <testsuites><testsuite name="pytest" errors="1" failures="1" skipped="1" tests="6">
@@ -38,6 +38,21 @@ class PytestScoringTest(unittest.TestCase):
                 "pkg/tests/test_skip.py": True,
                 "pkg/tests/test_broken.py": False,
             })
+
+    def test_xunit1_file_paths_and_criteria_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            report = root / "junit.xml"
+            report.write_text(
+                '<testsuites><testsuite>'
+                '<testcase classname="test_accept_1_split" file="acceptance_tests/test_accept_1_split.py" name="a"/>'
+                '<testcase classname="test_accept_1_split" file="acceptance_tests/test_accept_1_split.py" name="b">'
+                '<failure message="no"/></testcase>'
+                '<testcase classname="test_accept_1_split" file="acceptance_tests/test_accept_1_split.py" name="c">'
+                '<skipped/></testcase>'
+                '</testsuite></testsuites>')
+            self.assertEqual(pytest_cases(report, root), {"acceptance_tests/test_accept_1_split.py": [2, 3]})
+            self.assertEqual(pytest_files(report, root), {"acceptance_tests/test_accept_1_split.py": False})
 
     def test_missing_or_garbled_report_gives_nothing(self):
         with tempfile.TemporaryDirectory() as folder:

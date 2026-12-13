@@ -50,23 +50,31 @@ def _test_file(dotted: str, worktree: Path) -> str | None:
     return None
 
 
-def pytest_files(report: Path, worktree: Path) -> dict[str, bool]:
-    """Per-file results from pytest's --junitxml report: a file passes when none of its tests
-    failed or errored (skips count as passes). A file that failed to import appears as one
-    errored test case named after the module. Unreadable or missing reports give {}."""
+def pytest_cases(report: Path, worktree: Path) -> dict[str, list[int]]:
+    """Per-file [passed, total] test cases from pytest's --junitxml report. Skips count as passed;
+    a file that failed to import is one errored case named after the module. Unreadable or missing
+    reports give {}. Scoring asks for the xunit1 format, whose cases carry their file path."""
     import xml.etree.ElementTree as ElementTree
     try:
         root = ElementTree.parse(report).getroot()
     except (OSError, ElementTree.ParseError):
         return {}
-    files: dict[str, bool] = {}
+    files: dict[str, list[int]] = {}
     for case in root.iter("testcase"):
         name = case.get("file") or _test_file(case.get("classname") or case.get("name") or "", worktree)
         if not name:
             continue
+        name = Path(name).as_posix()
         broken = case.find("failure") is not None or case.find("error") is not None
-        files[name] = files.get(name, True) and not broken
+        counts = files.setdefault(name, [0, 0])
+        counts[0] += not broken
+        counts[1] += 1
     return files
+
+
+def pytest_files(report: Path, worktree: Path) -> dict[str, bool]:
+    """Per-file results: a file passes when none of its test cases failed or errored."""
+    return {name: passed == total for name, (passed, total) in pytest_cases(report, worktree).items()}
 
 
 def experiment_home(root: Path, name: str) -> Path:
@@ -325,17 +333,33 @@ def score(home: Path, plan: dict, entry: dict, runner: Runner) -> dict:
         return scratch
 
     report = scratch.with_name(f"{entry['id']}-junit.xml")
-    report.unlink(missing_ok=True)
-    commands = [[*command, f"--junitxml={report}"] if is_pytest(command) else command
+    hidden_report = scratch.with_name(f"{entry['id']}-hidden-junit.xml")
+    junit = ["-o", "junit_family=xunit1"]
+    commands = [[*command, *junit, f"--junitxml={report}"] if is_pytest(command) else command
                 for command in config.validation.commands]
+    pytest_command = next((command for command in config.validation.commands if is_pytest(command)), None)
+    hidden = {name.as_posix() for files in with_files.values() for name in files}
+    hidden_tests = sorted(name for name in hidden if Path(name).suffix == ".py" and Path(name).name.startswith("test"))
+    criteria: dict[int, list[int]] | None = None
     try:
+        for stale in (report, hidden_report):
+            stale.unlink(missing_ok=True)
         worktree = checkout(list(with_files))
         outcome = validate(runner, worktree, commands, timeout)
         output = "\n".join(result.stdout + result.stderr for result in outcome)
         per_file = {path: state == "passed" for state, path in FILE_RESULT.findall(output)}
         if not per_file:
             per_file = pytest_files(report, worktree)
-        hidden = {name.as_posix() for files in with_files.values() for name in files}
+        if pytest_command and hidden_tests:
+            # The hidden tests by path, so they run wherever a solution moved the project's own
+            # tests (an explicit path overrides the project's testpaths).
+            validate(runner, worktree, [[*pytest_command, *junit, f"--junitxml={hidden_report}", *hidden_tests]],
+                     timeout)
+            cases = {name: counts for name, counts in pytest_cases(hidden_report, worktree).items() if name in hidden}
+            per_file.update({name: passed == total for name, (passed, total) in cases.items()})
+            criteria = {task: [sum(cases.get(name.as_posix(), [0, 0])[0] for name in files),
+                               sum(cases.get(name.as_posix(), [0, 0])[1] for name in files)]
+                        for task, files in with_files.items()}
         if per_file:
             for task, files in with_files.items():
                 tests = [name.as_posix() for name in files if name.as_posix() in per_file]
@@ -351,7 +375,8 @@ def score(home: Path, plan: dict, entry: dict, runner: Runner) -> dict:
         if scratch.exists():
             git.run(clone, "worktree", "remove", "--force", "--", str(scratch))
     return {"revision": revision, "tasks": {str(task): ok for task, ok in results.items()},
-            "tasks_passed": sum(results.values()), "regressions": regressions}
+            "tasks_passed": sum(results.values()), "regressions": regressions,
+            "criteria": {str(task): counts for task, counts in criteria.items()} if criteria else None}
 
 
 TOKEN_COLUMNS = {
@@ -629,6 +654,8 @@ def export(home: Path, *, per_task: bool = False, per_step: bool = False) -> lis
         rows.append({
             "run": entry["id"], "arm": entry["arm"], "model": plan["arms"][entry["arm"]], "repeat": entry["repeat"],
             "tasks": plan["tasks"], "hidden_tests_passed": score.get("tasks_passed"),
+            "hidden_criteria_passed": sum(c[0] for c in (score.get("criteria") or {}).values()) if score.get("criteria") else None,
+            "hidden_criteria_total": sum(c[1] for c in (score.get("criteria") or {}).values()) if score.get("criteria") else None,
             "hidden_pass_rate": round(score.get("tasks_passed", 0) / plan["tasks"], 3) if score else None,
             "regressions": None if score.get("regressions") is None else len(score["regressions"]),
             "steps_completed": metrics.get("subtasks", {}).get("completed"),
@@ -674,6 +701,7 @@ def export_tasks(home: Path) -> list[dict]:
         tasks = {_task_index(task, offset): task for offset, task in enumerate(
             _run_tasks(db, plan, entry, shift), 1)}
         score = entry.get("score", {}).get("tasks", {})
+        criteria = entry.get("score", {}).get("criteria") or {}
         for index in range(1, plan["tasks"] + 1):
             task = tasks.get(index)
             status = ("not_reached" if task is None or task.status in {
@@ -691,7 +719,10 @@ def export_tasks(home: Path) -> list[dict]:
             rows.append({
                 "run": entry["id"], "arm": entry["arm"], "model": plan["arms"][entry["arm"]],
                 "repeat": entry["repeat"], "task_index": index,
-                "hidden_test_passed": score.get(str(index)), "final_status": status,
+                "hidden_test_passed": score.get(str(index)),
+                "hidden_criteria_passed": criteria.get(str(index), [None, None])[0],
+                "hidden_criteria_total": criteria.get(str(index), [None, None])[1],
+                "final_status": status,
                 "censored": status == "not_reached",
                 "time_spent_so_far_seconds": timing["task_working_seconds"] if status == "not_reached" else None,
                 "hidden_pass_at_seconds": round(hidden_pass_at, 3) if hidden_pass_at is not None else None,
