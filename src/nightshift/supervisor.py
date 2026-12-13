@@ -356,6 +356,7 @@ class Supervisor:
         untouched = self.git.run(root, "rev-parse", f"{accepted_tree}^{{tree}}").strip()
         # Work the architect found unfinished stays in place, so the next attempt builds on it.
         kept = [item["kept_tree"] for item in previous if item.get("kept_tree")]
+        kept_files = {name for item in previous if item.get("kept_tree") for name in item["plan"]["files"]}
         if kept:
             untouched = kept[-1]
         # Earlier runs' attempts stay in the handover, but a retry gets the full number again.
@@ -394,7 +395,7 @@ class Supervisor:
             if decision.status == "completed" and task.next_step is not None and not self.git.changed_paths(root):
                 # The architect found this step already done by the code as it is: nothing to change.
                 return self.skip_step(task, root, decision)
-            plan = self.plan(decision, root, previous_plan, accepted_tree)
+            plan = self.plan(decision, root, previous_plan, accepted_tree, kept_files)
             too_large = "" if takeover else self.executor.too_large(plan, root)
             if too_large:
                 # One more plan, told it didn't fit, before the architect writes it instead.
@@ -403,7 +404,7 @@ class Supervisor:
                 }))
                 task = self.record_assumptions(task, decision)
                 task = self.take_steps(task, decision, can_split)
-                plan = self.plan(decision, root, previous_plan, accepted_tree)
+                plan = self.plan(decision, root, previous_plan, accepted_tree, kept_files)
                 too_large = self.executor.too_large(plan, root)
             skipped = too_large or ("The local model changed nothing or ran out of time in its last two "
                                     "attempts." if idle >= 2 and not takeover else "")
@@ -802,10 +803,15 @@ class Supervisor:
             task = self.update(task, architect=successor, report=redact(report))
         raise AssertionError("Architect selection did not terminate")
 
-    def plan(self, decision: Decision, root: Path, previous: Plan | None, accepted_tree: str) -> Plan:
+    def plan(self, decision: Decision, root: Path, previous: Plan | None, accepted_tree: str,
+             kept: set[str] = frozenset()) -> Plan:
         plan = decision.plan
         if decision.status != "implement" or plan is None:
             raise self.decision_error(decision, "Architect did not provide an implementation plan.")
+        # Files a kept increment changed are progress on this step: they stay in scope (and are
+        # committed with it) even when the plan for what's left doesn't name them.
+        if missing := sorted(kept - set(plan.files)):
+            plan = replace(plan, files=[*plan.files, *missing])
         if not plan.instructions.strip() or not 1 <= len(plan.files) <= 24:
             raise NightShiftError("Plan must specify instructions and 1–24 file paths.", "protocol")
         for name in plan.files:

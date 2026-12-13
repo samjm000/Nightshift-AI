@@ -1192,6 +1192,33 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.report["error"]["kind"], "attempt_limit")
         self.assertEqual([attempt["outcome"] for attempt in task.report["attempts"]].count("incomplete"), 3)
 
+    def test_a_kept_increment_survives_a_plan_that_no_longer_names_its_file(self):
+        class TwoFiles(MockArchitect):
+            def decide(self, request):
+                outcome = request.feedback.get("outcome")
+                if outcome == "passed" and request.previous_plan.files == ["first.txt"]:
+                    return Decision("implement", "First part is in; now the second.",
+                                    Plan("second", "second", ["second.txt"]))
+                if outcome == "passed":
+                    return Decision("completed", "Both parts are in.")
+                if outcome == "incomplete":
+                    # The plan for what's left names only the new file.
+                    return Decision("implement", "second", Plan("second", "second", ["second.txt"]))
+                return Decision("implement", "first", Plan("first", "first", ["first.txt"]))
+
+        class Writes(MockExecutor):
+            def implement(self, plan, worktree):
+                # Writes only the file the instructions name, like an editor following the plan.
+                (worktree / f"{plan.instructions}.txt").write_text(plan.instructions + "\n")
+                return Result(["mock"], 0, "", "", False, 0)
+
+        self.config.validation.commands = [[sys.executable, "-c", "pass"]]
+        self.add()
+        task = self.run_one(architect=TwoFiles(), executor=Writes())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        committed = git(self.repo, "show", "--name-only", "--format=", task.commit_sha).split()
+        self.assertEqual(sorted(committed), ["first.txt", "second.txt"])
+
     def test_a_retried_task_continues_from_work_committed_after_it_failed(self):
         class Broken(MockExecutor):
             def implement(self, plan, worktree):

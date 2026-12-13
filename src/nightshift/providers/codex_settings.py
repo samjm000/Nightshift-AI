@@ -162,3 +162,20 @@ def provider_label(settings: ArchitectSettings) -> str | None:
 
 
 ELM_KEY_COMMAND = 'security add-generic-password -U -s elm-api-key -a "$USER" -w'
+
+
+def model_of(settings: ArchitectSettings) -> str:
+    """The model the args choose, or '' for Codex's default."""
+    args = list(settings.args)
+    for index, arg in enumerate(args):
+        if arg in {"--model", "-m"} and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--model="):
+            return arg.split("=", 1)[1]
+    return ""
+
+
+def needs_structured_edits(settings: ArchitectSettings) -> bool:
+    """True for open models served by name (ELM's org/model IDs): Codex has no editing tool for
+    them, so their takeovers return edits for NightShift to apply."""
+    return "/" in model_of(settings)

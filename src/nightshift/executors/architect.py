@@ -19,7 +19,7 @@ from ..process import Result, Runner, adapter_failure, require_flags
 from ..providers.base import Plan
 from ..providers.antigravity import WORKSPACE_EXTENSIONS, AntigravityArchitect, settings_profile
 from ..providers.codex import DISABLED as CODEX_DISABLED
-from ..providers.codex_settings import environment as codex_environment, settings_info
+from ..providers.codex_settings import environment as codex_environment, needs_structured_edits, settings_info
 from ..providers.contract import result_event
 from .base import Executor
 
@@ -28,7 +28,8 @@ CLAUDE_FLAGS = ["--print", "--output-format", "--tools", "--strict-mcp-config", 
                 "--setting-sources", "--permission-mode", "--no-session-persistence", "--disable-slash-commands"]
 
 
-def takeover_prompt(plan: Plan, feedback: dict) -> str:
+def takeover_prompt(plan: Plan, feedback: dict,
+                    finish: str = "When the files are edited, reply with one short sentence describing the change.") -> str:
     lines = [
         "You are taking over a coding step that a smaller local model could not get right.",
         "Make the change yourself by editing files. Edit only the files listed below; do not create, "
@@ -49,7 +50,7 @@ def takeover_prompt(plan: Plan, feedback: dict) -> str:
         lines += ["", "Earlier attempts on this step changed these files. Here they are as they were before "
                   "those attempts, so you can put back anything an attempt removed or broke:"]
         lines += [f"=== {name} (original) ===\n{text}" for name, text in originals.items()]
-    lines += ["", "When the files are edited, reply with one short sentence describing the change."]
+    lines += ["", finish]
     return "\n".join(lines)
 
 
@@ -57,7 +58,9 @@ def takeover_prompt(plan: Plan, feedback: dict) -> str:
 MAX_INLINE = 600_000
 
 
-def with_files(prompt: str, plan: Plan, worktree: Path) -> str:
+def with_files(prompt: str, plan: Plan, worktree: Path,
+               how: str = "You can't read files in this session, so here they are as they are now. Edit them "
+                          "with apply_patch.") -> str:
     """The prompt followed by the plan's files as they are now, for an editor that can patch
     files but not read them (Codex with its shell off)."""
     parts, budget = [], MAX_INLINE
@@ -72,8 +75,7 @@ def with_files(prompt: str, plan: Plan, worktree: Path) -> str:
             continue
         budget -= len(text)
         parts.append(f"=== {name} ===\n{text}")
-    return (prompt + "\n\nYou can't read files in this session, so here they are as they are now. Edit them "
-            "with apply_patch.\n\n" + "\n\n".join(parts))
+    return prompt + "\n\n" + how + "\n\n" + "\n\n".join(parts)
 
 
 class ClaudeEditor(Executor):
@@ -166,6 +168,90 @@ class CodexEditor(Executor):
         return result
 
 
+EDIT_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["summary", "edits"],
+    "properties": {
+        "summary": {"type": "string"},
+        "edits": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["path", "search", "replace"],
+            "properties": {"path": {"type": "string"}, "search": {"type": "string"},
+                           "replace": {"type": "string"}}}},
+    },
+}
+EDIT_FINISH = (
+    "Return the change as edits, not prose. Each edit names one of the files above, a search text copied "
+    "exactly from that file (whole lines, enough of them to appear exactly once), and the text to put in "
+    "its place. To create a file, or to rewrite one completely, give an empty search and the whole new "
+    "content as replace. Edits to the same file apply in order. Put one short sentence describing the "
+    "change in summary.")
+
+
+def apply_edits(edits: list[dict], plan: Plan, worktree: Path) -> list[str]:
+    """Apply search-and-replace edits to the plan's files, all or none. Returns the problems found;
+    nothing is written unless there are none."""
+    texts: dict[str, str] = {}
+    problems = []
+    for number, edit in enumerate(edits, 1):
+        name, search, new = edit.get("path", ""), edit.get("search", ""), edit.get("replace", "")
+        if name not in plan.files:
+            problems.append(f"Edit {number}: {name!r} is not one of the files this step may change.")
+            continue
+        path = safe_path(worktree, name)
+        if name not in texts:
+            texts[name] = path.read_text(encoding="utf-8") if path.is_file() else ""
+        if not search:
+            texts[name] = new
+            continue
+        found = texts[name].count(search)
+        if found != 1:
+            problems.append(f"Edit {number} to {name}: the search text appears {found} times, not once.")
+            continue
+        texts[name] = texts[name].replace(search, new, 1)
+    if not problems:
+        for name, text in texts.items():
+            path = safe_path(worktree, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+    return problems
+
+
+class StructuredEditor(Executor):
+    """For models Codex has no editing tool for (ELM's open models): the model answers in Codex's
+    read-only session with its edits as structured search-and-replace blocks, and NightShift applies
+    them to the plan's files itself."""
+
+    def __init__(self, settings: ArchitectSettings, runner: Runner):
+        from ..providers.codex import CodexArchitect
+        self.settings = settings
+        self.feedback: dict = {}
+        self.architect = CodexArchitect(settings, runner)
+
+    def implement(self, plan: Plan, worktree: Path) -> Result:
+        import time
+        for name in plan.files:
+            safe_path(worktree, name)
+        started = time.monotonic()
+        prompt = with_files(takeover_prompt(plan, self.feedback, EDIT_FINISH), plan, worktree,
+                            "Here are the files as they are now.")
+        argv = [self.settings.executable, "exec", "(structured edits)"]
+        try:
+            answer = self.architect.complete(prompt, EDIT_SCHEMA)
+        except NightShiftError as error:
+            if error.blocks:
+                raise
+            return Result(argv, 1, "", str(error), False, time.monotonic() - started)
+        finally:
+            self.last_tokens = self.architect.last_tokens
+        seconds = time.monotonic() - started
+        edits = answer.get("edits") if isinstance(answer, dict) else None
+        if not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
+            return Result(argv, 1, "", "The model returned no edits.", False, seconds)
+        problems = apply_edits(edits, plan, worktree)
+        if problems:
+            return Result(argv, 1, "", "No edits were applied:\n" + "\n".join(problems), False, seconds)
+        return Result(argv, 0, str(answer.get("summary", "")), "", False, seconds)
+
+
 class AntigravityEditor(Executor):
     """Antigravity in accept-edits mode in the worktree. Its global rules (checked at every run) deny
     commands, web, MCP and unsandboxed actions; files outside the worktree ask, which headless refuses."""
@@ -217,7 +303,10 @@ def editor_for(name: str, settings: ArchitectSettings, runner: Runner) -> Execut
         case "claude":
             return ClaudeEditor(settings.for_provider("claude"), runner)
         case "codex":
-            return CodexEditor(settings.for_provider("codex"), runner)
+            codex = settings.for_provider("codex")
+            if needs_structured_edits(codex):
+                return StructuredEditor(codex, runner)
+            return CodexEditor(codex, runner)
         case "agy":
             editor = AntigravityEditor(settings.for_provider("agy"), runner)
             return editor if editor.ready() else None
