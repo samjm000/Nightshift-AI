@@ -375,7 +375,8 @@ class Supervisor:
         untouched = self.git.run(root, "rev-parse", f"{accepted_tree}^{{tree}}").strip()
         # Work the architect found unfinished stays in place, so the next attempt builds on it.
         kept = [item["kept_tree"] for item in previous if item.get("kept_tree")]
-        kept_files = {name for item in previous if item.get("kept_tree") for name in item["plan"]["files"]}
+        kept_files = {name for item in previous if item.get("kept_tree")
+                      for name in item.get("scope") or item["plan"]["files"]}
         if kept:
             untouched = kept[-1]
         # Earlier runs' attempts stay in the handover, but a retry gets the full number again.
@@ -446,6 +447,11 @@ class Supervisor:
             attempt = {"number": number, "step": task.next_step, "run": task.run, "started_at": timestamp(),
                        "plan": asdict(plan),
                        "by": f"architect:{writer}" if takeover else "local"}
+            # Files kept increments changed stay in scope and are committed with the step, but the
+            # plan (and the file limit, and what the writer is handed) is only what's left to do.
+            scope = set(plan.files) | kept_files
+            if scope != set(plan.files):
+                attempt["scope"] = sorted(scope)
             if skipped:
                 attempt["skipped_local"] = skipped
             attempts.append(attempt)
@@ -475,7 +481,7 @@ class Supervisor:
                     attempt["indentation_repaired"] = repaired
             attempt["executor"] = asdict(result)
             # Edits outside the plan are undone rather than ending the task; the next plan hears which.
-            if stray := sorted(self.git.changed_paths(root) - set(plan.files) - accepted_paths):
+            if stray := sorted(self.git.changed_paths(root) - scope - accepted_paths):
                 for name in stray:
                     self.git.restore(root, accepted_tree, name)
                 attempt["outside_plan"] = stray
@@ -485,7 +491,7 @@ class Supervisor:
                 attempt["tokens"] = {"sent": sent, "received": received}
             task = self.update(task, State.VALIDATING, report=redact(report))
             self.git.guard(task, root)
-            tree = self.stage_step(root, set(plan.files), accepted_tree, accepted_paths)
+            tree = self.stage_step(root, scope, accepted_tree, accepted_paths)
             # Nothing to check when the step is still untouched: the reply explains why, for the next plan.
             changed = tree != untouched
             idle = idle + 1 if not takeover and (result.timed_out or (result.ok and not changed)) else 0
@@ -497,7 +503,7 @@ class Supervisor:
                 attempt["tests"] = [asdict(test) for test in tests]
                 task = self.update(task, report=redact(report))
                 self.git.guard(task, root)
-                if self.stage_step(root, set(plan.files), accepted_tree, accepted_paths) != tree:
+                if self.stage_step(root, scope, accepted_tree, accepted_paths) != tree:
                     raise NightShiftError("Validation changed the proposed files.", "permission")
                 passed = all(test.ok for test in tests)
             attempt["outcome"] = "passed" if passed else "failed" if changed or not result.ok else "no_changes"
@@ -598,7 +604,8 @@ class Supervisor:
         report = task.report
         attempt = report["attempts"][-1]
         plan, tree = Plan(**attempt["plan"]), attempt["validated_tree"]
-        if self.stage_step(root, set(plan.files), accepted_tree, accepted_paths) != tree:
+        scope = set(attempt.get("scope") or plan.files)
+        if self.stage_step(root, scope, accepted_tree, accepted_paths) != tree:
             raise NightShiftError("Validated files changed before review.", "permission")
         attempt["lines"] = self.lines_changed(root, report, attempt, accepted_tree, tree)
         report["diff_stat"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat")
@@ -631,7 +638,7 @@ class Supervisor:
         if step is not None:
             steps = report["steps"]
             accepted_at = timestamp()
-            paths = sorted(set(plan.files))
+            paths = sorted(scope)
             sizes = {}
             for name in paths:
                 path = root / name
@@ -853,10 +860,6 @@ class Supervisor:
         plan = decision.plan
         if decision.status != "implement" or plan is None:
             raise self.decision_error(decision, "Architect did not provide an implementation plan.")
-        # Files a kept increment changed are progress on this step: they stay in scope (and are
-        # committed with it) even when the plan for what's left doesn't name them.
-        if missing := sorted(kept - set(plan.files)):
-            plan = replace(plan, files=[*plan.files, *missing])
         if not plan.instructions.strip() or not 1 <= len(plan.files) <= MAX_PLAN_FILES:
             raise NightShiftError(f"Plan must specify instructions and 1–{MAX_PLAN_FILES} file paths "
                                   f"(it listed {len(plan.files)}).", "protocol")
@@ -872,7 +875,8 @@ class Supervisor:
         # A repair plan that drops a file an earlier attempt edited doesn't want those edits:
         # put the file back as it was before the step, so nothing sits outside the plan.
         if previous:
-            for name in sorted((set(previous.files) - set(plan.files)) & self.git.changed_paths(root)):
+            # Files kept increments changed are progress on this step, not edits to undo.
+            for name in sorted((set(previous.files) - set(plan.files) - kept) & self.git.changed_paths(root)):
                 self.git.restore(root, accepted_tree, name)
         return plan
 

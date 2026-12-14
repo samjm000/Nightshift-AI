@@ -1219,6 +1219,40 @@ class Workspace(unittest.TestCase):
         committed = git(self.repo, "show", "--name-only", "--format=", task.commit_sha).split()
         self.assertEqual(sorted(committed), ["first.txt", "second.txt"])
 
+    def test_increments_together_may_exceed_the_plan_file_limit(self):
+        first = [f"a{n}.txt" for n in range(20)]
+        second = [f"b{n}.txt" for n in range(20)]
+
+        class Halves(MockArchitect):
+            def decide(self, request):
+                outcome = request.feedback.get("outcome")
+                if outcome == "passed" and request.previous_plan.files == first:
+                    return Decision("implement", "First half is in.", Plan("b", "b", second))
+                if outcome == "passed":
+                    return Decision("completed", "Both halves are in.")
+                if outcome == "incomplete":
+                    return Decision("implement", "b", Plan("b", "b", second))
+                return Decision("implement", "a", Plan("a", "a", first))
+
+        handed = []
+
+        class Writes(MockExecutor):
+            def implement(self, plan, worktree):
+                handed.append(list(plan.files))
+                for name in plan.files:
+                    (worktree / name).write_text(name + "\n")
+                return Result(["mock"], 0, "", "", False, 0)
+
+        self.config.validation.commands = [[sys.executable, "-c", "pass"]]
+        self.add()
+        task = self.run_one(architect=Halves(), executor=Writes())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        # The writer gets only what's left; the kept half stays in scope and is committed.
+        self.assertEqual(handed, [first, second])
+        self.assertEqual(task.report["attempts"][-1]["scope"], sorted(first + second))
+        committed = git(self.repo, "show", "--name-only", "--format=", task.commit_sha).split()
+        self.assertEqual(sorted(committed), sorted(first + second))
+
     def test_a_retried_task_continues_from_work_committed_after_it_failed(self):
         class Broken(MockExecutor):
             def implement(self, plan, worktree):
