@@ -33,6 +33,9 @@ class ArchitectRequest:
     local_model: dict = field(default_factory=dict)
     # True on a task's first plan when it has no steps yet: the architect may split it.
     can_split: bool = False
+    # True when the current step has proven big: the architect may resize what's left of it into
+    # smaller steps instead of carrying on with it as it is.
+    can_resplit: bool = False
     # The task this call belongs to: architects that keep a session per task resume it.
     session: str = ""
 

@@ -728,6 +728,8 @@ def export_tasks(home: Path) -> list[dict]:
                 "hidden_pass_at_seconds": round(hidden_pass_at, 3) if hidden_pass_at is not None else None,
                 "steps_planned": max(len(steps), len(declared_steps)),
                 "steps_completed": sum(bool(step.get("completed_at")) for step in steps),
+                # Steps the architect resized into smaller ones once they proved too big.
+                "steps_resized": sum(bool(step.get("resized_into")) for step in steps),
                 "attempts": len(attempts),
                 "local_attempts": sum(attempt.get("by", "local") == "local" for attempt in attempts),
                 "architect_takeovers": sum(attempt.get("by", "local") != "local" for attempt in attempts),
@@ -802,6 +804,10 @@ def export_steps(home: Path) -> list[dict]:
                                          declared_steps[step_index - 1] if step_index <= len(declared_steps) else ""),
                     "steps_planned": max(len(step_records), len(declared_steps)),
                     "steps_completed": sum(bool(step.get("completed_at")) for step in step_records),
+                    "step_depth": (step_records[step_index - 1].get("depth", 0)
+                                   if step_index <= len(step_records) else 0),
+                    "step_resized_into": (step_records[step_index - 1].get("resized_into")
+                                          if step_index <= len(step_records) else None),
                     "attempts": len(attempts), "local_attempts": sum(a.get("by", "local") == "local" for a in attempts),
                     "architect_takeovers": sum(a.get("by", "local") != "local" for a in attempts),
                     "architect_calls": len(calls), "routine_calls": sum(not c.get("corrective") for c in calls),

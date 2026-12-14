@@ -896,6 +896,121 @@ class Workspace(unittest.TestCase):
         self.assertEqual(seen[0], (None, True))
         self.assertTrue(all(not can_split for _, can_split in seen[1:]))
 
+    def test_architect_resizes_a_big_step_after_a_passed_increment(self):
+        seen = []
+
+        class Resizing(MockArchitect):
+            def decide(self, request):
+                seen.append((request.step, request.can_resplit, request.feedback.get("outcome")))
+                if request.feedback.get("outcome") == "passed" and request.can_resplit and not request.step:
+                    return Decision("implement", "Half done; the rest is two smaller steps.", None,
+                                    ["Add the walk map", "Use it for the player"])
+                return super().decide(request)
+
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(architect=Resizing())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        steps = task.report["steps"]
+        self.assertEqual([step["description"] for step in steps][1:], ["Add the walk map", "Use it for the player"])
+        self.assertEqual(steps[0]["resized_into"], 2)
+        self.assertTrue(steps[0]["resized_with_progress"] and steps[0]["commit"])
+        self.assertEqual([step.get("depth", 0) for step in steps], [0, 1, 1])
+        self.assertTrue(all(step.get("commit") for step in steps))
+        self.assertEqual([attempt["step"] for attempt in task.report["attempts"]], [1, 2, 3])
+        self.assertEqual(task.report["resizes"][0]["step"], 1)
+        # Reviews may resize; first plans may not.
+        self.assertFalse(seen[0][1])
+        self.assertTrue(seen[1][1])
+
+    def test_architect_resizes_a_step_after_two_failed_attempts(self):
+        seen = []
+
+        class Resizing(MockArchitect):
+            def decide(self, request):
+                seen.append(request.can_resplit)
+                if request.can_resplit and not request.step:
+                    self.progress = request.feedback["step_progress"]
+                    return Decision("implement", "Too big for one go.", None, ["Part one", "Part two"])
+                return super().decide(request)
+
+        class FailsWholeTask(MockExecutor):
+            def implement(self, plan, worktree):
+                if plan.files == ["nightshift-demo.txt"]:
+                    (worktree / "nightshift-demo.txt").write_text("broken\n")
+                    return Result(["mock"], 1, "", "failed", False, 0)
+                return super().implement(plan, worktree)
+
+        self.config.validation.commands = []
+        self.config.execution.max_attempts, self.config.execution.architect_takeover = 3, 0
+        architect = Resizing()
+        self.add()
+        task = self.run_one(architect=architect, executor=FailsWholeTask())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual(seen[:3], [False, False, True])
+        self.assertEqual(architect.progress["failed_attempts_in_a_row"], 2)
+        steps = task.report["steps"]
+        self.assertEqual([step["description"] for step in steps][1:], ["Part one", "Part two"])
+        self.assertTrue(steps[0]["unchanged"])
+        self.assertFalse(steps[0]["resized_with_progress"])
+        self.assertIsNone(steps[0]["commit"])
+        # The failed edit was undone rather than committed with a later step.
+        tree = git(Path(task.repository), "ls-tree", "-r", "--name-only", task.commit_sha)
+        self.assertNotIn("nightshift-demo.txt", tree)
+        self.assertEqual([attempt["step"] for attempt in task.report["attempts"]], [1, 1, 2, 3])
+
+    def test_resizing_after_failures_keeps_the_passed_increment(self):
+        class Resizing(MockArchitect):
+            def decide(self, request):
+                outcome = request.feedback.get("outcome")
+                if request.step:
+                    return super().decide(request)
+                if outcome == "passed":
+                    return Decision("implement", "Good start; more to do.")
+                if request.can_resplit:
+                    return Decision("implement", "Too big.", None, ["Part one", "Part two"])
+                return super().decide(request)
+
+        class FailsAfterFirst(MockExecutor):
+            ran = 0
+
+            def implement(self, plan, worktree):
+                if plan.files != ["nightshift-demo.txt"]:
+                    return super().implement(plan, worktree)
+                FailsAfterFirst.ran += 1
+                if FailsAfterFirst.ran == 1:
+                    (worktree / "nightshift-demo.txt").write_text("good\n")
+                    return Result(["mock"], 0, "", "", False, 0)
+                (worktree / "nightshift-demo.txt").write_text("broken\n")
+                (worktree / "stray-new.txt").write_text("x\n")
+                return Result(["mock"], 1, "", "failed", False, 0)
+
+        self.config.validation.commands = []
+        self.config.execution.max_attempts, self.config.execution.architect_takeover = 3, 0
+        self.add()
+        task = self.run_one(architect=Resizing(), executor=FailsAfterFirst())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        steps = task.report["steps"]
+        self.assertTrue(steps[0]["resized_with_progress"])
+        self.assertEqual(steps[0]["files"], ["nightshift-demo.txt"])
+        repo = Path(task.repository)
+        self.assertEqual(git(repo, "show", f"{steps[0]['commit']}:nightshift-demo.txt"), "good")
+        self.assertNotIn("stray-new.txt", git(repo, "ls-tree", "-r", "--name-only", task.commit_sha))
+        self.assertEqual([attempt["outcome"] for attempt in task.report["attempts"]],
+                         ["incomplete", "failed", "failed", "passed", "passed"])
+
+    def test_resizing_without_progress_stops_a_few_levels_down(self):
+        from types import SimpleNamespace
+        from nightshift import supervisor as supervisor_module
+
+        def task(depth, count=3):
+            steps = [{"description": "x", "depth": depth}] + [{"description": "y"}] * (count - 1)
+            return SimpleNamespace(report={"steps": steps}, next_step=1)
+        self.assertTrue(Supervisor.can_resplit(task(1), progress=False))
+        self.assertFalse(Supervisor.can_resplit(task(2), progress=False))
+        self.assertTrue(Supervisor.can_resplit(task(2), progress=True))
+        self.assertFalse(Supervisor.can_resplit(task(0, supervisor_module.MAX_STEPS - 1), progress=True))
+
     def test_a_step_the_code_already_does_is_marked_done_without_a_change(self):
         class AlreadyDone(MockArchitect):
             def decide(self, request):

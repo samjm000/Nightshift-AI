@@ -33,7 +33,11 @@ ORIGINALS_LIMIT = 300_000
 # The most steps an architect may split one task into.
 MAX_SPLIT = 8
 # Passing-but-unfinished increments kept on one step before it is given up, in every arm alike.
-MAX_INCREMENTS = 10
+MAX_INCREMENTS = 15
+# The most steps a task may have once architects resize steps that proved too big.
+MAX_STEPS = 24
+# Resizing a step that has no passed work yet may go this many levels below the first plan's steps.
+MAX_RESPLIT_DEPTH = 2
 
 
 def session_key(task: Task) -> str:
@@ -401,8 +405,13 @@ class Supervisor:
             can_split = ((not takeover or local_limit == 0) and not previous and attempt_number == 1
                          and not task.report.get("steps")
                          and not task.report.get("pinned_base"))
+            # Two failed attempts in a row on this step: the architect may resize it rather than retry.
+            failed_in_row = len(task.counted_attempts)
+            can_resplit = failed_in_row >= 2 and self.can_resplit(task, progress=bool(kept))
+            if can_resplit:
+                feedback = {**feedback, "step_progress": self.step_progress(task)}
             request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
-                                   if takeover else feedback, can_split=can_split)
+                                   if takeover else feedback, can_split=can_split, can_resplit=can_resplit)
             task, decision = self.ask_architect(task, request)
             if decision.status == "blocked" or (decision.status == "failed" and not previous):
                 # Nobody can answer overnight: once more, asking for a best guess unless a guess can't help.
@@ -412,6 +421,9 @@ class Supervisor:
                     **request.feedback, "outcome": "blocked_once", "detail": decision.summary,
                 }))
             task = self.record_assumptions(task, decision)
+            if can_resplit and self.resize_steps(decision):
+                return self.resplit_after_failures(task, root, decision, untouched, kept_files,
+                                                   accepted_tree, accepted_paths)
             task = self.take_steps(task, decision, can_split)
             if decision.status == "completed" and task.next_step is not None and not self.git.changed_paths(root):
                 # The architect found this step already done by the code as it is: nothing to change.
@@ -570,6 +582,78 @@ class Supervisor:
         report["split_by"] = task.architect
         return self.update(task, report=redact(report))
 
+    @staticmethod
+    def resize_steps(decision: Decision) -> bool:
+        steps = decision.steps
+        return (decision.status == "implement" and 2 <= len(steps) <= MAX_SPLIT
+                and all(len(step) <= 1000 for step in steps))
+
+    @staticmethod
+    def step_progress(task: Task) -> dict:
+        """How the current step has gone, for an architect deciding whether to resize it."""
+        return {"passing_increments_kept": task.increments, "increment_limit": MAX_INCREMENTS,
+                "failed_attempts_in_a_row": len(task.counted_attempts),
+                "steps_so_far": len(task.report.get("steps", [])) or 1, "step_limit": MAX_STEPS}
+
+    @staticmethod
+    def can_resplit(task: Task, *, progress: bool) -> bool:
+        """Whether the current step may be resized: room for more steps, and, when nothing on it
+        has passed yet, not already resized too many levels down (which could otherwise go on forever)."""
+        steps = task.report.get("steps", [])
+        if task.report.get("pinned_base") or (len(steps) or 1) + 2 > MAX_STEPS:
+            return False
+        depth = steps[task.next_step - 1].get("depth", 0) if steps and task.next_step else 0
+        return progress or depth < MAX_RESPLIT_DEPTH
+
+    def insert_steps(self, task: Task, new: list[str], *, progress: bool) -> Task:
+        """Put the architect's smaller steps right after the current one, which then ends with the
+        work it has. A task that wasn't split yet becomes step 1 of its own checklist first."""
+        report = task.report
+        new = new[:max(0, MAX_STEPS - (len(report.get("steps", [])) or 1))]
+        if not report.get("steps"):
+            report["steps"] = [{"description": task.description}]
+            report["split_by"] = task.architect
+            for attempt in report.get("attempts", []):
+                if attempt.get("step") is None and attempt.get("run", 0) == task.run:
+                    attempt["step"] = 1
+            task = self.update(task, report=redact(report))
+            report = task.report
+        index = task.next_step
+        current = report["steps"][index - 1]
+        depth = current.get("depth", 0) + 1
+        current["resized_into"] = len(new)
+        current["resized_with_progress"] = progress
+        report["steps"][index:index] = [{"description": step, "depth": depth, "resized_from": index}
+                                        for step in new]
+        report.setdefault("resizes", []).append({"step": index, "into": len(new), "progress": progress,
+                                                 "by": task.architect, "at": timestamp()})
+        return self.update(task, report=redact(report))
+
+    def resplit_after_failures(self, task: Task, root: Path, decision: Decision, kept_tree: str,
+                               kept_files: set[str], accepted_tree: str, accepted_paths: set[str]) -> Task:
+        """The architect resized a step after failed attempts: undo the failed edits, keep any passed
+        increments as this step's part, and go on to the first smaller step."""
+        for name in sorted(self.git.changed_paths(root) | self.git.staged_paths_since(root, kept_tree)):
+            self.git.restore(root, kept_tree, name)
+        tree = self.stage_step(root, kept_files, accepted_tree, accepted_paths)
+        if tree != kept_tree:
+            raise NightShiftError("The step's kept work couldn't be restored to resize it.", "attempt_limit")
+        progress = bool(kept_files)
+        task = self.insert_steps(task, decision.steps, progress=progress)
+        report = task.report
+        step = task.next_step
+        sizes = {}
+        for name in sorted(kept_files):
+            path = root / name
+            sizes[name] = path.stat().st_size if path.is_file() else None
+        report["steps"][step - 1].update(
+            completed_at=timestamp(), architect=task.architect, files=sorted(kept_files), file_sizes=sizes,
+            tree=tree, review=f"Resized into smaller steps: {decision.summary}", unchanged=not progress,
+        )
+        checkpoint = {"tree": tree, "auto_commit": self.config.execution.auto_commit, "step": step}
+        task = self.update(task, State.VALIDATING, checkpoint=checkpoint, report=redact(report))
+        return self.finish(task, root)
+
     def takeover_by(self, lead: str | None, turn: int = 0) -> str | None:
         """Who writes a takeover change: the leading architect if it can edit files, otherwise the
         first after it in your order that can (Grok, and Antigravity before its edit mode, only plan).
@@ -614,23 +698,30 @@ class Supervisor:
                               accepted_tree, "--", output_limit=12_000)
                  if accepted_paths else report["patch"][:12_000])
         task = self.update(task, report=redact(report))
+        can_resplit = self.can_resplit(task, progress=True)
         request = self.request(task, root, task.attempts, plan, {
             **self.feedback(attempt), "patch": redact(patch),
-        })
+            **({"step_progress": self.step_progress(task)} if can_resplit else {}),
+        }, can_resplit=can_resplit)
         task, review = self.ask_architect(task, request)
         task = self.record_assumptions(task, review)
         report = task.report
-        if review.status in {"implement", "failed"} and task.increments >= MAX_INCREMENTS:
+        resized = can_resplit and review.status == "implement" and self.resize_steps(review)
+        if resized:
+            # The passed work is this step's part; what's left becomes smaller steps after it.
+            task = self.insert_steps(task, review.steps, progress=True)
+            report = task.report
+        elif review.status in {"implement", "failed"} and task.increments >= MAX_INCREMENTS:
             raise NightShiftError(f"The step was still unfinished after {MAX_INCREMENTS} passing increments.",
                                   "attempt_limit")
-        if review.status in {"implement", "failed"}:
+        if review.status in {"implement", "failed"} and not resized:
             # Passing but unfinished or not right yet: keep the work and plan what's left, rather than
             # throwing away a change that passed its checks.
             latest = report["attempts"][-1]
             latest.pop("validated_tree")
             latest.update(outcome="incomplete", review=review.summary, kept_tree=tree)
             return self.update(task, State.PLANNING, report=redact(report))
-        if review.status != "completed":
+        if review.status != "completed" and not resized:
             raise self.decision_error(review, "Architect declined validation results.")
         report["review"] = review.summary
         auto_commit = self.config.execution.auto_commit
@@ -881,7 +972,7 @@ class Supervisor:
         return plan
 
     def request(self, task: Task, root: Path, number: int, previous: Plan | None,
-                feedback: dict, *, can_split: bool = False) -> ArchitectRequest:
+                feedback: dict, *, can_split: bool = False, can_resplit: bool = False) -> ArchitectRequest:
         step = task.next_step
         description = task.report["steps"][step - 1]["description"] if step is not None else task.description
         # The task's attachments go with every plan and review for it, each step included.
@@ -890,7 +981,8 @@ class Supervisor:
         images = [(label, str(path)) for label, path in images]
         if all(isinstance(connection.adapter, MockArchitect) for connection in self.architects.values()):
             return ArchitectRequest(description, number, [], {}, previous, feedback, step=step,
-                                    brief=brief, images=images, can_split=can_split, session=session_key(task))
+                                    brief=brief, images=images, can_split=can_split, can_resplit=can_resplit,
+                                    session=session_key(task))
         tracked = [name for name in self.git.tracked(root) if shareable(name)]
         needles = set(description.lower().split())
         tracked.sort(key=lambda name: (
@@ -919,6 +1011,7 @@ class Supervisor:
         return ArchitectRequest(redact(description), number, tracked[:600], redact(excerpts),
                                 previous, redact(feedback), step=step, brief=redact(brief), images=images,
                                 local_model=self.local_model(root, tracked), can_split=can_split,
+                                can_resplit=can_resplit,
                                 session=session_key(task))
 
     def local_model(self, root: Path, tracked: list[str]) -> dict:
