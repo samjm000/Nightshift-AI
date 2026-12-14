@@ -403,8 +403,9 @@ class Supervisor:
             request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
                                    if takeover else feedback, can_split=can_split)
             task, decision = self.ask_architect(task, request)
-            if decision.status == "blocked":
+            if decision.status == "blocked" or (decision.status == "failed" and not previous):
                 # Nobody can answer overnight: once more, asking for a best guess unless a guess can't help.
+                # Giving up before anything was tried gets the same second chance.
                 task = self.record_assumptions(task, decision)
                 task, decision = self.ask_architect(task, replace(request, feedback={
                     **request.feedback, "outcome": "blocked_once", "detail": decision.summary,

@@ -1506,6 +1506,21 @@ class Workspace(unittest.TestCase):
         self.assertNotIn("stray.py", committed)
         self.assertEqual(git(self.repo, "show", f"{task.commit_sha}:README.md"), readme.strip())
 
+    def test_giving_up_before_any_attempt_is_asked_for_again(self):
+        class GivesUp(MockArchitect):
+            requests = []
+
+            def decide(self, request):
+                GivesUp.requests.append(request)
+                if len(GivesUp.requests) == 1:
+                    return Decision("failed", "Not enough context", None)
+                return super().decide(request)
+
+        self.add()
+        task = self.run_one(architect=GivesUp())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(GivesUp.requests[1].feedback["outcome"], "blocked_once")
+
     def test_a_plan_naming_a_folder_is_asked_for_again(self):
         class Folder(MockArchitect):
             requests = []
