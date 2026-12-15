@@ -62,3 +62,55 @@ class StructuredEdits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_editors_see_files_the_instructions_refer_to(self):
+        from nightshift.executors.architect import with_files
+        (self.root / "src").mkdir()
+        (self.root / "src" / "helpers.py").write_text("def helper():\n    return 1\n")
+        plan = Plan("copy", "Copy src/helpers.py into calc.py, matching README.md (which isn't there).",
+                    ["calc.py"])
+        prompt = with_files("Do it.", plan, self.root, "Here are the files.")
+        self.assertIn("=== src/helpers.py (for reference only: read it, don't edit it) ===", prompt)
+        self.assertIn("def helper()", prompt)
+        self.assertNotIn("README.md (for reference", prompt)
+        self.assertEqual(prompt.count("=== calc.py ==="), 1)
+
+
+class FileOperations(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        (self.root / "pkg" / "sub").mkdir(parents=True)
+        (self.root / "pkg" / "a.py").write_text("a\n")
+        (self.root / "pkg" / "sub" / "b.py").write_text("b\n")
+
+    def files(self, folder):
+        return sorted(str(path.relative_to(self.root)) for path in (self.root / folder).rglob("*") if path.is_file())
+
+    def test_operations_copy_move_and_delete_files_and_folders(self):
+        from nightshift.file_operations import apply_operations
+        touched, problems = apply_operations(self.root, [
+            {"action": "copy", "from": "pkg/a.py", "to": "copy/a.py"},
+            {"action": "move", "from": "pkg", "to": "lib"},
+            {"action": "delete", "from": "copy/a.py", "to": ""},
+        ], self.files, lambda name: True)
+        self.assertEqual(problems, [])
+        self.assertEqual(touched, {"copy/a.py", "lib/a.py", "lib/sub/b.py", "pkg/a.py", "pkg/sub/b.py"})
+        self.assertFalse((self.root / "pkg").exists())
+        self.assertFalse((self.root / "copy").exists())
+        self.assertEqual((self.root / "lib" / "sub" / "b.py").read_text(), "b\n")
+        # Done again (a later attempt on the step), a move that already happened changes nothing.
+        self.assertEqual(apply_operations(self.root, [{"action": "move", "from": "pkg", "to": "lib"}],
+                                          self.files, lambda name: True), (set(), []))
+
+    def test_a_bad_operation_does_nothing(self):
+        from nightshift.file_operations import apply_operations
+        touched, problems = apply_operations(self.root, [
+            {"action": "delete", "from": "pkg/a.py", "to": ""},
+            {"action": "copy", "from": "../outside", "to": "x"},
+            {"action": "copy", "from": "nowhere.py", "to": "x.py"},
+            {"action": "copy", "from": "pkg/a.py", "to": ".env"},
+        ], self.files, lambda name: not name.startswith(".env"))
+        self.assertEqual(touched, set())
+        self.assertEqual(len(problems), 3)
+        self.assertTrue((self.root / "pkg" / "a.py").exists())
+

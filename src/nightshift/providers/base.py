@@ -5,6 +5,8 @@ from typing import Literal
 
 # The most files one plan may list.
 MAX_PLAN_FILES = 24
+# The most file operations (copy, move, delete) one plan may ask NightShift to carry out.
+MAX_OPERATIONS = 50
 
 
 @dataclass(frozen=True)
@@ -12,6 +14,9 @@ class Plan:
     summary: str
     instructions: str
     files: list[str]
+    # Copies, moves and deletions NightShift carries out itself before the writer edits `files`:
+    # [{"action": "copy" | "move" | "delete", "from": path, "to": path or ""}], file or folder paths.
+    operations: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

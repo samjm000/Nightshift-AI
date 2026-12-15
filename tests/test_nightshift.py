@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -999,6 +1000,105 @@ class Workspace(unittest.TestCase):
         self.assertEqual([attempt["outcome"] for attempt in task.report["attempts"]],
                          ["incomplete", "failed", "failed", "passed", "passed"])
 
+    def add_package(self):
+        (self.repo / "pkg").mkdir()
+        (self.repo / "pkg" / "a.py").write_text("A = 1\n")
+        (self.repo / "pkg" / "b.py").write_text("B = 2\nC = 3\n")
+        git(self.repo, "add", "pkg")
+        git(self.repo, "commit", "-qm", "Package")
+
+    def test_nightshift_carries_out_file_operations_before_the_writer(self):
+        self.add_package()
+        seen = []
+
+        class Moving(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if decision.plan is None:
+                    return decision
+                return Decision("implement", decision.summary, Plan(
+                    decision.summary, "Note the move.", ["nightshift-demo.txt"],
+                    [{"action": "move", "from": "pkg", "to": "lib/pkg"},
+                     {"action": "copy", "from": "README.md", "to": "docs/README.md"}]))
+
+        class Writer(MockExecutor):
+            def implement(self, plan, worktree):
+                seen.append((plan.instructions, (worktree / "lib/pkg/b.py").is_file()))
+                return super().implement(plan, worktree)
+
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(architect=Moving(), executor=Writer())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        files = git(Path(task.repository), "ls-tree", "-r", "--name-only", task.commit_sha).split()
+        self.assertEqual(sorted(files), ["README.md", "docs/README.md", "lib/pkg/a.py", "lib/pkg/b.py",
+                                         "nightshift-demo.txt"])
+        instructions, in_place = seen[0]
+        self.assertTrue(in_place)
+        self.assertIn("moved pkg to lib/pkg", instructions)
+        attempt = task.report["attempts"][-1]
+        # The writer is credited only with what it wrote, not with the files NightShift moved.
+        self.assertEqual(attempt["lines"]["removed"], 0)
+        # Git sees the move as renames: only the copy adds lines.
+        self.assertEqual(attempt["operation_lines"], {"added": 1, "removed": 0})
+        self.assertEqual(attempt["plan"]["instructions"], "Note the move.")
+
+    def test_a_plan_of_only_file_operations_needs_no_writer(self):
+        self.add_package()
+
+        class Deleting(MockArchitect):
+            def decide(self, request):
+                if request.feedback.get("outcome") == "passed":
+                    return super().decide(request)
+                return Decision("implement", "Remove the package.", Plan(
+                    "Remove the package.", "Delete it.", [], [{"action": "delete", "from": "pkg", "to": ""}]))
+
+        self.config.validation.commands = []
+        self.config.execution.max_attempts, self.config.execution.architect_takeover = 0, 1
+        self.add()
+        task = self.run_one(architect=Deleting())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        files = git(Path(task.repository), "ls-tree", "-r", "--name-only", task.commit_sha).split()
+        self.assertEqual(files, ["README.md"])
+        self.assertTrue(task.report["attempts"][-1]["no_writer"])
+        self.assertEqual(task.report["attempts"][-1]["lines"], {"added": 0, "removed": 0})
+
+    def test_a_file_operation_that_cant_be_done_is_reported_to_the_next_plan(self):
+        heard = []
+
+        class Wrong(MockArchitect):
+            def decide(self, request):
+                if request.feedback.get("executor"):
+                    heard.append(request.feedback["executor"]["stderr"])
+                decision = super().decide(request)
+                if decision.plan is None or heard:
+                    return decision
+                return Decision("implement", decision.summary, replace(
+                    decision.plan, operations=[{"action": "copy", "from": "missing.py", "to": "new.py"}]))
+
+        self.add()
+        task = self.run_one(architect=Wrong())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertIn("missing.py", heard[0])
+        self.assertEqual(task.report["attempts"][0]["outcome"], "failed")
+
+    def test_the_architect_calling_a_step_done_commits_the_work_kept_on_it(self):
+        class DoneOnReflection(MockArchitect):
+            def decide(self, request):
+                outcome = request.feedback.get("outcome")
+                if outcome == "passed":
+                    return Decision("implement", "Looks unfinished.")
+                if outcome == "incomplete":
+                    return Decision("completed", "On reflection the step is done.")
+                return super().decide(request)
+
+        self.add()
+        task = self.run_one(architect=DoneOnReflection())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual([attempt["outcome"] for attempt in task.report["attempts"]], ["incomplete"])
+        self.assertEqual(task.report["review"], "On reflection the step is done.")
+        self.assertEqual(git(Path(task.repository), "show", f"{task.commit_sha}:nightshift-demo.txt"), "Demo task")
+
     def test_experiment_tasks_may_be_split_but_keep_steps_they_arrive_with(self):
         seen = []
 
@@ -1223,6 +1323,11 @@ class Workspace(unittest.TestCase):
         self.assertEqual(parse_decision({**plan, "steps": [], "assumptions": ["Blue", ""]}).assumptions, ["Blue"])
         with self.assertRaises(ValueError):
             parse_decision({**plan, "steps": "One"})
+        self.assertIn("file_operations", SCHEMA["required"])
+        moved = parse_decision({**plan, "file_operations": [{"action": "move", "from": " a ", "to": "b"}]})
+        self.assertEqual(moved.plan.operations, [{"action": "move", "from": "a", "to": "b"}])
+        with self.assertRaises(ValueError):
+            parse_decision({**plan, "file_operations": [{"action": "rename", "from": "a", "to": "b"}]})
 
     def test_local_model_that_changes_nothing_twice_hands_over(self):
         class Idle(MockExecutor):

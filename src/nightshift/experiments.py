@@ -524,6 +524,14 @@ def _accepted_lines(attempts: list[dict]) -> tuple[int | None, int | None]:
             sum(count(attempt) for attempt in kept if attempt.get("by", "local") != "local"))
 
 
+def _operation_lines(attempts: list[dict]) -> int:
+    """Lines NightShift's own file operations (copies, moves, deletions) changed in kept work:
+    credited to neither the local model nor the architect."""
+    return sum((attempt["operation_lines"].get("added", 0) or 0) + (attempt["operation_lines"].get("removed", 0) or 0)
+               for attempt in attempts if attempt.get("outcome") in {"passed", "incomplete"}
+               and attempt.get("operation_lines"))
+
+
 def _task_timing(task, run_end: str | None, *, step_index: int | None = None) -> dict:
     report = task.report if task else {}
     all_attempts = report.get("attempts", [])
@@ -758,6 +766,7 @@ def export_tasks(home: Path) -> list[dict]:
                 "local_accepted_lines": local_lines,
                 "gemma_accepted_lines": local_lines if "gemma" in str(plan["arms"][entry["arm"]]).lower() else None,
                 "architect_accepted_lines": architect_lines,
+                "file_operation_lines": _operation_lines(attempts),
                 **_token_columns("planning", counts["planning"]),
                 **_token_columns("writing", counts["writing"]),
                 **_token_columns("total", counts["total"]),
@@ -847,6 +856,7 @@ def export_steps(home: Path) -> list[dict]:
                     "gemma_accepted_lines": step_lines_local
                     if "gemma" in str(plan["arms"][entry["arm"]]).lower() else None,
                     "architect_accepted_lines": step_lines_architect,
+                    "file_operation_lines": _operation_lines(attempts),
                     "changed_files": json.dumps(step_record.get("files", []), separators=(",", ":")),
                     "changed_file_sizes_bytes": json.dumps(step_record.get("file_sizes", {}), separators=(",", ":")),
                     **_token_columns("planning", planning), **_token_columns("writing", writing),

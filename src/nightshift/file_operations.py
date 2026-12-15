@@ -1,0 +1,125 @@
+"""Copies, moves and deletions a plan asks for, carried out by NightShift itself before the writer
+starts. Writing code is the models' work; moving files around isn't, and a model that has to retype a
+file to copy it, or has no tool to delete one, only spends tokens and gets it wrong."""
+import shutil
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
+
+from .errors import NightShiftError
+from .providers.base import MAX_OPERATIONS
+
+
+def checked(root: Path, name: str) -> Path:
+    """A file or folder path inside the worktree: relative, no '..', no .git, no symlinks on the way."""
+    path = PurePosixPath(name)
+    if (not name or name != path.as_posix() or path.is_absolute() or not path.parts
+            or any(part in {".", ".."} or part.lower() == ".git" for part in path.parts)
+            or any(ord(char) < 32 for char in name)):
+        raise NightShiftError(f"Invalid worktree path: {name!r}", "permission")
+    target = root
+    for part in path.parts:
+        target = target / part
+        if target.is_symlink():
+            raise NightShiftError(f"Symlink in worktree path: {name!r}", "permission")
+    return target
+
+
+class View:
+    """The worktree's files as they will be after the operations so far, so a plan's operations are
+    all checked, in order, before any is carried out."""
+
+    def __init__(self, root: Path, list_files: Callable[[str], list[str]]):
+        self.root, self.list_files, self.changes = root, list_files, {}
+
+    def is_file(self, name: str) -> bool:
+        return self.changes[name] if name in self.changes else checked(self.root, name).is_file()
+
+    def files_under(self, folder: str) -> list[str]:
+        prefix = folder + "/"
+        names = {name for name in self.list_files(folder) if checked(self.root, name).is_file()}
+        names |= {name for name in self.changes if name.startswith(prefix)}
+        return sorted(name for name in names if self.is_file(name))
+
+    def exists(self, name: str) -> bool:
+        return self.is_file(name) or bool(self.files_under(name))
+
+
+def expand(view: View, operation: dict) -> list[tuple[str, str, str]]:
+    """The operation as (action, source file, destination file) for each file it covers. A source
+    that's gone but whose destination exists was already done (an earlier attempt on the step)."""
+    action, source, target = operation["action"], operation["from"].strip("/"), operation.get("to", "").strip("/")
+    if action not in {"copy", "move", "delete"}:
+        raise NightShiftError(f"Unknown file operation {action!r}.", "protocol")
+    if action != "delete" and not target:
+        raise NightShiftError(f"{action} {source!r} needs a destination in 'to'.", "protocol")
+    checked(view.root, source)
+    if action != "delete":
+        checked(view.root, target)
+    if view.is_file(source):
+        files = [(action, source, target)]
+    elif names := view.files_under(source):
+        files = [(action, name, "" if action == "delete" else target + name[len(source):]) for name in names]
+    elif action == "delete" or view.exists(target):
+        return []
+    else:
+        raise NightShiftError(f"{action} {source!r}: there is no such file or folder.", "protocol")
+    for action, source, target in files:
+        if target:
+            view.changes[target] = True
+        if action != "copy":
+            view.changes[source] = False
+    return files
+
+
+def apply_operations(root: Path, operations: list[dict], list_files: Callable[[str], list[str]],
+                     allowed: Callable[[str], bool]) -> tuple[set[str], list[str]]:
+    """Carry out the operations in order, all or none. Returns the paths they changed and the problems
+    found; nothing is touched unless there are none."""
+    if len(operations) > MAX_OPERATIONS:
+        return set(), [f"A plan may ask for at most {MAX_OPERATIONS} file operations ({len(operations)} given)."]
+    work, problems = [], []
+    view = View(root, list_files)
+    for number, operation in enumerate(operations, 1):
+        try:
+            files = expand(view, operation)
+        except NightShiftError as error:
+            problems.append(f"File operation {number}: {error}")
+            continue
+        for action, source, target in files:
+            for name in (source, target):
+                if name and not allowed(name):
+                    problems.append(f"File operation {number}: {name!r} is a restricted path.")
+            if target and checked(root, target).is_dir() and not view.changes.get(target):
+                problems.append(f"File operation {number}: {target!r} is a folder, not a file.")
+        work += files
+    if problems:
+        return set(), problems
+    touched = set()
+    for action, source, target in work:
+        origin = root / source
+        if action in {"copy", "move"}:
+            destination = root / target
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(origin, destination)
+            touched.add(target)
+        if action in {"move", "delete"}:
+            origin.unlink()
+            touched.add(source)
+            # Folders left empty go too, as they would in Git.
+            parent = origin.parent
+            while parent != root and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
+    return touched, []
+
+
+def describe(operations: list[dict]) -> str:
+    """The operations as the writer is told about them: already done, not to be redone."""
+    lines = []
+    for item in operations:
+        if item["action"] == "delete":
+            lines.append(f"- deleted {item['from']}")
+        else:
+            lines.append(f"- {'copied' if item['action'] == 'copy' else 'moved'} {item['from']} to {item['to']}")
+    return ("NightShift has already carried out these file operations exactly, so don't redo them; the "
+            "files are in place for you to edit:\n" + "\n".join(lines))

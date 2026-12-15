@@ -1,7 +1,7 @@
 import json
 from dataclasses import asdict
 
-from .base import MAX_PLAN_FILES, ArchitectRequest, Decision, Plan
+from .base import MAX_OPERATIONS, MAX_PLAN_FILES, ArchitectRequest, Decision, Plan
 
 SCHEMA = {
     "type": "object",
@@ -12,10 +12,21 @@ SCHEMA = {
         "files": {"type": "array", "items": {"type": "string"}},
         "steps": {"type": "array", "items": {"type": "string"}},
         "assumptions": {"type": "array", "items": {"type": "string"}},
+        "file_operations": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["copy", "move", "delete"]},
+                "from": {"type": "string"},
+                "to": {"type": "string"},
+            },
+            "required": ["action", "from", "to"],
+            "additionalProperties": False,
+        }},
     },
-    "required": ["status", "summary", "instructions", "files", "steps", "assumptions"],
+    "required": ["status", "summary", "instructions", "files", "steps", "assumptions", "file_operations"],
     "additionalProperties": False,
 }
+OPERATION_ACTIONS = ("copy", "move", "delete")
 
 
 def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> str:
@@ -39,8 +50,14 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
         "of that, and indentation, when present, says which file types are indented with tabs or spaces: "
         "where it says tabs, tell the executor to indent with tabs and copy the existing indentation. "
         "Keep every plan within the limit; if a change needs more, plan the part that fits now. "
-        f"A plan lists between 1 and {MAX_PLAN_FILES} files: every file to create, edit or delete, each as "
-        "a path relative to the repository root, never a folder. When the "
+        f"A plan lists up to {MAX_PLAN_FILES} files to create or edit, each as a path relative to the "
+        "repository root, never a folder. Copying, moving and deleting are not writing: put them in "
+        f"file_operations (up to {MAX_OPERATIONS}), each with action copy, move or delete, from (a file or "
+        "folder) and to (the new path for copy and move, empty for delete), and NightShift carries them "
+        "out exactly before the writer starts, so nobody retypes a file to copy it. A copied or moved file "
+        "that also needs editing (its imports, say) goes in files as well, and the writer finds it already "
+        "in place; a plan made only of file_operations may leave files empty. Otherwise return an empty "
+        "file_operations list. When the "
         "change needs more, plan a part that fits and passes the tests on its own; it is kept, and you "
         "plan the rest next. "
         "When can_split is true and the task is more than one focused change, return 2 to 8 steps, in "
@@ -96,8 +113,8 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
 def parse_decision(data: object) -> Decision:
     if isinstance(data, str):
         data = json.loads(data)
-    # steps and assumptions arrived later: an answer without them is still a whole decision.
-    optional = {"steps", "assumptions"}
+    # steps, assumptions and file_operations arrived later: an answer without them is still a whole decision.
+    optional = {"steps", "assumptions", "file_operations"}
     if not isinstance(data, dict) or set(data) - optional != set(SCHEMA["required"]) - optional:
         raise ValueError("Expected one architect decision object")
     status, summary, instructions, files = (data[key] for key in ("status", "summary", "instructions", "files"))
@@ -107,7 +124,14 @@ def parse_decision(data: object) -> Decision:
             or not all(isinstance(items, list) and all(isinstance(item, str) for item in items)
                        for items in (files, steps, assumptions))):
         raise ValueError("Invalid architect decision fields")
-    plan = Plan(summary, instructions, files) if status == "implement" else None
+    operations = data.get("file_operations") or []
+    if not isinstance(operations, list) or not all(
+            isinstance(item, dict) and item.get("action") in OPERATION_ACTIONS
+            and isinstance(item.get("from"), str) and isinstance(item.get("to", ""), str) for item in operations):
+        raise ValueError("Invalid architect file operations")
+    operations = [{"action": item["action"], "from": item["from"].strip(), "to": (item.get("to") or "").strip()}
+                  for item in operations]
+    plan = Plan(summary, instructions, files, operations) if status == "implement" else None
     return Decision(status, summary, plan, [step.strip() for step in steps if step.strip()],
                     [item.strip()[:500] for item in assumptions if item.strip()][:10])
 

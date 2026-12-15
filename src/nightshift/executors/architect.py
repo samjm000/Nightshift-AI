@@ -8,6 +8,7 @@ whether the change is accepted.
 """
 import json
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -70,6 +71,26 @@ def remember_files(session, plan: Plan, worktree: Path) -> None:
 
 # The most file text pasted into a prompt for an editor with no way to read files itself.
 MAX_INLINE = 600_000
+# Of that, the most given to files the instructions mention but the plan doesn't edit.
+MAX_REFERENCES = 200_000
+PATH_LIKE = re.compile(r"[\w.-]+(?:/[\w.-]+)*\.\w+")
+
+
+def referenced_files(plan: Plan, worktree: Path) -> list[str]:
+    """Files the instructions name, or that file operations copied or moved from, which exist and the
+    plan doesn't edit: an editor that can't read files sees them, so it can copy from them or match them."""
+    named = [*PATH_LIKE.findall(plan.instructions),
+             *(item["from"] for item in plan.operations if item.get("action") != "delete")]
+    found = []
+    for name in dict.fromkeys(named):
+        if name in plan.files:
+            continue
+        try:
+            if safe_path(worktree, name).is_file():
+                found.append(name)
+        except NightShiftError:
+            continue
+    return found
 
 
 def with_files(prompt: str, plan: Plan, worktree: Path,
@@ -78,6 +99,14 @@ def with_files(prompt: str, plan: Plan, worktree: Path,
     """The prompt followed by the plan's files as they are now, for an editor that can patch
     files but not read them (Codex with its shell off)."""
     parts, budget = [], MAX_INLINE
+    references, room = [], MAX_REFERENCES
+    for name in referenced_files(plan, worktree):
+        text = safe_path(worktree, name).read_text(encoding="utf-8", errors="replace")
+        if len(text) > room:
+            continue
+        room -= len(text)
+        references.append(f"=== {name} (for reference only: read it, don't edit it) ===\n{text}")
+    budget -= MAX_REFERENCES - room
     for name in plan.files:
         path = safe_path(worktree, name)
         if not path.is_file():
@@ -92,7 +121,7 @@ def with_files(prompt: str, plan: Plan, worktree: Path,
             continue
         budget -= len(text)
         parts.append(f"=== {name} ===\n{text}")
-    return prompt + "\n\n" + how + "\n\n" + "\n\n".join(parts)
+    return prompt + "\n\n" + how + "\n\n" + "\n\n".join(parts + references)
 
 
 class ClaudeEditor(Executor):

@@ -220,6 +220,12 @@ class Git:
             raise NightShiftError("Changed path listing exceeds the supported size.", "configuration")
         return output.split("\0")[:-1]
 
+    def files_under(self, path: Path, folder: str) -> list[str]:
+        """Files in a folder of the worktree, tracked or new, leaving out what Git ignores."""
+        output = self.run(path, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+                          f":(literal){folder}")
+        return sorted({name for name in output.split("\0") if name and name.startswith(folder.rstrip("/") + "/")})
+
     def changed_paths(self, path: Path) -> set[str]:
         return {record[3:] for record in self.status(path)}
 

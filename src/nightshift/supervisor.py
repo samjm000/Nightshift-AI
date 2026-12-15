@@ -9,13 +9,14 @@ from .briefs import night_branch
 from .config import Config
 from .database import Database, timestamp
 from . import attachments, indentation, usage
+from .file_operations import apply_operations, describe as describe_operations
 from .errors import NightShiftError
 from .executors.aider import AiderExecutor
 from .executors.architect import editor_for
 from .executors.base import Executor
 from .executors.mock import MockExecutor
 from .git_manager import Git, safe_path
-from .process import Runner, redact
+from .process import Result, Runner, redact
 from .providers.base import MAX_PLAN_FILES, Architect, ArchitectConnection, ArchitectRequest, Decision, Plan
 from .providers.mock import MockArchitect
 from .providers.registry import architect_for
@@ -383,6 +384,9 @@ class Supervisor:
                       for name in item.get("scope") or item["plan"]["files"]}
         if kept:
             untouched = kept[-1]
+        # Files earlier attempts' file operations copied, moved or deleted stay in scope: the operations
+        # are done once, and a later plan needn't repeat them.
+        operated = {name for item in previous for name in item.get("operation_paths", [])}
         # Earlier runs' attempts stay in the handover, but a retry gets the full number again.
         for attempt_number in range(len(task.counted_attempts) + 1, limit + 1):
             # The local model gets the first attempts; after that the architect writes the change itself.
@@ -426,11 +430,16 @@ class Supervisor:
                 return self.resplit_after_failures(task, root, decision, untouched, kept_files,
                                                    accepted_tree, accepted_paths)
             task = self.take_steps(task, decision, can_split)
+            if decision.status == "completed" and kept:
+                # The architect judges the step done with the passing work kept on it: that work is
+                # the step, so commit it rather than treat the verdict as a refusal to plan.
+                return self.close_with_kept(task, root, decision.summary, untouched, kept_files,
+                                            accepted_tree, accepted_paths)
             if decision.status == "completed" and task.next_step is not None and not self.git.changed_paths(root):
                 # The architect found this step already done by the code as it is: nothing to change.
                 return self.skip_step(task, root, decision)
             task, plan = self.planned(task, request, decision, can_split, root, previous_plan,
-                                      accepted_tree, kept_files)
+                                      accepted_tree, kept_files | operated)
             too_large = "" if takeover else self.executor.too_large(plan, root)
             if too_large:
                 # One more plan, told it didn't fit, before the architect writes it instead.
@@ -440,7 +449,7 @@ class Supervisor:
                 task = self.record_assumptions(task, decision)
                 task = self.take_steps(task, decision, can_split)
                 task, plan = self.planned(task, request, decision, can_split, root, previous_plan,
-                                          accepted_tree, kept_files)
+                                          accepted_tree, kept_files | operated)
                 too_large = self.executor.too_large(plan, root)
             skipped = too_large or ("The local model changed nothing or ran out of time in its last two "
                                     "attempts." if idle >= 2 and not takeover else "")
@@ -462,7 +471,7 @@ class Supervisor:
                        "by": f"architect:{writer}" if takeover else "local"}
             # Files kept increments changed stay in scope and are committed with the step, but the
             # plan (and the file limit, and what the writer is handed) is only what's left to do.
-            scope = set(plan.files) | kept_files
+            scope = set(plan.files) | kept_files | operated
             if scope != set(plan.files):
                 attempt["scope"] = sorted(scope)
             if skipped:
@@ -470,13 +479,38 @@ class Supervisor:
             attempts.append(attempt)
             report.pop("requeued", None)
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
-            if takeover:
+            # Copies, moves and deletions are NightShift's to do, not the writer's: done exactly, first.
+            operations_failed, writer_plan = None, plan
+            if plan.operations:
+                touched, problems = apply_operations(root, plan.operations,
+                                                     lambda folder: self.git.files_under(root, folder), shareable)
+                if problems:
+                    operations_failed = Result(["nightshift", "file operations"], 1, "",
+                                               "No file operations were carried out:\n" + "\n".join(problems),
+                                               False, 0.0)
+                else:
+                    scope |= touched
+                    operated |= touched
+                    attempt["operation_paths"] = sorted(touched)
+                    attempt["scope"] = sorted(scope)
+                    base = self.line_base(report, attempt, accepted_tree)
+                    attempt["operations_tree"] = self.stage_step(root, scope, accepted_tree, accepted_paths)
+                    attempt["operation_lines"] = self.lines_between(root, base, attempt["operations_tree"])
+                    writer_plan = replace(plan, instructions=plan.instructions.rstrip() + "\n\n"
+                                          + describe_operations(plan.operations))
+                task = self.update(task, report=redact(report))
+            if operations_failed or not plan.files:
+                # Nothing for a writer to do: the operations were the whole plan, or couldn't be done.
+                result = operations_failed or Result(["nightshift", "file operations"], 0,
+                                                     "NightShift carried out the file operations.", "", False, 0.0)
+                attempt["no_writer"] = True
+            elif takeover:
                 editor = self.editor(writer)
                 editor.feedback = {**feedback, "originals": self.originals(root, plan, accepted_tree)}
                 editor.last_tokens = None
                 editor.session = session_key(task)
                 try:
-                    result = editor.implement(plan, root)
+                    result = editor.implement(writer_plan, root)
                 except NightShiftError as exc:
                     attempt["architect_tokens"] = editor.last_tokens
                     attempt["architect_outcome"] = "failed"
@@ -488,7 +522,7 @@ class Supervisor:
                     attempt["architect_tokens"] = editor.last_tokens
             else:
                 before_edit = self.plan_originals(root, plan, accepted_tree)
-                result = self.executor.implement(plan, root)
+                result = self.executor.implement(writer_plan, root)
                 # Small models write spaces into tab-indented files, which then don't parse.
                 if repaired := indentation.repair_files(root, before_edit):
                     attempt["indentation_repaired"] = repaired
@@ -637,23 +671,39 @@ class Supervisor:
                                kept_files: set[str], accepted_tree: str, accepted_paths: set[str]) -> Task:
         """The architect resized a step after failed attempts: undo the failed edits, keep any passed
         increments as this step's part, and go on to the first smaller step."""
+        task = self.insert_steps(task, decision.steps, progress=bool(kept_files))
+        return self.close_with_kept(task, root, f"Resized into smaller steps: {decision.summary}", kept_tree,
+                                    kept_files, accepted_tree, accepted_paths)
+
+    def restore_kept(self, root: Path, kept_tree: str, kept_files: set[str], accepted_tree: str,
+                     accepted_paths: set[str]) -> str:
+        """Undo failed edits since the step's kept work, leaving that work staged."""
         for name in sorted(self.git.changed_paths(root) | self.git.staged_paths_since(root, kept_tree)):
             self.git.restore(root, kept_tree, name)
         tree = self.stage_step(root, kept_files, accepted_tree, accepted_paths)
         if tree != kept_tree:
-            raise NightShiftError("The step's kept work couldn't be restored to resize it.", "attempt_limit")
+            raise NightShiftError("The step's kept work couldn't be restored.", "attempt_limit")
+        return tree
+
+    def close_with_kept(self, task: Task, root: Path, review: str, kept_tree: str, kept_files: set[str],
+                        accepted_tree: str, accepted_paths: set[str]) -> Task:
+        """End the current step (or the unsplit task) with the passing work kept on it, failed edits
+        since undone, and commit it."""
+        tree = self.restore_kept(root, kept_tree, kept_files, accepted_tree, accepted_paths)
         progress = bool(kept_files)
-        task = self.insert_steps(task, decision.steps, progress=progress)
         report = task.report
         step = task.next_step
-        sizes = {}
-        for name in sorted(kept_files):
-            path = root / name
-            sizes[name] = path.stat().st_size if path.is_file() else None
-        report["steps"][step - 1].update(
-            completed_at=timestamp(), architect=task.architect, files=sorted(kept_files), file_sizes=sizes,
-            tree=tree, review=f"Resized into smaller steps: {decision.summary}", unchanged=not progress,
-        )
+        if step is not None:
+            sizes = {}
+            for name in sorted(kept_files):
+                path = root / name
+                sizes[name] = path.stat().st_size if path.is_file() else None
+            report["steps"][step - 1].update(
+                completed_at=timestamp(), architect=task.architect, files=sorted(kept_files), file_sizes=sizes,
+                tree=tree, review=review, unchanged=not progress,
+            )
+        else:
+            report["review"] = review
         checkpoint = {"tree": tree, "auto_commit": self.config.execution.auto_commit, "step": step}
         task = self.update(task, State.VALIDATING, checkpoint=checkpoint, report=redact(report))
         return self.finish(task, root)
@@ -755,9 +805,25 @@ class Supervisor:
     def lines_changed(self, root: Path, report: dict, attempt: dict, accepted_tree: str, tree: str) -> dict | None:
         """Lines this attempt itself added and removed, counted from the work kept before it on this
         step, so the local model and the architect are each credited only with what they wrote."""
-        base = next((earlier["kept_tree"] for earlier in reversed(report["attempts"][:-1])
-                     if earlier.get("step") == attempt.get("step") and earlier.get("run", 0) == attempt.get("run", 0)
-                     and earlier.get("kept_tree")), accepted_tree)
+        return self.lines_between(root, self.line_base(report, attempt, accepted_tree), tree)
+
+    @staticmethod
+    def line_base(report: dict, attempt: dict, accepted_tree: str) -> str:
+        """Where the attempt's own lines are counted from: the step's kept work, or the files as
+        NightShift's file operations left them, whichever came last, so copies and moves are credited
+        to nobody."""
+        if attempt.get("operations_tree"):
+            return attempt["operations_tree"]
+        for earlier in reversed(report["attempts"][:-1]):
+            if earlier.get("step") != attempt.get("step") or earlier.get("run", 0) != attempt.get("run", 0):
+                continue
+            if earlier.get("kept_tree"):
+                return earlier["kept_tree"]
+            if earlier.get("operations_tree"):
+                return earlier["operations_tree"]
+        return accepted_tree
+
+    def lines_between(self, root: Path, base: str, tree: str) -> dict | None:
         try:
             numstat = self.git.run(root, "diff", "--numstat", "--no-ext-diff", "--no-textconv", base, tree)
         except NightShiftError:
@@ -955,9 +1021,10 @@ class Supervisor:
         plan = decision.plan
         if decision.status != "implement" or plan is None:
             raise self.decision_error(decision, "Architect did not provide an implementation plan.")
-        if not plan.instructions.strip() or not 1 <= len(plan.files) <= MAX_PLAN_FILES:
-            raise NightShiftError(f"Plan must specify instructions and 1–{MAX_PLAN_FILES} file paths "
-                                  f"(it listed {len(plan.files)}).", "protocol")
+        least = 0 if plan.operations else 1
+        if not plan.instructions.strip() or not least <= len(plan.files) <= MAX_PLAN_FILES:
+            raise NightShiftError(f"Plan must specify instructions and 1–{MAX_PLAN_FILES} file paths, or "
+                                  f"file operations (it listed {len(plan.files)} files).", "protocol")
         for name in plan.files:
             try:
                 safe_path(root, name)
