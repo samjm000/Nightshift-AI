@@ -102,7 +102,7 @@ class CodexArchitect(Architect):
             from ..tokens import from_codex
             self.last_tokens = from_codex(result.stdout)
             if not result.ok:
-                raise adapter_failure(result, "Codex")
+                raise codex_failure(result)
             try:
                 with output.open(encoding="utf-8") as file:
                     return json.loads(file.read(256_000))
@@ -146,12 +146,45 @@ class CodexArchitect(Architect):
         if schema is None:
             return result
         if not result.ok:
-            raise adapter_failure(result, "Codex")
+            raise codex_failure(result)
         try:
             with output.open(encoding="utf-8") as file:
                 return json.loads(file.read(256_000))
         except (OSError, TypeError, ValueError) as exc:
             raise NightShiftError("Codex returned no valid structured answer.", "protocol") from exc
+
+
+def codex_failure(result) -> NightShiftError:
+    """Why a Codex call failed; a timed-out call says how far it got, from the events it streamed."""
+    failure = adapter_failure(result, "Codex")
+    if result.timed_out:
+        failure = NightShiftError(f"Codex timed out. {stream_trace(result.stdout)}", "timeout")
+    return failure
+
+
+def stream_trace(stdout: str) -> str:
+    """A one-line account of a Codex --json event stream: what it did and the last thing it said."""
+    counts: dict[str, int] = {}
+    last = ""
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        item = event.get("item") if isinstance(event.get("item"), dict) else {}
+        kind = item.get("type") or event.get("type") or "event"
+        if event.get("type") in {"item.completed", "turn.completed", "turn.failed", "error"} or not item:
+            counts[kind] = counts.get(kind, 0) + 1
+        error = event.get("error") if isinstance(event.get("error"), dict) else {}
+        text = event.get("message") or error.get("message") or item.get("text") or item.get("command") or ""
+        if text:
+            last = f"{kind}: {' '.join(str(text).split())[:200]}"
+    if not counts:
+        return "It streamed nothing before the time ran out."
+    done = ", ".join(f"{count} {kind}" for kind, count in counts.items())
+    return f"It streamed {done}" + (f"; last {last}." if last else ".")
 
 
 def add_tokens(first: dict | None, second: dict | None) -> dict | None:

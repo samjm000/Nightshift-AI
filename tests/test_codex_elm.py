@@ -181,3 +181,21 @@ class ElmModelList(unittest.TestCase):
                 elm.list_models()
         self.assertNotIn(secret, str(caught.exception))
         self.assertIn("401", str(caught.exception))
+
+
+class CodexTimeoutTraceTests(unittest.TestCase):
+    def test_a_timed_out_call_says_how_far_codex_got(self):
+        from nightshift.providers.codex import codex_failure
+        events = [{"type": "thread.started"}, {"type": "turn.started"},
+                  {"type": "item.completed", "item": {"type": "reasoning", "text": "Reading the plan"}},
+                  {"type": "error", "message": "stream disconnected before completion: retrying 3/5"}]
+        result = Result(["codex"], -9, "\n".join(map(json.dumps, events)), "", True, 900.0)
+        failure = codex_failure(result)
+        self.assertEqual(failure.kind, "timeout")
+        self.assertIn("1 reasoning", str(failure))
+        self.assertIn("last error: stream disconnected before completion", str(failure))
+
+    def test_a_silent_timeout_says_nothing_was_streamed(self):
+        from nightshift.providers.codex import codex_failure
+        failure = codex_failure(Result(["codex"], -9, "", "", True, 900.0))
+        self.assertEqual(str(failure), "Codex timed out. It streamed nothing before the time ran out.")

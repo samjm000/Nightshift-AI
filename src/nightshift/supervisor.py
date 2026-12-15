@@ -958,6 +958,7 @@ class Supervisor:
                         "time": finished_at, "tokens": tokens,
                         "outcome": "failed" if error else "success",
                         "error_kind": getattr(error, "kind", "unexpected") if error else None,
+                        "error": str(error)[:400] if error else None,
                         "retry_index": retry_index,
                         "output_tokens_per_second": round(output_tokens / elapsed, 2)
                         if output_tokens and elapsed > 0 else None,
