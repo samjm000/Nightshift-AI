@@ -431,7 +431,7 @@ class Supervisor:
                     **request.feedback, "outcome": "blocked_once", "detail": decision.summary,
                 }))
             task = self.record_assumptions(task, decision)
-            if can_resplit and self.resize_steps(decision):
+            if can_resplit and self.resize_steps(decision) and self.fresh_steps(task, decision.steps):
                 return self.resplit_after_failures(task, root, decision, untouched, kept_files,
                                                    accepted_tree, accepted_paths)
             task = self.take_steps(task, decision, can_split)
@@ -648,6 +648,19 @@ class Supervisor:
         depth = steps[task.next_step - 1].get("depth", 0) if steps and task.next_step else 0
         return progress or depth < MAX_RESPLIT_DEPTH
 
+    @staticmethod
+    def fresh_steps(task: Task, new: list[str]) -> list[str]:
+        """The proposed smaller steps that aren't already waiting later on the checklist. An
+        architect resizing a step sometimes sends back the rest of the checklist as it stands;
+        inserting it again would make every remaining step run twice."""
+        def key(text: str) -> str:
+            text = re.sub(r"^\s*step\s*\d+\s*[:.)-]\s*", "", text, flags=re.I)
+            return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+        steps = task.report.get("steps", [])
+        waiting = {key(step["description"]) for step in steps[task.next_step or 0:]
+                   if not step.get("completed_at")}
+        return [step for step in new if key(step) not in waiting]
+
     def insert_steps(self, task: Task, new: list[str], *, progress: bool) -> Task:
         """Put the architect's smaller steps right after the current one, which then ends with the
         work it has. A task that wasn't split yet becomes step 1 of its own checklist first."""
@@ -676,7 +689,7 @@ class Supervisor:
                                kept_files: set[str], accepted_tree: str, accepted_paths: set[str]) -> Task:
         """The architect resized a step after failed attempts: undo the failed edits, keep any passed
         increments as this step's part, and go on to the first smaller step."""
-        task = self.insert_steps(task, decision.steps, progress=bool(kept_files))
+        task = self.insert_steps(task, self.fresh_steps(task, decision.steps), progress=bool(kept_files))
         return self.close_with_kept(task, root, f"Resized into smaller steps: {decision.summary}", kept_tree,
                                     kept_files, accepted_tree, accepted_paths)
 
@@ -766,9 +779,14 @@ class Supervisor:
         task = self.record_assumptions(task, review)
         report = task.report
         resized = can_resplit and review.status == "implement" and self.resize_steps(review)
+        fresh = self.fresh_steps(task, review.steps) if resized else []
+        if resized and not fresh:
+            # The "smaller steps" were only the rest of the checklist: the step is done as it is.
+            review = replace(review, status="completed")
+            resized = False
         if resized:
             # The passed work is this step's part; what's left becomes smaller steps after it.
-            task = self.insert_steps(task, review.steps, progress=True)
+            task = self.insert_steps(task, fresh, progress=True)
             report = task.report
         elif review.status in {"implement", "failed"} and task.increments >= MAX_INCREMENTS:
             raise NightShiftError(f"The step was still unfinished after {MAX_INCREMENTS} passing increments.",

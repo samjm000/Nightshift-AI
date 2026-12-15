@@ -195,6 +195,11 @@ class CodexTimeoutTraceTests(unittest.TestCase):
         self.assertIn("1 reasoning", str(failure))
         self.assertIn("last error: stream disconnected before completion", str(failure))
 
+    def test_an_error_event_without_a_message_is_quoted_whole(self):
+        from nightshift.providers.codex import stream_trace
+        trace = stream_trace(json.dumps({"type": "error", "detail": "upstream 504"}))
+        self.assertIn("upstream 504", trace)
+
     def test_a_silent_timeout_says_nothing_was_streamed(self):
         from nightshift.providers.codex import codex_failure
         failure = codex_failure(Result(["codex"], -9, "", "", True, 900.0))

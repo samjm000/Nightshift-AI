@@ -940,6 +940,26 @@ class Workspace(unittest.TestCase):
         self.assertFalse(seen[0][1])
         self.assertTrue(seen[1][1])
 
+    def test_a_resize_that_repeats_the_remaining_steps_adds_none(self):
+        class Repeating(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if request.can_split:
+                    return Decision(decision.status, decision.summary, decision.plan,
+                                    ["Step 1: Add the walk map", "Use it for the player", "Tidy the map code"])
+                if request.feedback.get("outcome") == "passed" and request.can_resplit and request.step == 1:
+                    return Decision("implement", "The rest is two smaller steps.", None,
+                                    ["Use it for the player.", "Step 3: tidy the map code"])
+                return decision
+
+        self.config.validation.commands = []
+        self.add()
+        task = self.run_one(architect=Repeating())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual(len(task.report["steps"]), 3)
+        self.assertNotIn("resizes", task.report)
+        self.assertTrue(all(step.get("completed_at") for step in task.report["steps"]))
+
     def test_architect_resizes_a_step_after_two_failed_attempts(self):
         seen = []
 

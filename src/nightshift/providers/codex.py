@@ -179,6 +179,8 @@ def stream_trace(stdout: str) -> str:
             counts[kind] = counts.get(kind, 0) + 1
         error = event.get("error") if isinstance(event.get("error"), dict) else {}
         text = event.get("message") or error.get("message") or item.get("text") or item.get("command") or ""
+        if not text and "error" in str(event.get("type")):
+            text = json.dumps(event)
         if text:
             last = f"{kind}: {' '.join(str(text).split())[:200]}"
     if not counts:
