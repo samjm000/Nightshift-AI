@@ -976,8 +976,11 @@ class Supervisor:
                             record_call(getattr(connection.adapter, "last_tokens", None), exc,
                                         retry_index, call_started_at, started)
                             # A garbled reply is usually a one-off: ask the same architect once more
-                            # before handing the task to the next one.
-                            if isinstance(exc, NightShiftError) and exc.kind == "protocol" and retry_index == 0:
+                            # before handing the task to the next one. A hung or dropped call is asked
+                            # again too when no other architect could take the task over.
+                            if isinstance(exc, NightShiftError) and retry_index == 0 and (
+                                    exc.kind == "protocol" or (exc.kind in {"timeout", "transient"}
+                                                               and index + 1 == len(names))):
                                 continue
                             raise
                         record_call(getattr(connection.adapter, "last_tokens", None), None,

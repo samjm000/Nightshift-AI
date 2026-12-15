@@ -6,7 +6,7 @@ from typing import Literal
 # The most files one plan may list.
 MAX_PLAN_FILES = 24
 # The most file operations (copy, move, delete) one plan may ask NightShift to carry out.
-MAX_OPERATIONS = 50
+MAX_OPERATIONS = 300
 
 
 @dataclass(frozen=True)

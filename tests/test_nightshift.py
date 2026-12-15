@@ -253,6 +253,22 @@ class Workspace(unittest.TestCase):
         self.assertEqual([call["retry_index"] for call in task.report["architect_calls"]
                           if call["architect"] == "codex"], [0, 1, 0])
 
+    def test_a_lone_architect_that_times_out_is_asked_once_more(self):
+        self.add()
+        calls = []
+
+        class Hung(MockArchitect):
+            def decide(self, request):
+                calls.append("call")
+                if len(calls) == 1:
+                    raise NightShiftError("Codex timed out.", "timeout")
+                return super().decide(request)
+
+        task = self.run_one(architects=[ArchitectConnection("codex", Hung())])
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual([(call["error_kind"], call["retry_index"]) for call in task.report["architect_calls"]][:2],
+                         [("timeout", 0), (None, 1)])
+
     def test_failed_architect_takeover_keeps_reported_tokens(self):
         from nightshift.supervisor import Supervisor
 

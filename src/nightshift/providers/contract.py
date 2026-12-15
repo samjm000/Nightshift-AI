@@ -58,7 +58,7 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
         f"A plan lists up to {MAX_PLAN_FILES} files to create or edit, each as a path relative to the "
         "repository root, never a folder. Copying, moving and deleting are not writing: put them in "
         f"file_operations (up to {MAX_OPERATIONS}), each with action copy, move or delete, from (a file or "
-        "folder) and to (the new path for copy and move, empty for delete), and NightShift carries them "
+        "folder: move or delete a whole folder in one operation, not file by file) and to (the new path for copy and move, empty for delete), and NightShift carries them "
         "out exactly before the writer starts, so nobody retypes a file to copy it. A copied or moved file "
         "that also needs editing (its imports, say) goes in files as well, and the writer finds it already "
         "in place; a plan made only of file_operations may leave files empty. Otherwise return an empty "
