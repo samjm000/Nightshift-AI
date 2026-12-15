@@ -195,6 +195,31 @@ class ExperimentTokenExports(unittest.TestCase):
         self.assertTrue(entry["mains_power"])
         self.assertTrue(entry["local_start_time"])
 
+    def test_a_stopped_run_ends_the_experiment_and_starts_over_next_time(self):
+        self.plan.update(context=4096, budget_minutes=30,
+                         settings={"max_attempts": 1, "architect_takeover": 1})
+        for entry in self.plan["runs"]:
+            entry["status"] = "waiting"
+            entry.pop("shift_id", None)
+        self.plan["runs"].append({**self.plan["runs"][0], "id": "second"})
+        experiments.write_plan(self.home, self.plan)
+        started = []
+
+        def benchmark(home, suite):
+            started.append(suite)
+            return experiments.INTERRUPTED_EXIT
+
+        with patch("nightshift.experiments._mains_power", return_value=True), \
+                patch("nightshift.experiments.score") as score:
+            result = experiments.run(self.home, load_model=lambda model, context: None,
+                                     benchmark=benchmark, say=lambda message: None)
+        self.assertEqual(result, [])
+        self.assertEqual(len(started), 1)
+        score.assert_not_called()
+        runs = experiments.read_plan(self.home)["runs"]
+        self.assertEqual(runs[0]["status"], "interrupted")
+        self.assertEqual(runs[-1]["status"], "waiting")
+
     def test_overhead_probe_events_are_assigned_inside_each_run_window(self):
         (self.home / "architect-overhead.json").write_text(json.dumps([
             {"phase": "readiness", "time": "2026-12-12T00:59:59+00:00", "tokens": OVERHEAD},

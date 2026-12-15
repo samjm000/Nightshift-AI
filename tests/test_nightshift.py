@@ -999,13 +999,49 @@ class Workspace(unittest.TestCase):
         self.assertEqual([attempt["outcome"] for attempt in task.report["attempts"]],
                          ["incomplete", "failed", "failed", "passed", "passed"])
 
+    def test_experiment_tasks_may_be_split_but_keep_steps_they_arrive_with(self):
+        seen = []
+
+        class Splitting(MockArchitect):
+            def decide(self, request):
+                seen.append(request.can_split)
+                decision = super().decide(request)
+                if request.can_split:
+                    return Decision(decision.status, decision.summary, decision.plan, ["One", "Two"])
+                return decision
+
+        self.config.validation.commands = []
+        base = git(self.repo, "rev-parse", "HEAD")
+        self.db.add("Pinned task", str(self.repo), "main", extra={"pinned_base": base, "benchmark": "suite"})
+        task = self.run_one(architect=Splitting())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual([step["description"] for step in task.report["steps"]], ["One", "Two"])
+        self.assertTrue(seen[0])
+        from types import SimpleNamespace
+        declared = SimpleNamespace(report={"steps": [{"description": "a"}, {"description": "b"}]},
+                                                        next_step=1)
+        self.assertFalse(Supervisor.can_resplit(declared, progress=True))
+        declared.report["split_by"] = "codex"
+        self.assertTrue(Supervisor.can_resplit(declared, progress=True))
+
+    def test_a_run_started_in_the_background_still_hears_stop(self):
+        import signal
+        previous = signal.getsignal(signal.SIGINT)
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                main(["--help"])
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
     def test_resizing_without_progress_stops_a_few_levels_down(self):
         from types import SimpleNamespace
         from nightshift import supervisor as supervisor_module
 
         def task(depth, count=3):
             steps = [{"description": "x", "depth": depth}] + [{"description": "y"}] * (count - 1)
-            return SimpleNamespace(report={"steps": steps}, next_step=1)
+            return SimpleNamespace(report={"steps": steps, "split_by": "mock"}, next_step=1)
         self.assertTrue(Supervisor.can_resplit(task(1), progress=False))
         self.assertFalse(Supervisor.can_resplit(task(2), progress=False))
         self.assertTrue(Supervisor.can_resplit(task(2), progress=True))

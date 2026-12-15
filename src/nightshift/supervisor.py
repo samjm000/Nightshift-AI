@@ -402,9 +402,10 @@ class Supervisor:
                     "attempt_limit")
             number = task.attempts + 1
             # A task's first plan may split it into steps, each planned to fit the local model.
+            # Benchmark and experiment tasks may be split too: the architect's plan is part of what
+            # they measure. Steps a task arrives with are kept as given.
             can_split = ((not takeover or local_limit == 0) and not previous and attempt_number == 1
-                         and not task.report.get("steps")
-                         and not task.report.get("pinned_base"))
+                         and not task.report.get("steps"))
             # Two failed attempts in a row on this step: the architect may resize it rather than retry.
             failed_in_row = len(task.counted_attempts)
             can_resplit = failed_in_row >= 2 and self.can_resplit(task, progress=bool(kept))
@@ -600,7 +601,10 @@ class Supervisor:
         """Whether the current step may be resized: room for more steps, and, when nothing on it
         has passed yet, not already resized too many levels down (which could otherwise go on forever)."""
         steps = task.report.get("steps", [])
-        if task.report.get("pinned_base") or (len(steps) or 1) + 2 > MAX_STEPS:
+        if (len(steps) or 1) + 2 > MAX_STEPS:
+            return False
+        if steps and not task.report.get("split_by"):
+            # Steps the task arrived with (a suite's or the user's) are kept as given.
             return False
         depth = steps[task.next_step - 1].get("depth", 0) if steps and task.next_step else 0
         return progress or depth < MAX_RESPLIT_DEPTH

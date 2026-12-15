@@ -229,6 +229,10 @@ def _mains_power(runner: Runner) -> bool | None:
     return None
 
 
+# What a NightShift run exits with when it is stopped (Ctrl+C or `nightshift stop`).
+INTERRUPTED_EXIT = 130
+
+
 def run_benchmark(home: Path, suite: str) -> int:
     command, environment = worker_command(home, ["benchmark", "run", suite, "--overnight"])
     return subprocess.run(command, env=environment, stdin=subprocess.DEVNULL).returncode
@@ -263,7 +267,7 @@ def run(home: Path, *, hours: float = 0, load_model: Callable[[str, int], None] 
         if stop_at and datetime.now(UTC) + timedelta(minutes=plan["budget_minutes"]) > stop_at:
             say("Not enough time left tonight for another full run; the rest wait for the next one.")
             break
-        if entry["status"] == "running":
+        if entry["status"] in {"running", "interrupted"}:
             entry.setdefault("restarts", []).append(entry.pop("started_at", None))
         started_at = timestamp()
         entry.update(status="running", started_at=started_at,
@@ -280,6 +284,12 @@ def run(home: Path, *, hours: float = 0, load_model: Callable[[str, int], None] 
         db = Database(home / "queue.sqlite3")
         before = {shift["id"] for shift in db.shifts()}
         code = benchmark(home, plan["name"])
+        if code == INTERRUPTED_EXIT:
+            # Stopped by the user: this run starts again from scratch next time, and no other starts now.
+            entry["status"] = "interrupted"
+            write_plan(home, plan)
+            say(f"Run {entry['id']} was stopped; it starts again from the beginning next time.")
+            break
         shift = next((shift for shift in db.shifts() if shift["id"] not in before), None)
         finished_at = timestamp()
         entry.update(status="done", finished_at=finished_at, exit_code=code,

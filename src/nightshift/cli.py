@@ -1197,6 +1197,11 @@ def end_of_night(home: Path, db: Database, config, supervisor: Supervisor, outpu
 
 
 def main(argv: list[str] | None = None) -> int:
+    import signal
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        # Started in the background by a shell (`cmd &`), which ignores Ctrl+C for it: listen again,
+        # so `nightshift stop` can still save progress and end the night.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     if sys.platform == "win32":
         # The window's Stop button sends Ctrl+Break; treat it like Ctrl+C so progress is saved.
         import signal
