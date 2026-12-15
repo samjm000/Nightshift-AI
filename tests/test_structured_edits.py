@@ -33,14 +33,15 @@ class StructuredEdits(unittest.TestCase):
         self.assertIn("a + b", (self.root / "calc.py").read_text())
         self.assertEqual((self.root / "test_calc.py").read_text(), "from calc import add\n")
 
-    def test_a_bad_edit_applies_nothing(self):
+    def test_a_bad_edit_is_reported_and_the_rest_still_apply(self):
         problems = apply_edits([
             {"path": "calc.py", "search": "    return a - b\n", "replace": "    return a + b\n"},
             {"path": "calc.py", "search": "not there", "replace": "x"},
             {"path": "other.py", "search": "", "replace": "x"},
         ], self.plan, self.root)
         self.assertEqual(len(problems), 1)
-        self.assertIn("a - b", (self.root / "calc.py").read_text())
+        self.assertIn("Edit 2 to calc.py", problems[0])
+        self.assertIn("a + b", (self.root / "calc.py").read_text())
         self.assertFalse((self.root / "other.py").exists())
 
     def test_edits_survive_whitespace_slips_and_skip_files_outside_the_plan(self):
@@ -123,6 +124,17 @@ class FileOperations(unittest.TestCase):
         # Done again (a later attempt on the step), a move that already happened changes nothing.
         self.assertEqual(apply_operations(self.root, [{"action": "move", "from": "pkg", "to": "lib"}],
                                           self.files, lambda name: True), (set(), []))
+
+    def test_a_moved_package_leaves_no_cache_folder_behind(self):
+        from nightshift.file_operations import apply_operations
+        for folder in (self.root / "pkg" / "__pycache__", self.root / "pkg" / "sub" / "__pycache__"):
+            folder.mkdir()
+            (folder / "a.cpython-311.pyc").write_bytes(b"x")
+        tracked = lambda folder: [name for name in self.files(folder) if "__pycache__" not in name]
+        touched, problems = apply_operations(self.root, [{"action": "move", "from": "pkg", "to": "lib"}],
+                                             tracked, lambda name: True)
+        self.assertEqual(problems, [])
+        self.assertFalse((self.root / "pkg").exists())
 
     def test_a_bad_operation_does_nothing(self):
         from nightshift.file_operations import apply_operations

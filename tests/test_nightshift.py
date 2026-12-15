@@ -1186,6 +1186,45 @@ class Workspace(unittest.TestCase):
         self.assertIn("No module named 'pathology.extraction.model_handler'",
                       takeover_prompt(Plan("s", "i", ["a.py"]), feedback))
 
+    def test_the_next_plan_hears_what_a_failed_attempt_left_in_place(self):
+        seen = []
+
+        class Wrong(MockExecutor):
+            calls = 0
+
+            def implement(self, plan, worktree):
+                Wrong.calls += 1
+                if Wrong.calls == 1:
+                    (worktree / "nightshift-demo.txt").write_text("Not yet\nclose\n", encoding="utf-8")
+                    return Result(["mock"], 0, "Wrote it", "", False, 0)
+                return super().implement(plan, worktree)
+
+        class Listening(MockArchitect):
+            def decide(self, request):
+                seen.append(request.feedback.get("standing_changes"))
+                return super().decide(request)
+
+        self.add()
+        task = self.run_one(architect=Listening(), executor=Wrong())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertEqual(task.report["attempts"][0]["standing"], ["nightshift-demo.txt (+2 -0)"])
+        self.assertIn(["nightshift-demo.txt (+2 -0)"], seen)
+        from nightshift.providers.contract import build_prompt
+        self.assertIn("standing_changes in feedback lists every file",
+                      build_prompt(ArchitectRequest("t", 1, [], {}, None, {})))
+
+    def test_files_past_the_reading_allowance_are_marked_to_ask_again(self):
+        from nightshift import supervisor
+        root = Path(tempfile.mkdtemp())
+        for name in ("a.py", "b.py"):
+            (root / name).write_text("x" * 50)
+        with patch.object(supervisor, "READ_BUDGET", 50):
+            first = Supervisor.files_for_architect(root, ["a.py", "b.py"], {})
+            self.assertEqual(len(first["a.py"]), 50)
+            self.assertTrue(first["b.py"].startswith("(not sent:"))
+            again = Supervisor.files_for_architect(root, ["a.py", "b.py"], first)
+        self.assertEqual(again, {"b.py": "x" * 50})
+
     def test_architects_are_told_the_checks_that_decide_each_attempt(self):
         from nightshift.providers.contract import build_prompt
         task = self.add()

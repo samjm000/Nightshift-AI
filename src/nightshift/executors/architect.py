@@ -335,11 +335,16 @@ def close_replace(text: str, search: str, new: str) -> str | None:
     return loose_replace(text, exact, new, wanted)
 
 
+NOT_APPLIED = "The edits that matched were applied; these weren't:\n"
+
+
 def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str] | None = None) -> list[str]:
-    """Apply search-and-replace edits to the plan's files, all or none. Returns the problems found;
-    nothing is written unless there are none. Edits to files outside the plan are left out (the
-    caller hears which through skipped), not a reason to throw the rest away."""
+    """Apply search-and-replace edits to the plan's files. Returns the edits that couldn't be applied;
+    the rest are written, so a plan with one stale search text loses that edit, not all of them, and
+    the next plan builds on what was done. Edits to files outside the plan are left out (the caller
+    hears which through skipped)."""
     texts: dict[str, str] = {}
+    applied: set[str] = set()
     problems = []
     skipped_edits = [] if skipped is None else skipped
     for number, edit in enumerate(edits, 1):
@@ -353,25 +358,27 @@ def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str
             texts[name] = path.read_text(encoding="utf-8") if path.is_file() else ""
         if not search:
             texts[name] = new
+            applied.add(name)
             continue
         found = texts[name].count(search)
         if found == 1:
             texts[name] = texts[name].replace(search, new, 1)
+            applied.add(name)
             continue
         if found == 0 and ((loose := loose_replace(texts[name], search, new)) is not None
                            or (loose := close_replace(texts[name], search, new)) is not None):
             texts[name] = loose
+            applied.add(name)
             continue
         problems.append(f"Edit {number} to {name}: the search text appears {found} times, not once"
                         + (" (copy more surrounding lines to make it unique)." if found else
                            ": copy it exactly from the file as shown."))
     if not problems and not texts and skipped_edits:
         problems = list(skipped_edits)
-    if not problems:
-        for name, text in texts.items():
-            path = safe_path(worktree, name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
+    for name in sorted(applied):
+        path = safe_path(worktree, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(texts[name], encoding="utf-8")
     return problems
 
 
@@ -418,7 +425,7 @@ class StructuredEditor(Executor):
         if session is not None:
             remember_files(session, plan, worktree)
         if problems:
-            return Result(argv, 1, "", "No edits were applied:\n" + "\n".join(problems), False, seconds)
+            return Result(argv, 1, "", NOT_APPLIED + "\n".join(problems), False, seconds)
         note = ("\n" + "\n".join(skipped)) if skipped else ""
         return Result(argv, 0, str(answer.get("summary", "")) + note, "", False, seconds)
 

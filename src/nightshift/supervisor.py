@@ -44,6 +44,7 @@ MAX_RESPLIT_DEPTH = 2
 # Text an architect may read in full: one file, and all the files of one round.
 READ_FILE_LIMIT = 80_000
 READ_BUDGET = 240_000
+NOT_SENT = "(not sent:"
 
 
 def session_key(task: Task) -> str:
@@ -560,6 +561,9 @@ class Supervisor:
                 passed = all(test.ok for test in tests)
             attempt["outcome"] = "passed" if passed else "failed" if changed or not result.ok else "no_changes"
             attempt["finished_at"] = timestamp()
+            if not passed and changed:
+                # What the failed attempt leaves in place for the next plan to build on.
+                attempt["standing"] = self.standing_changes(root, untouched, tree)
             if passed:
                 attempt["validated_tree"] = tree
             task = self.update(task, report=redact(report))
@@ -845,6 +849,20 @@ class Supervisor:
             if earlier.get("operations_tree"):
                 return earlier["operations_tree"]
         return accepted_tree
+
+    def standing_changes(self, root: Path, base: str, tree: str, limit: int = 80) -> list[str]:
+        """Each file the step's failed attempts have changed so far, with its lines added and removed."""
+        try:
+            numstat = self.git.run(root, "diff", "--numstat", "--no-renames", "--no-ext-diff",
+                                   "--no-textconv", base, tree)
+        except NightShiftError:
+            return []
+        changes = []
+        for line in numstat.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                changes.append(f"{parts[2]} (+{parts[0]} -{parts[1]})")
+        return changes[:limit] + ([f"... and {len(changes) - limit} more"] if len(changes) > limit else [])
 
     def lines_between(self, root: Path, base: str, tree: str) -> dict | None:
         try:
@@ -1139,7 +1157,10 @@ class Supervisor:
         else: the experiment's hidden tests and the user's other files stay out of reach."""
         found, budget = {}, READ_BUDGET
         for name in names:
-            if name in already or name in found:
+            if name in found or (name in already and not already[name].startswith(NOT_SENT)):
+                continue
+            if budget <= 0:
+                found[name] = f"{NOT_SENT} this round's reading allowance is used up; ask for it again)"
                 continue
             try:
                 path = safe_path(root, name)
@@ -1166,8 +1187,6 @@ class Supervisor:
                 text += "\n… (cut here: the file is longer than one read allows)"
             found[name] = redact(text)
             budget -= min(len(data), limit)
-            if budget <= 0:
-                break
         return found
 
     def local_model(self, root: Path, tracked: list[str]) -> dict:
@@ -1206,6 +1225,8 @@ class Supervisor:
             feedback["review"] = attempt["review"]
         if attempt.get("outside_plan"):
             feedback["reverted_outside_plan"] = attempt["outside_plan"]
+        if attempt.get("standing"):
+            feedback["standing_changes"] = attempt["standing"]
         return feedback
 
 

@@ -105,12 +105,22 @@ def apply_operations(root: Path, operations: list[dict], list_files: Callable[[s
         if action in {"move", "delete"}:
             origin.unlink()
             touched.add(source)
-            # Folders left empty go too, as they would in Git.
+            # Folders left empty go too, as they would in Git, and so do folders left holding only
+            # Python's caches: one left behind would still import, as an empty namespace package.
             parent = origin.parent
-            while parent != root and parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
+            while parent != root and parent.is_dir() and only_caches(parent):
+                shutil.rmtree(parent)
                 parent = parent.parent
     return touched, []
+
+
+CACHE_FOLDERS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+
+
+def only_caches(folder: Path) -> bool:
+    """Whether a folder holds nothing but tool caches (none of them tracked), or nothing at all."""
+    return all(entry.is_dir() and not entry.is_symlink() and entry.name in CACHE_FOLDERS
+               for entry in folder.iterdir())
 
 
 def describe(operations: list[dict]) -> str:

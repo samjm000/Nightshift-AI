@@ -14,7 +14,7 @@ from ..inference.lmstudio import request_json, server_root
 from ..process import Result
 from ..providers.base import Plan
 from .aider import AiderExecutor, tab_indented
-from .architect import EDIT_SCHEMA, apply_edits, with_files
+from .architect import EDIT_SCHEMA, NOT_APPLIED, apply_edits, with_files
 
 SYSTEM = (
     "You are a careful code editor. You change files exactly as the instructions say, and nothing else. "
@@ -125,7 +125,7 @@ class LocalEditor(AiderExecutor):
         skipped: list[str] = []
         problems = apply_edits(edits, plan, worktree, skipped)
         if problems:
-            return Result(argv, 1, summary + tokens, "No edits were applied:\n" + "\n".join(problems), False, seconds)
+            return Result(argv, 1, summary + tokens, NOT_APPLIED + "\n".join(problems), False, seconds)
         note = ("\n" + "\n".join(skipped)) if skipped else ""
         return Result(argv, 0, summary + note + tokens, "", False, seconds)
 
