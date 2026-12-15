@@ -39,9 +39,31 @@ class StructuredEdits(unittest.TestCase):
             {"path": "calc.py", "search": "not there", "replace": "x"},
             {"path": "other.py", "search": "", "replace": "x"},
         ], self.plan, self.root)
-        self.assertEqual(len(problems), 2)
+        self.assertEqual(len(problems), 1)
         self.assertIn("a - b", (self.root / "calc.py").read_text())
         self.assertFalse((self.root / "other.py").exists())
+
+    def test_edits_survive_whitespace_slips_and_skip_files_outside_the_plan(self):
+        (self.root / "calc.py").write_text("class Calc:\n    def add(self, a, b):\n        return a - b\n\n"
+                                           "    def sub(self, a, b):\n        return a - b\n")
+        skipped = []
+        problems = apply_edits([
+            # Copied without the class's indentation and with a trailing space.
+            {"path": "calc.py", "search": "def add(self, a, b): \n    return a - b",
+             "replace": "def add(self, a, b):\n    total = a + b\n    return total"},
+            {"path": "other.py", "search": "", "replace": "x"},
+        ], self.plan, self.root, skipped)
+        self.assertEqual(problems, [])
+        self.assertEqual((self.root / "calc.py").read_text(),
+                         "class Calc:\n    def add(self, a, b):\n        total = a + b\n        return total\n\n"
+                         "    def sub(self, a, b):\n        return a - b\n")
+        self.assertEqual(len(skipped), 1)
+        self.assertFalse((self.root / "other.py").exists())
+        # Two loose matches: ambiguous, so nothing applies, and the problem says how to fix it.
+        (self.root / "calc.py").write_text("    x = 1\n        x = 1\n")
+        problems = apply_edits([{"path": "calc.py", "search": "x = 1 ", "replace": "y"}], self.plan, self.root)
+        self.assertEqual(len(problems), 1)
+        self.assertEqual((self.root / "calc.py").read_text(), "    x = 1\n        x = 1\n")
 
     def test_the_editor_applies_what_the_model_returns(self):
         editor = StructuredEditor(codex("Qwen/Qwen3.5-397B-A17B-FP8").for_provider("codex"), None)

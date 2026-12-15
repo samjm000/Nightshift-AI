@@ -270,15 +270,47 @@ EDIT_FINISH = (
     "change in summary.")
 
 
-def apply_edits(edits: list[dict], plan: Plan, worktree: Path) -> list[str]:
+def loose_replace(text: str, search: str, new: str) -> str | None:
+    """Replace a search text copied with slips in whitespace: the same lines once each line's
+    surrounding whitespace is ignored, found exactly once. The replacement is re-indented by the
+    difference between the file's indentation and the search text's. None if no single match."""
+    lines, wanted = text.splitlines(keepends=True), search.strip("\n").splitlines()
+    if not wanted or not any(line.strip() for line in wanted):
+        return None
+    stripped = [line.strip() for line in wanted]
+    starts = [index for index in range(len(lines) - len(wanted) + 1)
+              if all(lines[index + offset].strip() == stripped[offset] for offset in range(len(wanted)))]
+    if len(starts) != 1:
+        return None
+    start = starts[0]
+    first = next(offset for offset, line in enumerate(wanted) if line.strip())
+    have = lines[start + first][:len(lines[start + first]) - len(lines[start + first].lstrip())]
+    gave = wanted[first][:len(wanted[first]) - len(wanted[first].lstrip())]
+    replacement = []
+    for line in new.splitlines():
+        if line.strip() and line.startswith(gave):
+            line = have + line[len(gave):]
+        elif line.strip() and not gave:
+            line = have + line
+        replacement.append(line + "\n")
+    end = lines[start + len(wanted) - 1]
+    if replacement and not end.endswith("\n"):
+        replacement[-1] = replacement[-1][:-1]
+    return "".join(lines[:start] + replacement + lines[start + len(wanted):])
+
+
+def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str] | None = None) -> list[str]:
     """Apply search-and-replace edits to the plan's files, all or none. Returns the problems found;
-    nothing is written unless there are none."""
+    nothing is written unless there are none. Edits to files outside the plan are left out (the
+    caller hears which through skipped), not a reason to throw the rest away."""
     texts: dict[str, str] = {}
     problems = []
+    skipped_edits = [] if skipped is None else skipped
     for number, edit in enumerate(edits, 1):
         name, search, new = edit.get("path", ""), edit.get("search", ""), edit.get("replace", "")
         if name not in plan.files:
-            problems.append(f"Edit {number}: {name!r} is not one of the files this step may change.")
+            skipped_edits.append(f"Edit {number}: {name!r} is not one of the files this step may change, "
+                                 "so it was left out.")
             continue
         path = safe_path(worktree, name)
         if name not in texts:
@@ -287,10 +319,17 @@ def apply_edits(edits: list[dict], plan: Plan, worktree: Path) -> list[str]:
             texts[name] = new
             continue
         found = texts[name].count(search)
-        if found != 1:
-            problems.append(f"Edit {number} to {name}: the search text appears {found} times, not once.")
+        if found == 1:
+            texts[name] = texts[name].replace(search, new, 1)
             continue
-        texts[name] = texts[name].replace(search, new, 1)
+        if found == 0 and (loose := loose_replace(texts[name], search, new)) is not None:
+            texts[name] = loose
+            continue
+        problems.append(f"Edit {number} to {name}: the search text appears {found} times, not once"
+                        + (" (copy more surrounding lines to make it unique)." if found else
+                           ": copy it exactly from the file as shown."))
+    if not problems and not texts and skipped_edits:
+        problems = list(skipped_edits)
     if not problems:
         for name, text in texts.items():
             path = safe_path(worktree, name)
@@ -337,12 +376,14 @@ class StructuredEditor(Executor):
         edits = answer.get("edits") if isinstance(answer, dict) else None
         if not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
             return Result(argv, 1, "", "The model returned no edits.", False, seconds)
-        problems = apply_edits(edits, plan, worktree)
+        skipped: list[str] = []
+        problems = apply_edits(edits, plan, worktree, skipped)
         if session is not None:
             remember_files(session, plan, worktree)
         if problems:
             return Result(argv, 1, "", "No edits were applied:\n" + "\n".join(problems), False, seconds)
-        return Result(argv, 0, str(answer.get("summary", "")), "", False, seconds)
+        note = ("\n" + "\n".join(skipped)) if skipped else ""
+        return Result(argv, 0, str(answer.get("summary", "")) + note, "", False, seconds)
 
     def end_task(self, task_id: str) -> None:
         self.architect.sessions.end_task(task_id)

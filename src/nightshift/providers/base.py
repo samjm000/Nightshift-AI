@@ -43,6 +43,8 @@ class ArchitectRequest:
     can_resplit: bool = False
     # The task this call belongs to: architects that keep a session per task resume it.
     session: str = ""
+    # Files the architect asked to read in full during this call, by path, as they are now.
+    files_read: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,8 @@ class Decision:
     steps: list[str] = field(default_factory=list)
     # Guesses the architect made where the task was unclear, for the user to check in the morning.
     assumptions: list[str] = field(default_factory=list)
+    # Files the architect wants to read in full before it answers; the rest of the answer then waits.
+    read_files: list[str] = field(default_factory=list)
 
 
 class Architect(ABC):

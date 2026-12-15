@@ -1099,6 +1099,38 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.report["review"], "On reflection the step is done.")
         self.assertEqual(git(Path(task.repository), "show", f"{task.commit_sha}:nightshift-demo.txt"), "Demo task")
 
+    def test_an_architect_reads_files_in_full_from_the_worktree_only(self):
+        (self.repo / "big.py").write_text("x = 1\n" * 2000)
+        (self.repo / ".env").write_text("SECRET=1\n")
+        git(self.repo, "add", "big.py", ".env")
+        git(self.repo, "commit", "-qm", "Files")
+        outside = self.root / "hidden_test.py"
+        outside.write_text("assert False\n")
+        asked = []
+
+        class Reading(MockArchitect):
+            def decide(self, request):
+                asked.append(dict(request.files_read))
+                if not request.files_read and request.feedback.get("outcome") is None:
+                    return Decision("implement", "Reading first.", None,
+                                    read_files=["big.py", ".env", "../hidden_test.py", "missing.py"])
+                return super().decide(request)
+
+        task = self.add()
+        with patch("nightshift.supervisor.Supervisor.request", autospec=True,
+                   side_effect=lambda self, task, root, number, previous, feedback, **kw: ArchitectRequest(
+                       task.description, number, [], {}, previous, feedback, step=task.next_step,
+                       session=f"{task.id}", **kw)):
+            task = self.run_one(architect=Reading())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        read = asked[1]
+        self.assertEqual(read["big.py"], "x = 1\n" * 2000)
+        self.assertIn("restricted", read[".env"])
+        self.assertIn("not available", read["../hidden_test.py"])
+        self.assertIn("no such file", read["missing.py"])
+        self.assertNotIn("assert False", json.dumps(asked))
+        self.assertEqual(task.report["architect_files_read"], 4)
+
     def test_experiment_tasks_may_be_split_but_keep_steps_they_arrive_with(self):
         seen = []
 

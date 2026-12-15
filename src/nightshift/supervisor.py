@@ -18,6 +18,7 @@ from .executors.mock import MockExecutor
 from .git_manager import Git, safe_path
 from .process import Result, Runner, redact
 from .providers.base import MAX_PLAN_FILES, Architect, ArchitectConnection, ArchitectRequest, Decision, Plan
+from .providers.contract import MAX_READ_ROUNDS
 from .providers.mock import MockArchitect
 from .providers.registry import architect_for
 from .reporting import executor_tokens, render_ledger, write_ledger
@@ -39,6 +40,9 @@ MAX_INCREMENTS = 15
 MAX_STEPS = 24
 # Resizing a step that has no passed work yet may go this many levels below the first plan's steps.
 MAX_RESPLIT_DEPTH = 2
+# Text an architect may read in full: one file, and all the files of one round.
+READ_FILE_LIMIT = 80_000
+READ_BUDGET = 240_000
 
 
 def session_key(task: Task) -> str:
@@ -978,6 +982,24 @@ class Supervisor:
                         record_call(getattr(connection.adapter, "last_tokens", None), None,
                                     retry_index, call_started_at, started)
                         break
+                    # The architect asked to read files in full: send them and ask again.
+                    for _ in range(MAX_READ_ROUNDS):
+                        if not decision.read_files or not task.worktree:
+                            break
+                        asked = replace(asked, files_read={**asked.files_read, **self.files_for_architect(
+                            Path(task.worktree), decision.read_files, asked.files_read)})
+                        report = task.report
+                        report["architect_files_read"] = len(asked.files_read)
+                        connection.adapter.last_tokens = None
+                        call_started_at, started = timestamp(), monotonic()
+                        try:
+                            decision = connection.adapter.decide(asked)
+                        except Exception as exc:
+                            record_call(getattr(connection.adapter, "last_tokens", None), exc, 0,
+                                        call_started_at, started)
+                            raise
+                        record_call(getattr(connection.adapter, "last_tokens", None), None, 0,
+                                    call_started_at, started)
                     return task, decision
                 except NightShiftError as exc:
                     if exc.kind not in {"rate_limit", "authentication", "dependency", "transient", "timeout",
@@ -1084,6 +1106,43 @@ class Supervisor:
                                 local_model=self.local_model(root, tracked), can_split=can_split,
                                 can_resplit=can_resplit,
                                 session=session_key(task))
+
+    @staticmethod
+    def files_for_architect(root: Path, names: list[str], already: dict[str, str]) -> dict[str, str]:
+        """The files an architect asked to read, as they are now in the task's worktree and nowhere
+        else: the experiment's hidden tests and the user's other files stay out of reach."""
+        found, budget = {}, READ_BUDGET
+        for name in names:
+            if name in already or name in found:
+                continue
+            try:
+                path = safe_path(root, name)
+                if not shareable(name):
+                    found[name] = "(not available: restricted path)"
+                    continue
+                if not path.is_file():
+                    found[name] = "(no such file in the repository)"
+                    continue
+                with path.open("rb") as file:
+                    data = file.read(min(READ_FILE_LIMIT, budget) + 1)
+            except NightShiftError:
+                found[name] = "(not available: not a file path inside the repository)"
+                continue
+            except OSError:
+                found[name] = "(could not be read)"
+                continue
+            if b"\0" in data[:8000]:
+                found[name] = "(binary file)"
+                continue
+            limit = min(READ_FILE_LIMIT, budget)
+            text = data[:limit].decode("utf-8", errors="replace")
+            if len(data) > limit:
+                text += "\n… (cut here: the file is longer than one read allows)"
+            found[name] = redact(text)
+            budget -= min(len(data), limit)
+            if budget <= 0:
+                break
+        return found
 
     def local_model(self, root: Path, tracked: list[str]) -> dict:
         """What the local model can hold, for plans that fit it: the limit and the larger files."""
