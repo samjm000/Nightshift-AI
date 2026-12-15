@@ -1131,6 +1131,25 @@ class Workspace(unittest.TestCase):
         self.assertNotIn("assert False", json.dumps(asked))
         self.assertEqual(task.report["architect_files_read"], 4)
 
+    def test_feedback_carries_the_errors_from_a_long_check_output(self):
+        from nightshift.test_runner import error_lines
+        output = ("_ ERROR collecting pathology/tests/test_a.py _\n" "ImportError while importing test module\n"
+                  "E   ModuleNotFoundError: No module named 'phd_core.model_loading'\n" + "noise\n" * 3000
+                  + "E   ModuleNotFoundError: No module named 'phd_core.model_loading'\n"
+                  + "E   ModuleNotFoundError: No module named 'pathology.extraction.model_handler'\n"
+                  + "".join(f"ERROR pathology/tests/test_{n}.py\n" for n in range(60)))
+        self.assertEqual(error_lines(output), [
+            "E   ModuleNotFoundError: No module named 'phd_core.model_loading'",
+            "E   ModuleNotFoundError: No module named 'pathology.extraction.model_handler'"])
+        attempt = {"outcome": "failed", "tests": [{"argv": ["pytest"], "returncode": 2, "stdout": output,
+                                                   "stderr": "", "timed_out": False, "duration_seconds": 1}]}
+        feedback = Supervisor.feedback(attempt)
+        self.assertNotIn("phd_core.model_loading", feedback["tests"][0]["stdout"])
+        self.assertEqual(len(feedback["tests"][0]["errors"]), 2)
+        from nightshift.executors.architect import takeover_prompt
+        self.assertIn("No module named 'pathology.extraction.model_handler'",
+                      takeover_prompt(Plan("s", "i", ["a.py"]), feedback))
+
     def test_experiment_tasks_may_be_split_but_keep_steps_they_arrive_with(self):
         seen = []
 

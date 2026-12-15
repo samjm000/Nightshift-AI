@@ -24,7 +24,7 @@ from .providers.mock import MockArchitect
 from .providers.registry import architect_for
 from .reporting import executor_tokens, render_ledger, write_ledger
 from .tasks import ACTIVE, State, Task
-from .test_runner import validate
+from .test_runner import error_lines, validate
 
 
 # Stops that would hit every task, not just this one.
@@ -1166,7 +1166,10 @@ class Supervisor:
     @staticmethod
     def feedback(attempt: dict) -> dict:
         def compact(result: dict) -> dict:
-            return {**result, "stdout": result["stdout"][-1800:], "stderr": result["stderr"][-1800:]}
+            short = {**result, "stdout": result["stdout"][-1800:], "stderr": result["stderr"][-1800:]}
+            if result.get("returncode") and (errors := error_lines(result["stdout"] + "\n" + result["stderr"])):
+                short["errors"] = errors
+            return short
 
         executor = attempt.get("executor")
         feedback = {

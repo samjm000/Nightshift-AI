@@ -44,7 +44,9 @@ def takeover_prompt(plan: Plan, feedback: dict,
         lines += ["", "The last attempt failed validation:"]
         for test in tests[:3]:
             output = (test.get("stderr") or test.get("stdout") or "").strip()[-1500:]
-            lines.append(f"$ {' '.join(test.get('argv', []))} (exit {test.get('returncode')})\n{output}")
+            errors = test.get("errors") or []
+            lines.append(f"$ {' '.join(test.get('argv', []))} (exit {test.get('returncode')})\n"
+                         + (("Errors:\n" + "\n".join(errors) + "\n…\n") if errors else "") + output)
     elif (executor := feedback.get("executor")) and executor.get("returncode"):
         lines += ["", "The last attempt's editor failed:", (executor.get("stderr") or executor.get("stdout") or "")[-1500:]]
     if originals := feedback.get("originals"):

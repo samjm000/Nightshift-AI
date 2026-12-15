@@ -16,6 +16,23 @@ GODOT_FRAMES = 1000
 SKIPPED_FOLDERS = {".git", ".venv", "venv", "env", "node_modules", ".godot", "build", "dist", "addons"}
 
 
+# Lines that say what went wrong, wherever they are in a long output: pytest's "E   ..." lines,
+# and a Python error's last line ("ModuleNotFoundError: ...") from any other tool.
+ERROR_LINE = re.compile(r"^(E {2,}\S.*|(?:[A-Za-z_][\w.]*)?(?:Error|Exception|Failed|Warning): .+)$", re.MULTILINE)
+
+
+def error_lines(output: str, limit: int = 20, chars: int = 2_000) -> list[str]:
+    """The distinct lines in a check's output that say what went wrong, in the order they first
+    appear. The output's tail is often only a list of failing files; these are the reasons."""
+    found, size = [], 0
+    for line in dict.fromkeys(match.strip() for match in ERROR_LINE.findall(output)):
+        if len(found) == limit or size + len(line) > chars:
+            break
+        found.append(line[:400])
+        size += len(line)
+    return found
+
+
 def validate(runner: Runner, worktree: Path, commands: list[list[str]], timeout: int) -> list[Result]:
     results = []
     for command in commands:
