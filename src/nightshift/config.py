@@ -63,6 +63,9 @@ class ExecutorSettings:
     temperature: float = -1.0
     # Context window in tokens asked of Ollama; 0 uses NightShift's default (16k), not Ollama's 4k.
     context_window: int = 0
+    # How the local model's edits are made: nightshift (NightShift asks the model for structured
+    # edits and applies them itself) or aider (the Aider command-line tool, as before).
+    editor: str = "nightshift"
 
 
 @dataclass
@@ -186,6 +189,8 @@ def validate_executor(settings: ExecutorSettings) -> None:
         raise invalid("executor.server must be lmstudio, ollama or openai.")
     if settings.temperature > 2:
         raise invalid("executor.temperature must be at most 2.")
+    if settings.editor not in {"nightshift", "aider"}:
+        raise invalid("executor.editor must be nightshift or aider.")
     if settings.provider == "aider" and not re.fullmatch(r"[A-Za-z0-9_.:/@+-]+", settings.model):
         raise invalid("Set executor.model to the server's exact model ID.")
 

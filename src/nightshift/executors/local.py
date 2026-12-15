@@ -1,0 +1,135 @@
+"""NightShift's own editor for the local model: one request to the inference server for the plan's
+edits as structured search-and-replace blocks, applied by NightShift with the same code as an open
+architect's takeover edits. No Aider: nothing to install, no re-ask loop spending the attempt's time
+when a block doesn't match (the architect hears why and plans again), and edits that slip on
+whitespace still apply."""
+import json
+import os
+import time
+from pathlib import Path
+
+from ..errors import NightShiftError
+from ..git_manager import safe_path
+from ..inference.lmstudio import request_json, server_root
+from ..process import Result
+from ..providers.base import Plan
+from .aider import AiderExecutor, tab_indented
+from .architect import EDIT_SCHEMA, apply_edits, with_files
+
+SYSTEM = (
+    "You are a careful code editor. You change files exactly as the instructions say, and nothing else. "
+    "You answer only with JSON in the format asked for."
+)
+EDIT_RULES = (
+    "Return the change as edits. Each edit names one of the files above in path, a search text copied "
+    "exactly from that file, and the text to put in its place in replace. Keep each search short: two to "
+    "six whole lines that appear only once in the file, copied character for character, never a whole "
+    "function or docstring; make several small edits rather than one large one. Edits to the same file "
+    "apply in order. To create a new file, or to rewrite a short file completely, give an empty search "
+    "and the whole content as replace. Don't edit files that aren't listed, and don't run commands. Put "
+    "one short sentence describing the change in summary. If nothing needs changing, return no edits and "
+    "say why in summary."
+)
+
+
+def edit_prompt(plan: Plan, worktree: Path) -> str:
+    tabbed = [name for name in plan.files if tab_indented(worktree / name)]
+    lines = ["Files you may edit:", *(f"- {name}" for name in plan.files), "", "What to do:",
+             plan.instructions.strip()]
+    if tabbed:
+        lines += ["", f"Indent with tab characters, never spaces, in: {', '.join(tabbed)}. "
+                      "Copy the existing indentation exactly."]
+    lines += ["", EDIT_RULES]
+    # No reference files: the local model's context holds the plan's files and little more.
+    return with_files("\n".join(lines), plan, worktree, "Here are the files as they are now.", references=False)
+
+
+def parse_answer(text: str) -> dict | None:
+    """The JSON object in the model's reply, also when it wraps it in a code fence or prose."""
+    for candidate in (text, text[text.find("{"):text.rfind("}") + 1] if "{" in text else ""):
+        try:
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+class LocalEditor(AiderExecutor):
+    """The local model's editor. It keeps the Aider executor's model checks and plan-size budget;
+    only how an attempt is carried out differs."""
+
+    def check(self, worktree: Path):
+        self.checked = True
+
+    def ask(self, prompt: str) -> tuple[str, int, int]:
+        """The model's reply text and the tokens sent and received."""
+        api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
+        messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+        timeout = self.runner.remaining(self.settings.timeout_seconds)
+        if self.settings.server == "ollama":
+            # Ollama's OpenAI route ignores the context size and cuts long prompts at its small default.
+            options = {"num_ctx": self.settings.context_window or 16_384}
+            if self.settings.temperature >= 0:
+                options["temperature"] = self.settings.temperature
+            response = request_json(server_root(self.settings.base_url) + "/api/chat", api_key, timeout, {
+                "model": self.settings.model, "messages": messages, "stream": False,
+                "format": EDIT_SCHEMA, "options": options,
+            })
+            if not isinstance(response, dict):
+                raise NightShiftError("The local model returned no answer.", "inference")
+            text = ((response.get("message") or {}).get("content")) or ""
+            return text, int(response.get("prompt_eval_count") or 0), int(response.get("eval_count") or 0)
+        payload = {
+            "model": self.settings.model, "messages": messages, "stream": False,
+            "response_format": {"type": "json_schema",
+                                "json_schema": {"name": "edits", "strict": True, "schema": EDIT_SCHEMA}},
+        }
+        if self.settings.temperature >= 0:
+            payload["temperature"] = self.settings.temperature
+        response = request_json(self.settings.base_url.rstrip("/") + "/chat/completions", api_key, timeout, payload)
+        try:
+            text = response["choices"][0]["message"].get("content") or ""
+        except (KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise NightShiftError("The local model returned no answer.", "inference") from exc
+        usage = response.get("usage") or {} if isinstance(response, dict) else {}
+        return text, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+
+    def implement(self, plan: Plan, worktree: Path) -> Result:
+        for name in plan.files:
+            safe_path(worktree, name)
+        self.check_model()
+        argv = ["nightshift", "local edit", self.settings.model]
+        started = time.monotonic()
+        try:
+            text, sent, received = self.ask(edit_prompt(plan, worktree))
+        except NightShiftError as error:
+            # A reply that took longer than the attempt's time is the attempt's failure; a server
+            # that's down or refusing stops the night, as no attempt can succeed.
+            if "timed out" not in str(error).lower():
+                raise
+            return Result(argv, 1, "", "The local model didn't answer within the attempt's time.", True,
+                          time.monotonic() - started)
+        seconds = time.monotonic() - started
+        # In Aider's words, so the night's token and speed figures read it as before.
+        tokens = f"\nTokens: {sent} sent, {received} received."
+        answer = parse_answer(text)
+        edits = answer.get("edits") if answer else None
+        if not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
+            return Result(argv, 1, tokens.strip(), "The local model's reply wasn't the edits asked for:\n"
+                          + text[-1500:], False, seconds)
+        summary = str(answer.get("summary", "")).strip()
+        if not edits:
+            return Result(argv, 0, (summary or "The local model made no edits.") + tokens, "", False, seconds)
+        skipped: list[str] = []
+        problems = apply_edits(edits, plan, worktree, skipped)
+        if problems:
+            return Result(argv, 1, summary + tokens, "No edits were applied:\n" + "\n".join(problems), False, seconds)
+        note = ("\n" + "\n".join(skipped)) if skipped else ""
+        return Result(argv, 0, summary + note + tokens, "", False, seconds)
+
+
+def local_executor(settings, runner) -> AiderExecutor:
+    """The local model's executor as the settings choose: NightShift's own editor, or Aider."""
+    return AiderExecutor(settings, runner) if settings.editor == "aider" else LocalEditor(settings, runner)

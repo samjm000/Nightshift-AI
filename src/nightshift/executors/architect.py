@@ -95,12 +95,12 @@ def referenced_files(plan: Plan, worktree: Path) -> list[str]:
 
 def with_files(prompt: str, plan: Plan, worktree: Path,
                how: str = "You can't read files in this session, so here they are as they are now. Edit them "
-                          "with apply_patch.", unchanged: set[str] = frozenset()) -> str:
+                          "with apply_patch.", unchanged: set[str] = frozenset(), references: bool = True) -> str:
     """The prompt followed by the plan's files as they are now, for an editor that can patch
     files but not read them (Codex with its shell off)."""
     parts, budget = [], MAX_INLINE
     references, room = [], MAX_REFERENCES
-    for name in referenced_files(plan, worktree):
+    for name in referenced_files(plan, worktree) if references else []:
         text = safe_path(worktree, name).read_text(encoding="utf-8", errors="replace")
         if len(text) > room:
             continue
@@ -270,7 +270,7 @@ EDIT_FINISH = (
     "change in summary.")
 
 
-def loose_replace(text: str, search: str, new: str) -> str | None:
+def loose_replace(text: str, search: str, new: str, given: list[str] | None = None) -> str | None:
     """Replace a search text copied with slips in whitespace: the same lines once each line's
     surrounding whitespace is ignored, found exactly once. The replacement is re-indented by the
     difference between the file's indentation and the search text's. None if no single match."""
@@ -285,7 +285,9 @@ def loose_replace(text: str, search: str, new: str) -> str | None:
     start = starts[0]
     first = next(offset for offset, line in enumerate(wanted) if line.strip())
     have = lines[start + first][:len(lines[start + first]) - len(lines[start + first].lstrip())]
-    gave = wanted[first][:len(wanted[first]) - len(wanted[first].lstrip())]
+    reference = given if given is not None else wanted
+    first_given = next((offset for offset, line in enumerate(reference) if line.strip()), 0)
+    gave = reference[first_given][:len(reference[first_given]) - len(reference[first_given].lstrip())]
     replacement = []
     for line in new.splitlines():
         if line.strip() and line.startswith(gave):
@@ -297,6 +299,35 @@ def loose_replace(text: str, search: str, new: str) -> str | None:
     if replacement and not end.endswith("\n"):
         replacement[-1] = replacement[-1][:-1]
     return "".join(lines[:start] + replacement + lines[start + len(wanted):])
+
+
+# How alike a search text and the file's lines must be for a close match, and by how much the best
+# match must beat the next, so a slip in copying is forgiven but a guess at the wrong place isn't.
+CLOSE_MATCH = 0.9
+CLOSE_MARGIN = 0.05
+
+
+def close_replace(text: str, search: str, new: str) -> str | None:
+    """Replace a search text copied with small slips (a changed word, a missing comma): the one run
+    of the file's lines, as many as the search has, that reads almost the same. Searches of at least
+    three lines only, where a near match is unlikely to be chance. None if no clear match."""
+    from difflib import SequenceMatcher
+    lines, wanted = text.splitlines(keepends=True), search.strip("\n").splitlines()
+    if sum(bool(line.strip()) for line in wanted) < 3 or len(lines) < len(wanted):
+        return None
+    target = "\n".join(line.strip() for line in wanted)
+    scores = []
+    for start in range(len(lines) - len(wanted) + 1):
+        window = "\n".join(line.strip() for line in lines[start:start + len(wanted)])
+        matcher = SequenceMatcher(None, target, window, autojunk=False)
+        if matcher.real_quick_ratio() >= CLOSE_MATCH and matcher.quick_ratio() >= CLOSE_MATCH:
+            scores.append((matcher.ratio(), start))
+    scores.sort(reverse=True)
+    if not scores or scores[0][0] < CLOSE_MATCH or (len(scores) > 1 and scores[1][0] > scores[0][0] - CLOSE_MARGIN):
+        return None
+    start = scores[0][1]
+    exact = "".join(lines[start:start + len(wanted)])
+    return loose_replace(text, exact, new, wanted)
 
 
 def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str] | None = None) -> list[str]:
@@ -322,7 +353,8 @@ def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str
         if found == 1:
             texts[name] = texts[name].replace(search, new, 1)
             continue
-        if found == 0 and (loose := loose_replace(texts[name], search, new)) is not None:
+        if found == 0 and ((loose := loose_replace(texts[name], search, new)) is not None
+                           or (loose := close_replace(texts[name], search, new)) is not None):
             texts[name] = loose
             continue
         problems.append(f"Edit {number} to {name}: the search text appears {found} times, not once"

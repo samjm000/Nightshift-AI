@@ -254,7 +254,7 @@ def check(config: Config, home: Path, *, live: bool = False) -> list[Check]:
                     add("context", "Model context", "warn", warning, "detect_model")
         except NightShiftError as exc:
             add("model", "Local model", "fail", str(exc), "detect_model")
-        if not shutil.which(executor.executable):
+        if executor.editor == "aider" and not shutil.which(executor.executable):
             add("aider", "Aider", "fail", "Aider is not installed: pipx install aider-chat.")
     elif real_architects:
         add("model", "Local model", "fail", "Choose a local model for a real night.", "detect_model")

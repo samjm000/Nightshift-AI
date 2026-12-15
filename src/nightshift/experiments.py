@@ -182,7 +182,7 @@ def create(root: Path, source_config: Config, name: str, *, tasks_file: Path, ac
                          "architect_takeover": config.execution.architect_takeover,
                          "rotate_writers": config.execution.rotate_writers,
                          "executor_timeout_seconds": config.executor.timeout_seconds,
-                         "edit_args": config.executor.args},
+                         "edit_args": config.executor.args, "local_editor": config.executor.editor},
             "arms": arms, "tasks": len(tasks), "runs": schedule(list(arms), repeats, seed)}
     write_plan(home, plan)
     return plan

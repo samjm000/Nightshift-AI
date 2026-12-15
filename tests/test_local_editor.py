@@ -1,0 +1,135 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from nightshift.config import Config, ExecutorSettings
+from nightshift.errors import NightShiftError
+from nightshift.executors.aider import AiderExecutor
+from nightshift.executors.architect import apply_edits
+from nightshift.executors.local import LocalEditor, local_executor, parse_answer
+from nightshift.process import Runner
+from nightshift.providers.base import Plan
+from nightshift.reporting import executor_tokens
+
+
+def settings(**changes):
+    values = dict(provider="aider", model="local/coder", base_url="http://127.0.0.1:1234/v1",
+                  timeout_seconds=60, server="openai", context_window=32_768)
+    return ExecutorSettings(**(values | changes))
+
+
+def reply(answer, sent=100, received=20):
+    return {"choices": [{"message": {"content": answer if isinstance(answer, str) else json.dumps(answer)}}],
+            "usage": {"prompt_tokens": sent, "completion_tokens": received}}
+
+
+class LocalEditorTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        (self.root / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+        self.plan = Plan("fix", "Make add add.", ["calc.py"])
+        self.editor = LocalEditor(settings(), Runner())
+        self.editor.check_model = lambda: None
+
+    def run_with(self, response):
+        sent = []
+
+        def fake(url, api_key, timeout, payload=None):
+            sent.append((url, payload))
+            if isinstance(response, Exception):
+                raise response
+            return response
+        with patch("nightshift.executors.local.request_json", side_effect=fake):
+            return self.editor.implement(self.plan, self.root), sent
+
+    def test_the_model_s_edits_are_applied_and_its_tokens_counted(self):
+        result, sent = self.run_with(reply({"summary": "Fixed add.", "edits": [
+            {"path": "calc.py", "search": "    return a - b", "replace": "    return a + b"}]}, 300, 40))
+        self.assertTrue(result.ok, result.stderr)
+        self.assertIn("a + b", (self.root / "calc.py").read_text())
+        self.assertEqual(executor_tokens(result.stdout), (300, 40))
+        url, payload = sent[0]
+        self.assertTrue(url.endswith("/chat/completions"))
+        self.assertEqual(payload["response_format"]["type"], "json_schema")
+        prompt = payload["messages"][1]["content"]
+        self.assertIn("=== calc.py ===", prompt)
+        self.assertIn("Make add add.", prompt)
+
+    def test_edits_that_dont_match_fail_the_attempt_and_change_nothing(self):
+        result, _ = self.run_with(reply({"summary": "x", "edits": [
+            {"path": "calc.py", "search": "return a * b", "replace": "return a + b"}]}))
+        self.assertFalse(result.ok)
+        self.assertIn("search text appears 0 times", result.stderr)
+        self.assertIn("a - b", (self.root / "calc.py").read_text())
+
+    def test_no_edits_is_no_change_with_the_model_s_reason(self):
+        result, _ = self.run_with(reply({"summary": "Already adds.", "edits": []}))
+        self.assertTrue(result.ok)
+        self.assertIn("Already adds.", result.stdout)
+
+    def test_a_reply_that_isn_t_edits_fails_the_attempt(self):
+        result, _ = self.run_with(reply("I can't do that."))
+        self.assertFalse(result.ok)
+        self.assertIn("wasn't the edits", result.stderr)
+        self.assertEqual(parse_answer('Sure: ```json\n{"summary": "s", "edits": []}\n```')["summary"], "s")
+
+    def test_a_slow_model_times_out_the_attempt_but_a_dead_server_stops_the_night(self):
+        result, _ = self.run_with(NightShiftError("Inference endpoint unavailable or invalid: timed out", "inference"))
+        self.assertFalse(result.ok)
+        self.assertTrue(result.timed_out)
+        with self.assertRaises(NightShiftError):
+            self.run_with(NightShiftError("Inference endpoint unavailable or invalid: refused", "inference"))
+
+    def test_ollama_gets_its_native_route_with_the_context_size(self):
+        self.editor = LocalEditor(settings(server="ollama", base_url="http://127.0.0.1:11434/v1"), Runner())
+        self.editor.check_model = lambda: None
+        result, sent = self.run_with({"message": {"content": json.dumps({"summary": "s", "edits": []})},
+                                      "prompt_eval_count": 5, "eval_count": 2})
+        url, payload = sent[0]
+        self.assertTrue(url.endswith("/api/chat"))
+        self.assertEqual(payload["options"]["num_ctx"], 32_768)
+        self.assertEqual(executor_tokens(result.stdout), (5, 2))
+
+    def test_the_setting_chooses_the_editor(self):
+        self.assertIsInstance(local_executor(settings(), Runner()), LocalEditor)
+        aider = local_executor(settings(editor="aider"), Runner())
+        self.assertIsInstance(aider, AiderExecutor)
+        self.assertNotIsInstance(aider, LocalEditor)
+        self.assertEqual(Config().executor.editor, "nightshift")
+
+
+class CloseMatches(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.plan = Plan("x", "x", ["mod.py"])
+        (self.root / "mod.py").write_text(
+            "class Loader:\n"
+            "    def load(self, path):\n"
+            "        rows = read_csv(path, encoding='utf-8')\n"
+            "        rows = [row for row in rows if row]\n"
+            "        return normalise(rows)\n"
+            "\n"
+            "    def save(self, rows, path):\n"
+            "        write_csv(path, rows)\n")
+
+    def test_a_search_with_a_small_slip_still_finds_its_lines(self):
+        problems = apply_edits([{"path": "mod.py",
+                                 "search": "def load(self, path):\n    rows = read_csv(path, encoding=\"utf-8\")\n"
+                                           "    rows = [row for row in rows if row]\n    return normalise(rows)",
+                                 "replace": "def load(self, path):\n    return normalise(read_csv(path))"}],
+                               self.plan, self.root)
+        self.assertEqual(problems, [])
+        self.assertIn("    def load(self, path):\n        return normalise(read_csv(path))\n\n    def save",
+                      (self.root / "mod.py").read_text())
+
+    def test_short_or_unlike_searches_are_not_guessed(self):
+        for search in ("rows = read_csv(path, encoding='latin-1')",
+                       "def load(self, other):\n    x = 1\n    y = 2\n    return z"):
+            self.assertEqual(len(apply_edits([{"path": "mod.py", "search": search, "replace": "x"}],
+                                             self.plan, self.root)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

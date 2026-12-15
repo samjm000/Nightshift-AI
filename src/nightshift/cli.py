@@ -306,7 +306,8 @@ def doctor(config_path: Path) -> int:
                     return f"CLI flags supported. For a live check use nightshift architect check {name}."
 
                 emit(ARCHITECT_LABELS[name], check_configured)
-        emit("Aider", aider)
+        if config.executor.editor == "aider":
+            emit("Aider", aider)
         emit("Local inference", inference)
     return int(bool(issues))
 

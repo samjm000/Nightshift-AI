@@ -12,6 +12,7 @@ from . import attachments, indentation, usage
 from .file_operations import apply_operations, describe as describe_operations
 from .errors import NightShiftError
 from .executors.aider import AiderExecutor
+from .executors.local import local_executor
 from .executors.architect import editor_for
 from .executors.base import Executor
 from .executors.mock import MockExecutor
@@ -82,7 +83,7 @@ class Supervisor:
         if not connections or len(self.architects) != len(connections) or any(not name for name in self.architects):
             raise ValueError("Provide at least one architect with a unique name.")
         self.executor = executor or (MockExecutor() if config.executor.provider == "mock"
-                                     else AiderExecutor(config.executor, self.runner))
+                                     else local_executor(config.executor, self.runner))
         # Takeover editors by architect name; tests may supply their own.
         self.editors: dict[str, Executor | None] = dict(editors or {})
 
