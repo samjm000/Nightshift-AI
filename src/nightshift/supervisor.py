@@ -1102,11 +1102,14 @@ class Supervisor:
                     break
             except (NightShiftError, OSError, UnicodeError):
                 continue
+        # The checks as the architect reads them: the interpreter by name, not its path on this computer.
+        checks = [" ".join([Path(command[0]).name, *command[1:]]) for command in self.config.validation.commands
+                  if command]
         return ArchitectRequest(redact(description), number, tracked[:600], redact(excerpts),
                                 previous, redact(feedback), step=step, brief=redact(brief), images=images,
                                 local_model=self.local_model(root, tracked), can_split=can_split,
                                 can_resplit=can_resplit,
-                                session=session_key(task))
+                                session=session_key(task), checks=redact(checks))
 
     @staticmethod
     def files_for_architect(root: Path, names: list[str], already: dict[str, str]) -> dict[str, str]:

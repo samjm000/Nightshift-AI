@@ -1150,6 +1150,15 @@ class Workspace(unittest.TestCase):
         self.assertIn("No module named 'pathology.extraction.model_handler'",
                       takeover_prompt(Plan("s", "i", ["a.py"]), feedback))
 
+    def test_architects_are_told_the_checks_that_decide_each_attempt(self):
+        from nightshift.providers.contract import build_prompt
+        task = self.add()
+        supervisor = Supervisor(self.db, self.config, self.home, architect=CodexArchitect.__new__(CodexArchitect))
+        request = supervisor.request(task, self.repo, 1, None, {})
+        self.assertEqual(request.checks, ["python -c from pathlib import Path; assert Path('nightshift-demo.txt')"
+                                          ".read_text() == 'Demo task\\n'".replace("python", Path(sys.executable).name, 1)])
+        self.assertIn("checks lists the commands", build_prompt(request))
+
     def test_experiment_tasks_may_be_split_but_keep_steps_they_arrive_with(self):
         seen = []
 

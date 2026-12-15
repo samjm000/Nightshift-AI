@@ -45,6 +45,8 @@ class ArchitectRequest:
     session: str = ""
     # Files the architect asked to read in full during this call, by path, as they are now.
     files_read: dict[str, str] = field(default_factory=dict)
+    # The checks NightShift runs from the repository root after every attempt.
+    checks: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

@@ -265,6 +265,9 @@ EDIT_SCHEMA = {
     },
 }
 EDIT_FINISH = (
+    "Everything you need is in this message: the files to edit, and any file the instructions name, are "
+    "included below. You can't read or open anything else and needn't try, so don't reply that you are "
+    "reading a file: write the edits now. "
     "Return the change as edits, not prose. Each edit names one of the files above, a search text copied "
     "exactly from that file (whole lines, enough of them to appear exactly once), and the text to put in "
     "its place. To create a file, or to rewrite one completely, give an empty search and the whole new "
