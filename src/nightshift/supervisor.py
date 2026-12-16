@@ -478,6 +478,10 @@ class Supervisor:
             # Files kept increments changed stay in scope and are committed with the step, but the
             # plan (and the file limit, and what the writer is handed) is only what's left to do.
             scope = set(plan.files) | kept_files | operated
+            # Edits earlier attempts on the step left standing (a plan of file operations alone keeps
+            # them) are still the step's work, so they stay in scope rather than counting as strays.
+            scope |= {name for item in task.step_attempts
+                      for name in item.get("scope") or item["plan"]["files"]} & self.git.changed_paths(root)
             if scope != set(plan.files):
                 attempt["scope"] = sorted(scope)
             if skipped:

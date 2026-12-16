@@ -1225,6 +1225,30 @@ class Workspace(unittest.TestCase):
         supervisor.plan(decision, self.repo, Plan("edit", "Edit it.", ["README.md"]), base)
         self.assertNotEqual((self.repo / "README.md").read_text(), "edited by a failed attempt\n")
 
+    def test_a_plan_of_file_operations_alone_runs_with_earlier_edits_standing(self):
+        class Wrong(MockExecutor):
+            calls = 0
+
+            def implement(self, plan, worktree):
+                Wrong.calls += 1
+                if Wrong.calls == 1:
+                    (worktree / "nightshift-demo.txt").write_text("Not yet\n", encoding="utf-8")
+                    return Result(["mock"], 0, "Wrote it", "", False, 0)
+                return super().implement(plan, worktree)
+
+        class CopyFirst(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if request.attempt == 2 and decision.plan:
+                    operations = [{"action": "copy", "from": "README.md", "to": "docs/README.md"}]
+                    return replace(decision, plan=replace(decision.plan, files=[], operations=operations))
+                return decision
+
+        self.add()
+        task = self.run_one(architect=CopyFirst(), executor=Wrong())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        self.assertIn("nightshift-demo.txt", task.report["attempts"][1]["scope"])
+
     def test_files_past_the_reading_allowance_are_marked_to_ask_again(self):
         from nightshift import supervisor
         root = Path(tempfile.mkdtemp())
