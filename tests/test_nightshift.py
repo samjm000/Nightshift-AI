@@ -1213,6 +1213,18 @@ class Workspace(unittest.TestCase):
         self.assertIn("standing_changes in feedback lists every file",
                       build_prompt(ArchitectRequest("t", 1, [], {}, None, {})))
 
+    def test_a_plan_of_file_operations_alone_keeps_earlier_edits(self):
+        supervisor = Supervisor(self.db, self.config, self.home)
+        (self.repo / "README.md").write_text("edited by a failed attempt\n")
+        base = git(self.repo, "rev-parse", "HEAD")
+        operations = [{"action": "copy", "from": "README.md", "to": "docs/README.md"}]
+        decision = Decision("implement", "copy", Plan("copy", "Copy the readme.", [], operations))
+        supervisor.plan(decision, self.repo, Plan("edit", "Edit it.", ["README.md"]), base)
+        self.assertEqual((self.repo / "README.md").read_text(), "edited by a failed attempt\n")
+        decision = Decision("implement", "other", Plan("other", "Edit another.", ["other.md"]))
+        supervisor.plan(decision, self.repo, Plan("edit", "Edit it.", ["README.md"]), base)
+        self.assertNotEqual((self.repo / "README.md").read_text(), "edited by a failed attempt\n")
+
     def test_files_past_the_reading_allowance_are_marked_to_ask_again(self):
         from nightshift import supervisor
         root = Path(tempfile.mkdtemp())

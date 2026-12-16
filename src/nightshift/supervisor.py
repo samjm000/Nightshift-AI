@@ -1098,8 +1098,9 @@ class Supervisor:
             if not shareable(name):
                 raise NightShiftError(f"Restricted plan path: {name!r}", "permission")
         # A repair plan that drops a file an earlier attempt edited doesn't want those edits:
-        # put the file back as it was before the step, so nothing sits outside the plan.
-        if previous:
+        # put the file back as it was before the step, so nothing sits outside the plan. A plan of
+        # file operations alone edits nothing, so it drops nothing: earlier edits stay.
+        if previous and plan.files:
             # Files kept increments changed are progress on this step, not edits to undo.
             for name in sorted((set(previous.files) - set(plan.files) - kept) & self.git.changed_paths(root)):
                 self.git.restore(root, accepted_tree, name)
