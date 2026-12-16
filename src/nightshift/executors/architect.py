@@ -336,9 +336,21 @@ def close_replace(text: str, search: str, new: str) -> str | None:
 
 
 NOT_APPLIED = "The edits that matched were applied; these weren't:\n"
+# How many times an editor whose edits didn't all apply is shown the files as they now are and asked
+# for the missing ones, within the same attempt, before the attempt is judged as it stands.
+EDIT_RETRIES = 2
 
 
-def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str] | None = None) -> list[str]:
+def retry_prompt(problems: list[str]) -> str:
+    """Asks again for edits that didn't apply, as a tool would that says at once a patch didn't fit."""
+    return ("Some of your edits didn't apply; the rest are already in the files.\n" + "\n".join(problems)
+            + "\n\nSend only the edits still needed, each search text copied exactly from the files as "
+              "they are now (below), with enough lines to appear exactly once. Don't repeat edits already "
+              "applied.")
+
+
+def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str] | None = None,
+                failed: set[str] | None = None) -> list[str]:
     """Apply search-and-replace edits to the plan's files. Returns the edits that couldn't be applied;
     the rest are written, so a plan with one stale search text loses that edit, not all of them, and
     the next plan builds on what was done. Edits to files outside the plan are left out (the caller
@@ -370,6 +382,8 @@ def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str
             texts[name] = loose
             applied.add(name)
             continue
+        if failed is not None:
+            failed.add(name)
         problems.append(f"Edit {number} to {name}: the search text appears {found} times, not once"
                         + (" (copy more surrounding lines to make it unique)." if found else
                            ": copy it exactly from the file as shown."))
@@ -421,7 +435,34 @@ class StructuredEditor(Executor):
         if not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
             return Result(argv, 1, "", "The model returned no edits.", False, seconds)
         skipped: list[str] = []
-        problems = apply_edits(edits, plan, worktree, skipped)
+        failed: set[str] = set()
+        problems = apply_edits(edits, plan, worktree, skipped, failed)
+        retries = 0
+        while problems and retries < EDIT_RETRIES:
+            # Like a tool that says at once a patch didn't fit: the same session sees the files as
+            # they are now and sends the missing edits, before the attempt is judged.
+            retries += 1
+            spent = self.last_tokens
+            # A session remembers the instructions; without one they are sent again.
+            asked = retry_prompt(problems) if session is not None else (
+                takeover_prompt(plan, self.feedback, EDIT_FINISH) + "\n\n" + retry_prompt(problems))
+            retry = with_files(asked, replace(plan, files=sorted(failed)), worktree,
+                               "Here are those files as they are now.", references=False)
+            try:
+                answer = self.architect.complete(retry, EDIT_SCHEMA, session=session)
+            except NightShiftError as error:
+                if error.blocks:
+                    raise
+                break
+            finally:
+                from ..providers.codex import add_tokens
+                self.last_tokens = add_tokens(spent, self.architect.last_tokens)
+            edits = answer.get("edits") if isinstance(answer, dict) else None
+            if not edits or not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
+                break
+            failed = set()
+            problems = apply_edits(edits, plan, worktree, skipped, failed)
+        seconds = time.monotonic() - started
         if session is not None:
             remember_files(session, plan, worktree)
         if problems:

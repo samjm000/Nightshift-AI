@@ -6,6 +6,7 @@ whitespace still apply."""
 import json
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from ..errors import NightShiftError
@@ -14,7 +15,7 @@ from ..inference.lmstudio import request_json, server_root
 from ..process import Result
 from ..providers.base import Plan
 from .aider import AiderExecutor, tab_indented
-from .architect import EDIT_SCHEMA, NOT_APPLIED, apply_edits, with_files
+from .architect import EDIT_RETRIES, EDIT_SCHEMA, NOT_APPLIED, apply_edits, retry_prompt, with_files
 
 SYSTEM = (
     "You are a careful code editor. You change files exactly as the instructions say, and nothing else. "
@@ -123,7 +124,29 @@ class LocalEditor(AiderExecutor):
         if not edits:
             return Result(argv, 0, (summary or "The local model made no edits.") + tokens, "", False, seconds)
         skipped: list[str] = []
-        problems = apply_edits(edits, plan, worktree, skipped)
+        failed: set[str] = set()
+        problems = apply_edits(edits, plan, worktree, skipped, failed)
+        for _ in range(EDIT_RETRIES if problems else 0):
+            # The model sees the files as its applied edits left them and sends the missing edits.
+            prompt = with_files(retry_prompt(problems) + "\n\n" + EDIT_RULES, replace(plan, files=sorted(failed)),
+                                worktree, "Here are those files as they are now.", references=False)
+            try:
+                text, more_sent, more_received = self.ask(prompt)
+            except NightShiftError as error:
+                if "timed out" not in str(error).lower():
+                    raise
+                break
+            sent, received = sent + more_sent, received + more_received
+            answer = parse_answer(text)
+            edits = answer.get("edits") if answer else None
+            if not edits or not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
+                break
+            failed = set()
+            problems = apply_edits(edits, plan, worktree, skipped, failed)
+            if not problems:
+                break
+        seconds = time.monotonic() - started
+        tokens = f"\nTokens: {sent} sent, {received} received."
         if problems:
             return Result(argv, 1, summary + tokens, NOT_APPLIED + "\n".join(problems), False, seconds)
         note = ("\n" + "\n".join(skipped)) if skipped else ""

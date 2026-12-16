@@ -66,6 +66,45 @@ class StructuredEdits(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertEqual((self.root / "calc.py").read_text(), "    x = 1\n        x = 1\n")
 
+    def test_edits_that_miss_are_asked_for_again_within_the_attempt(self):
+        editor = StructuredEditor(codex("Qwen/Qwen3.5-397B-A17B-FP8").for_provider("codex"), None)
+        (self.root / "calc.py").write_text("def add(a, b):\n    return a - b\n\ndef sub(a, b):\n    return a + b\n")
+        prompts = []
+        answers = [
+            {"summary": "Fixed both.", "edits": [
+                {"path": "calc.py", "search": "def add(a, b):\n    return a - b", "replace": "def add(a, b):\n    return a + b"},
+                {"path": "calc.py", "search": "return b + a", "replace": "return a - b"}]},
+            {"summary": "Fixed sub.", "edits": [
+                {"path": "calc.py", "search": "def sub(a, b):\n    return a + b", "replace": "def sub(a, b):\n    return a - b"}]},
+        ]
+
+        def complete(prompt, schema, images=(), session=None):
+            prompts.append(prompt)
+            return answers[len(prompts) - 1]
+        editor.architect.complete = complete
+        result = editor.implement(self.plan, self.root)
+        self.assertTrue(result.ok, result.stderr)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Edit 2 to calc.py", prompts[1])
+        # The retry shows the file with the first edit already in it, and only the file that missed.
+        self.assertIn("def add(a, b):\n    return a + b", prompts[1])
+        self.assertNotIn("=== test_calc.py", prompts[1])
+        self.assertEqual((self.root / "calc.py").read_text(),
+                         "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n")
+
+    def test_edits_that_keep_missing_fail_after_the_retries(self):
+        editor = StructuredEditor(codex("Qwen/Qwen3.5-397B-A17B-FP8").for_provider("codex"), None)
+        prompts = []
+
+        def complete(prompt, schema, images=(), session=None):
+            prompts.append(prompt)
+            return {"summary": "x", "edits": [{"path": "calc.py", "search": "nowhere", "replace": "y"}]}
+        editor.architect.complete = complete
+        result = editor.implement(self.plan, self.root)
+        self.assertFalse(result.ok)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("appears 0 times", result.stderr)
+
     def test_the_editor_applies_what_the_model_returns(self):
         editor = StructuredEditor(codex("Qwen/Qwen3.5-397B-A17B-FP8").for_provider("codex"), None)
         prompts = []

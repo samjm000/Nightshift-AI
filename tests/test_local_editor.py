@@ -64,6 +64,25 @@ class LocalEditorTests(unittest.TestCase):
         self.assertIn("search text appears 0 times", result.stderr)
         self.assertIn("a - b", (self.root / "calc.py").read_text())
 
+    def test_a_missed_edit_is_asked_for_again_and_tokens_add_up(self):
+        replies = [reply({"summary": "x", "edits": [
+                        {"path": "calc.py", "search": "return a * b", "replace": "return a + b"}]}, 300, 40),
+                   reply({"summary": "y", "edits": [
+                        {"path": "calc.py", "search": "    return a - b", "replace": "    return a + b"}]}, 200, 30)]
+        prompts = []
+
+        def fake(url, api_key, timeout, payload=None):
+            prompts.append(payload["messages"][1]["content"])
+            return replies[len(prompts) - 1]
+        with patch("nightshift.executors.local.request_json", side_effect=fake):
+            result = self.editor.implement(self.plan, self.root)
+        self.assertTrue(result.ok, result.stderr)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("didn't apply", prompts[1])
+        self.assertIn("=== calc.py ===", prompts[1])
+        self.assertIn("a + b", (self.root / "calc.py").read_text())
+        self.assertEqual(executor_tokens(result.stdout), (500, 70))
+
     def test_no_edits_is_no_change_with_the_model_s_reason(self):
         result, _ = self.run_with(reply({"summary": "Already adds.", "edits": []}))
         self.assertTrue(result.ok)
