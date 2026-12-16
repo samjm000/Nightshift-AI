@@ -263,6 +263,24 @@ class Git:
             self.run(path, "rm", "-q", "--cached", "--ignore-unmatch", "--", f":(literal){name}")
             target.unlink(missing_ok=True)
 
+    def keep_tracked(self, path: Path, names: set[str]) -> list[str]:
+        """Mark files NightShift copied or moved as part of the change even where .gitignore would
+        leave them out, as git mv keeps a moved file tracked. Returns the ones that needed it."""
+        present = sorted(name for name in names if safe_path(path, name).is_file())
+        if not present:
+            return []
+        # check-ignore exits 1 when nothing is ignored, so it is run directly rather than through run().
+        result = self.runner.run(["git", "check-ignore", "--no-index", "--stdin", "-z"], path, 60,
+                                 env=NO_PROMPTS | {"LC_ALL": "C"}, input_text="\0".join(present) + "\0")
+        if result.returncode not in {0, 1}:
+            raise NightShiftError("Couldn't check which moved files Git ignores: "
+                                  + redact(result.stderr.strip()), "configuration")
+        ignored = [name for name in result.stdout.split("\0") if name]
+        if ignored:
+            self.run(path, "add", "--force", "--intent-to-add", "--",
+                     *(f":(literal){name}" for name in ignored))
+        return ignored
+
     def untracked(self, path: Path) -> set[str]:
         return {record[3:] for record in self.status(path) if record.startswith("??")}
 
@@ -285,7 +303,9 @@ class Git:
         if editable is not None and set(unstaged) - editable:
             raise NightShiftError("Changes outside the current checklist step's plan.", "permission")
         if unstaged:
-            self.run(path, "add", "-A", "--", *(f":(literal){name}" for name in unstaged))
+            # --force: status lists only files Git is meant to keep, including moved files kept tracked
+            # inside an ignored folder, which plain add refuses when named.
+            self.run(path, "add", "-A", "--force", "--", *(f":(literal){name}" for name in unstaged))
         return self.run(path, "write-tree").strip()
 
     def staged_paths_since(self, path: Path, tree: str) -> set[str]:

@@ -501,6 +501,8 @@ class Supervisor:
                 else:
                     scope |= touched
                     operated |= touched
+                    if kept := self.git.keep_tracked(root, touched):
+                        attempt["kept_where_ignored"] = kept
                     attempt["operation_paths"] = sorted(touched)
                     attempt["scope"] = sorted(scope)
                     base = self.line_base(report, attempt, accepted_tree)

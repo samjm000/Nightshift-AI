@@ -1249,6 +1249,32 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
         self.assertIn("nightshift-demo.txt", task.report["attempts"][1]["scope"])
 
+    def test_a_moved_file_stays_in_the_change_where_git_would_ignore_it(self):
+        # Like git mv: a tracked file moved into a folder .gitignore leaves out is still tracked.
+        (self.repo / ".gitignore").write_text("archive/\n", encoding="utf-8")
+        git(self.repo, "add", ".gitignore")
+        git(self.repo, "commit", "-qm", "Ignore archive")
+
+        class MoveReadme(MockArchitect):
+            def decide(self, request):
+                decision = super().decide(request)
+                if decision.plan:
+                    operations = [{"action": "move", "from": "README.md", "to": "archive/README.md"}]
+                    return replace(decision, plan=replace(decision.plan, operations=operations))
+                return decision
+
+        class Demo(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / plan.files[0]).write_text("Demo task\n", encoding="utf-8")
+                return Result(["mock"], 0, "Wrote it", "", False, 0)
+
+        self.add()
+        task = self.run_one(architect=MoveReadme(), executor=Demo())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        files = git(Path(task.repository), "ls-tree", "-r", "--name-only", task.commit_sha).split()
+        self.assertIn("archive/README.md", files)
+        self.assertNotIn("README.md", files)
+
     def test_files_past_the_reading_allowance_are_marked_to_ask_again(self):
         from nightshift import supervisor
         root = Path(tempfile.mkdtemp())
