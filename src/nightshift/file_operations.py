@@ -107,7 +107,8 @@ def apply_operations(root: Path, operations: list[dict], list_files: Callable[[s
 
         def back_up(name: str) -> None:
             path = root / name
-            if name not in backups and path.is_file():
+            # A file an earlier operation here created has nothing to go back to: undoing removes it.
+            if name not in backups and path.is_file() and path not in created_files:
                 copy = Path(scratch) / str(len(backups))
                 shutil.copy2(path, copy)
                 backups[name] = copy

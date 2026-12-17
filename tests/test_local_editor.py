@@ -216,6 +216,28 @@ class LocalEditorTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("no longer parses", prompts[1])
 
+    def test_a_server_unavailable_several_times_running_stops_the_night(self):
+        down = NightShiftError("Inference endpoint returned HTTP 502.", "inference")
+        first, _ = self.scripted(down)
+        second, _ = self.scripted(down)
+        self.assertFalse(first.ok)
+        self.assertFalse(second.ok)
+        with self.assertRaises(NightShiftError):
+            self.scripted(down)
+        self.editor.unavailable = 0
+
+    def test_an_applied_edit_re_indented_since_is_not_applied_again(self):
+        (self.root / "calc.py").write_text("def add(a, b):\n\tx = a\n\ty = b\n\tz = 0\n\treturn a - b\n")
+        insert = {"path": "calc.py", "search": "def add(a, b):", "replace": "def add(a, b):\n    w = 1"}
+        self.editor.applied = set()
+        self.scripted({"summary": "x", "edits": [insert]})
+        from nightshift.indentation import repair
+        text = (self.root / "calc.py").read_text()
+        (self.root / "calc.py").write_text(repair("def add(a, b):\n\tx = a\n\ty = b\n\tz = 0\n", text)[0])
+        self.scripted({"summary": "y", "edits": [insert]})
+        self.editor.applied = None
+        self.assertEqual((self.root / "calc.py").read_text().count("w = 1"), 1)
+
     def test_no_edits_is_no_change_with_the_model_s_reason(self):
         result, _ = self.run_with(reply({"summary": "Already adds.", "edits": []}))
         self.assertTrue(result.ok)

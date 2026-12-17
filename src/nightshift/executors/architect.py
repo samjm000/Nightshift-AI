@@ -476,6 +476,12 @@ class EditRounds:
         return sorted(name for name in {*self.misses, *self.broken_files} if name in self.plan.files)
 
 
+def unindented(text: str) -> str:
+    """The text with each line's indentation dropped: an applied edit's lines may since have been
+    re-indented (by the loose match, or the tab repair)."""
+    return "\n".join(line.strip() for line in text.splitlines())
+
+
 def parses(text: str) -> bool:
     import ast
     try:
@@ -526,7 +532,7 @@ def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str
                 done.append(edit)
             continue
         found = texts[name].count(search)
-        if (name, search, new) in already and new in texts[name]:
+        if (name, search, new) in already and unindented(new) in unindented(texts[name]):
             # Sent again on a retry after it already applied this attempt: applying it twice would
             # duplicate it (an insertion keeps its search text, so it would still be found).
             continue

@@ -219,6 +219,24 @@ class FileOperations(unittest.TestCase):
         self.assertFalse((self.root / "lib" / "a.py").exists())
         self.assertFalse((self.root / "lib").exists())
 
+    def test_undoing_operations_removes_files_they_created_even_after_moving_them(self):
+        from unittest.mock import patch
+        from nightshift.file_operations import apply_operations
+        real = __import__("shutil").copyfile
+
+        def flaky(source, target, **options):
+            if str(target).endswith("boom.py"):
+                raise OSError("disk full")
+            return real(source, target, **options)
+        with patch("nightshift.file_operations.shutil.copyfile", side_effect=flaky):
+            touched, problems = apply_operations(self.root, [
+                {"action": "copy", "from": "pkg/a.py", "to": "new/b.py"},
+                {"action": "move", "from": "new/b.py", "to": "c.py"},
+                {"action": "copy", "from": "pkg/a.py", "to": "boom.py"}], self.files, lambda name: True)
+        self.assertIn("undone", problems[0])
+        self.assertFalse((self.root / "new").exists())
+        self.assertFalse((self.root / "c.py").exists())
+
     def test_a_bad_operation_does_nothing(self):
         from nightshift.file_operations import apply_operations
         touched, problems = apply_operations(self.root, [

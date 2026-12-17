@@ -66,7 +66,22 @@ class LocalEditor(AiderExecutor):
         self.checked = True
 
     def ask(self, prompt: str, deadline: float | None = None) -> tuple[str, int, int]:
-        """The model's reply text and the tokens sent and received, within the attempt's time."""
+        """The model's reply text and the tokens sent and received, within the attempt's time. A
+        server that answers 'unavailable' several requests running is down: that stops the night."""
+        try:
+            answer = self.request(prompt, deadline)
+        except NightShiftError as error:
+            if code := re.search(r"returned http (50[234])\b", str(error).lower()):
+                self.unavailable = getattr(self, "unavailable", 0) + 1
+                if self.unavailable >= UNAVAILABLE_IN_ROW:
+                    raise NightShiftError(f"The local model's server answered {self.unavailable} requests in a "
+                                          f"row with 'unavailable' ({code.group(1)}), so it is down.",
+                                          "inference") from error
+            raise
+        self.unavailable = 0
+        return answer
+
+    def request(self, prompt: str, deadline: float | None = None) -> tuple[str, int, int]:
         api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
         timeout = self.runner.remaining(self.settings.timeout_seconds)
@@ -163,6 +178,10 @@ class LocalEditor(AiderExecutor):
 # (a model still loading, all slots busy, a gateway timing out): the next attempt may well succeed.
 # Others (a missing model, a refused key) would fail every attempt, so they stop the night.
 PER_REQUEST_CODES = {400, 413, 422, 500, 502, 503, 504}
+
+
+# Server-unavailable answers in a row after which the server is taken to be down, not busy.
+UNAVAILABLE_IN_ROW = 3
 
 
 def attempt_failure(error: NightShiftError) -> bool:
