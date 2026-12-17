@@ -335,18 +335,73 @@ def close_replace(text: str, search: str, new: str) -> str | None:
     return loose_replace(text, exact, new, wanted)
 
 
-NOT_APPLIED = "The edits that matched were applied; these weren't:\n"
+NOT_APPLIED = "The edits that worked were applied; these need another go:\n"
 # How many times an editor whose edits didn't all apply is shown the files as they now are and asked
 # for the missing ones, within the same attempt, before the attempt is judged as it stands.
 EDIT_RETRIES = 2
 
 
 def retry_prompt(problems: list[str]) -> str:
-    """Asks again for edits that didn't apply, as a tool would that says at once a patch didn't fit."""
-    return ("Some of your edits didn't apply; the rest are already in the files.\n" + "\n".join(problems)
+    """Asks again for edits that didn't apply or left a file that doesn't parse, as a tool would that
+    says at once a patch didn't fit."""
+    return ("Some of your edits need another go; the rest are already in the files.\n" + "\n".join(problems)
             + "\n\nSend only the edits still needed, each search text copied exactly from the files as "
               "they are now (below), with enough lines to appear exactly once. Don't repeat edits already "
               "applied.")
+
+
+def file_texts(worktree: Path, names) -> dict[str, str | None]:
+    """The files as they are now (None for one that doesn't exist), to tell later which an edit broke."""
+    found = {}
+    for name in names:
+        path = safe_path(worktree, name)
+        try:
+            found[name] = path.read_text(encoding="utf-8") if path.is_file() else None
+        except (OSError, UnicodeError):
+            found[name] = None
+    return found
+
+
+def syntax_problems(worktree: Path, before: dict[str, str | None], failed: set[str]) -> list[str]:
+    """Python files the edits left unparseable, where they parsed before (or are new): caught here in
+    a second, rather than by the whole test suite, so the writer can fix them within the attempt.
+    A file that didn't parse before isn't blamed on the edits."""
+    import ast
+    problems = []
+    for name, original in before.items():
+        if not name.endswith(".py"):
+            continue
+        path = safe_path(worktree, name)
+        try:
+            text = path.read_text(encoding="utf-8") if path.is_file() else None
+        except (OSError, UnicodeError):
+            continue
+        if text is None or text == original:
+            continue
+        if original is not None:
+            try:
+                ast.parse(original, name)
+            except (SyntaxError, ValueError):
+                continue
+        try:
+            ast.parse(text, name)
+        except SyntaxError as error:
+            lines = text.splitlines()
+            where = error.lineno or 0
+            shown = "\n".join(f"{number:>5}: {lines[number - 1]}"
+                              for number in range(max(1, where - 3), min(len(lines), where + 2) + 1))
+            failed.add(name)
+            problems.append(f"{name} no longer parses: {type(error).__name__}: {error.msg} (line {where}). "
+                            f"Lines around it now:\n{shown}")
+        except ValueError as error:
+            failed.add(name)
+            problems.append(f"{name} no longer parses: {error}")
+    return problems
+
+
+def problem_report(problems: list[str]) -> str:
+    """The stderr of an editor whose edits still had problems after its retries."""
+    return NOT_APPLIED + "\n".join(problems)
 
 
 def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str] | None = None,
@@ -436,7 +491,9 @@ class StructuredEditor(Executor):
             return Result(argv, 1, "", "The model returned no edits.", False, seconds)
         skipped: list[str] = []
         failed: set[str] = set()
+        before = file_texts(worktree, plan.files)
         problems = apply_edits(edits, plan, worktree, skipped, failed)
+        problems += syntax_problems(worktree, before, failed)
         retries = 0
         while problems and retries < EDIT_RETRIES:
             # Like a tool that says at once a patch didn't fit: the same session sees the files as
@@ -462,11 +519,12 @@ class StructuredEditor(Executor):
                 break
             failed = set()
             problems = apply_edits(edits, plan, worktree, skipped, failed)
+            problems += syntax_problems(worktree, before, failed)
         seconds = time.monotonic() - started
         if session is not None:
             remember_files(session, plan, worktree)
         if problems:
-            return Result(argv, 1, "", NOT_APPLIED + "\n".join(problems), False, seconds)
+            return Result(argv, 1, "", problem_report(problems), False, seconds)
         note = ("\n" + "\n".join(skipped)) if skipped else ""
         return Result(argv, 0, str(answer.get("summary", "")) + note, "", False, seconds)
 

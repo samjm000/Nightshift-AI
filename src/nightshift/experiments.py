@@ -26,6 +26,7 @@ from .git_manager import Git
 from .launching import worker_command
 from .metrics import offload
 from .process import Runner
+from .reporting import check_runs
 from .test_runner import validate
 from .tokens import add as add_tokens
 
@@ -491,7 +492,7 @@ def _duration_breakdown(attempts: list[dict], calls: list[dict], wall: float | N
     planning = sum(call.get("seconds", 0) or 0 for call in calls)
     writing = sum(local_time(attempt) for attempt in architect)
     checks = sum(test.get("duration_seconds", 0) or 0 for attempt in attempts
-                 for test in attempt.get("tests", []))
+                 for test in check_runs(attempt))
     known = local_kept + local_wasted + planning + writing + checks
     other = max(0.0, wall - known) if wall is not None else None
     return {"local_kept_seconds": round(local_kept, 3), "local_wasted_seconds": round(local_wasted, 3),

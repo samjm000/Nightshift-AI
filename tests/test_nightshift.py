@@ -1194,7 +1194,7 @@ class Workspace(unittest.TestCase):
 
             def implement(self, plan, worktree):
                 Wrong.calls += 1
-                if Wrong.calls == 1:
+                if Wrong.calls <= 2:  # The attempt and its own repair pass both leave it wrong.
                     (worktree / "nightshift-demo.txt").write_text("Not yet\nclose\n", encoding="utf-8")
                     return Result(["mock"], 0, "Wrote it", "", False, 0)
                 return super().implement(plan, worktree)
@@ -1274,6 +1274,60 @@ class Workspace(unittest.TestCase):
         files = git(Path(task.repository), "ls-tree", "-r", "--name-only", task.commit_sha).split()
         self.assertIn("archive/README.md", files)
         self.assertNotIn("README.md", files)
+
+    def test_a_local_writer_fixes_its_own_failed_checks_before_the_architect_plans_again(self):
+        class FixesItself(MockExecutor):
+            plans = []
+
+            def implement(self, plan, worktree):
+                FixesItself.plans.append(plan.instructions)
+                text = "Demo task\n" if len(FixesItself.plans) == 2 else "Not yet\n"
+                (worktree / plan.files[0]).write_text(text, encoding="utf-8")
+                return Result(["mock"], 0, "Wrote it\nTokens: 100 sent, 10 received.", "", False, 2.0)
+
+        self.add()
+        task = self.run_one(executor=FixesItself())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        attempts = task.report["attempts"]
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["outcome"], "passed")
+        self.assertIn("the checks then failed", FixesItself.plans[1])
+        self.assertIn("AssertionError", FixesItself.plans[1])
+        # The pass's time and tokens are the attempt's; the replaced checks still count.
+        self.assertEqual(attempts[0]["executor"]["duration_seconds"], 4.0)
+        self.assertEqual(attempts[0]["tokens"], {"sent": 200, "received": 20})
+        self.assertEqual(len(attempts[0]["repair"]["tests"]), 1)
+        from nightshift.reporting import check_runs
+        self.assertEqual(len(check_runs(attempts[0])), 2)
+
+    def test_a_local_repair_that_still_fails_is_one_failed_attempt(self):
+        class NeverRight(MockExecutor):
+            calls = 0
+
+            def implement(self, plan, worktree):
+                NeverRight.calls += 1
+                (worktree / plan.files[0]).write_text(f"Wrong {NeverRight.calls}\n", encoding="utf-8")
+                return Result(["mock"], 0, "Wrote it", "", False, 1.0)
+
+        self.add()
+        task = self.run_one(executor=NeverRight())
+        attempts = task.report["attempts"]
+        self.assertEqual(attempts[0]["outcome"], "failed")
+        self.assertIn("repair", attempts[0])
+        self.assertEqual(NeverRight.calls, 2 * len([a for a in attempts if a.get("by") == "local"]))
+
+    def test_a_repair_pass_that_changes_nothing_reruns_no_checks(self):
+        class SameAgain(MockExecutor):
+            def implement(self, plan, worktree):
+                (worktree / plan.files[0]).write_text("Not yet\n", encoding="utf-8")
+                return Result(["mock"], 0, "Wrote it", "", False, 1.0)
+
+        self.add()
+        task = self.run_one(executor=SameAgain())
+        first = task.report["attempts"][0]
+        from nightshift.reporting import check_runs
+        self.assertEqual(first["repair"]["tests"], [])
+        self.assertEqual(len(check_runs(first)), 1)
 
     def test_files_past_the_reading_allowance_are_marked_to_ask_again(self):
         from nightshift import supervisor

@@ -7,7 +7,7 @@ model. Badges follow mechanically from these numbers.
 from dataclasses import replace
 from datetime import datetime
 
-from .reporting import task_tokens
+from .reporting import check_runs, task_tokens
 from .tasks import Task
 
 # Attempts that ended without passing: tests failed, or the model edited nothing.
@@ -99,7 +99,7 @@ def offload(tasks: list[Task], start: str | None = None, end: str | None = None)
             "local_wasted": round(sum(run_time(a) for a in local if a.get("outcome") not in KEPT), 1),
             "architect_planning": round(sum(call.get("seconds", 0) for call in calls), 1),
             "architect_writing": round(sum(run_time(a) for a in attempts if a.get("by", "local") != "local"), 1),
-            "checks": round(sum(test.get("duration_seconds", 0) for a in attempts for test in a.get("tests", [])), 1),
+            "checks": round(sum(test.get("duration_seconds", 0) for a in attempts for test in check_runs(a)), 1),
         },
         "attempts": {"local": len(local), "architect": len(attempts) - len(local)},
     }
@@ -147,7 +147,7 @@ def shift_metrics(tasks: list[Task], started: str, finished: str, *, stopped: st
     attempts = [attempt for task in tasks for attempt in task.report.get("attempts", [])]
     local = [attempt for attempt in attempts if attempt.get("by", "local") == "local"]
     takeovers = [attempt for attempt in attempts if attempt.get("by", "local") != "local"]
-    tests = [test for attempt in attempts for test in attempt.get("tests", [])]
+    tests = [test for attempt in attempts for test in check_runs(attempt)]
     calls = [call for task in tasks for call in task.report.get("architect_calls", [])]
     handovers = [event for task in tasks for event in task.report.get("handovers", [])]
     commits = [commit for task in tasks for commit in task.report.get("commits", [])]

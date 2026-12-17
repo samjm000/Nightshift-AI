@@ -342,13 +342,18 @@ def task_tokens(task: Task) -> dict | None:
     return {"sent": sent, "received": received, "per_second": received / seconds}
 
 
+def check_runs(attempt: dict) -> list[dict]:
+    """Every run of the checks an attempt made: the last, and any a local repair pass replaced."""
+    return [*(attempt.get("repair") or {}).get("tests", []), *attempt.get("tests", [])]
+
+
 def task_timing(task: Task) -> dict[str, float]:
     """Split a task's active time into executor, validation, and architect (the remainder)."""
     attempts = task.report.get("attempts", [])
     # Time the architect spent writing a takeover change counts as architect time, not local model time.
     executor = sum((attempt.get("executor") or {}).get("duration_seconds", 0) for attempt in attempts
                    if attempt.get("by", "local") == "local")
-    validation = sum(test.get("duration_seconds", 0) for attempt in attempts for test in attempt.get("tests", []))
+    validation = sum(test.get("duration_seconds", 0) for attempt in attempts for test in check_runs(attempt))
     total = task.report.get("elapsed_seconds", 0)
     return {"total": total, "executor": executor, "validation": validation,
             "architect": max(0.0, total - executor - validation)}

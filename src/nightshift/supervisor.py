@@ -44,6 +44,12 @@ MAX_RESPLIT_DEPTH = 2
 # Text an architect may read in full: one file, and all the files of one round.
 READ_FILE_LIMIT = 80_000
 READ_BUDGET = 240_000
+# Passes a local writer gets, within the same attempt, at fixing what made the checks fail, shown
+# their errors, before the architect is asked to plan again: each new plan and review costs the
+# architect far more than another pass costs the local model.
+LOCAL_REPAIRS = 1
+REPAIR_NOTE = ("Your change above was applied, but the checks then failed. Fix the files so the checks "
+               "pass, keeping to the instructions above. The errors:\n")
 NOT_SENT = "(not sent:"
 
 
@@ -559,6 +565,58 @@ class Supervisor:
                 before = self.git.untracked(root)
                 tests = validate(self.runner, root, self.config.validation.commands, self.config.validation.timeout_seconds)
                 self.git.remove_new(root, before)
+                attempt["tests"] = [asdict(test) for test in tests]
+                task = self.update(task, report=redact(report))
+                self.git.guard(task, root)
+                if self.stage_step(root, scope, accepted_tree, accepted_paths) != tree:
+                    raise NightShiftError("Validation changed the proposed files.", "permission")
+                passed = all(test.ok for test in tests)
+            repairable = not takeover and not attempt.get("no_writer") and result.ok and changed and not passed
+            for _ in range(LOCAL_REPAIRS if repairable else 0):
+                # The local writer sees the errors and fixes its own change: no architect round trip.
+                errors = [line for test in tests if not test.ok
+                          for line in error_lines(test.stdout + "\n" + test.stderr)]
+                # No recognisable error lines: the end of the failing check's output says what happened.
+                errors = errors or [(test.stdout + "\n" + test.stderr).strip()[-1800:]
+                                    for test in tests if not test.ok]
+                repair_plan = replace(writer_plan, instructions=writer_plan.instructions.rstrip() + "\n\n"
+                                      + REPAIR_NOTE + "\n".join(errors))
+                before_edit = self.plan_originals(root, plan, accepted_tree)
+                fix = self.executor.implement(repair_plan, root)
+                if repaired := indentation.repair_files(root, before_edit):
+                    attempt.setdefault("indentation_repaired", {}).update(repaired)
+                if stray := sorted(self.git.changed_paths(root) - scope - accepted_paths):
+                    for name in stray:
+                        self.git.restore(root, accepted_tree, name)
+                    attempt["outside_plan"] = sorted({*attempt.get("outside_plan", []), *stray})
+                # One attempt, one record: the pass's time and tokens add to the attempt's. The checks
+                # a re-run replaces move to the repair record (below), so their time still counts once.
+                attempt["repair"] = {"executor": asdict(fix), "tests": []}
+                merged = attempt["executor"]
+                merged["duration_seconds"] = (merged.get("duration_seconds") or 0) + fix.duration_seconds
+                merged["timed_out"] = bool(merged.get("timed_out")) or fix.timed_out
+                if any(executor_tokens(fix.stdout)):
+                    sent, received = executor_tokens(fix.stdout)
+                    tokens = attempt.setdefault("tokens", {"sent": 0, "received": 0})
+                    tokens.update(sent=tokens["sent"] + sent, received=tokens["received"] + received)
+                task = self.update(task, report=redact(report))
+                self.git.guard(task, root)
+                tried, tree = tree, self.stage_step(root, scope, accepted_tree, accepted_paths)
+                changed = tree != untouched
+                if fix.ok and tree == tried:
+                    break  # The pass changed nothing: the checks already ran on these files.
+                if not fix.ok or not changed:
+                    # The pass's own problems (edits that didn't apply, a timeout) are the attempt's.
+                    attempt["executor"].update(returncode=fix.returncode,
+                                               stderr=(fix.stderr or merged.get("stderr", "")))
+                    result = Result(result.argv, fix.returncode, result.stdout, fix.stderr, fix.timed_out,
+                                    merged["duration_seconds"])
+                    break
+                before = self.git.untracked(root)
+                tests = validate(self.runner, root, self.config.validation.commands,
+                                 self.config.validation.timeout_seconds)
+                self.git.remove_new(root, before)
+                attempt["repair"]["tests"] = attempt.get("tests", [])
                 attempt["tests"] = [asdict(test) for test in tests]
                 task = self.update(task, report=redact(report))
                 self.git.guard(task, root)

@@ -78,10 +78,38 @@ class LocalEditorTests(unittest.TestCase):
             result = self.editor.implement(self.plan, self.root)
         self.assertTrue(result.ok, result.stderr)
         self.assertEqual(len(prompts), 2)
-        self.assertIn("didn't apply", prompts[1])
+        self.assertIn("need another go", prompts[1])
         self.assertIn("=== calc.py ===", prompts[1])
         self.assertIn("a + b", (self.root / "calc.py").read_text())
         self.assertEqual(executor_tokens(result.stdout), (500, 70))
+
+    def test_an_edit_that_breaks_python_is_sent_back_before_the_tests(self):
+        replies = [reply({"summary": "x", "edits": [
+                        {"path": "calc.py", "search": "    return a - b", "replace": "return a + b"}]}),
+                   reply({"summary": "y", "edits": [
+                        {"path": "calc.py", "search": "return a + b", "replace": "    return a + b"}]})]
+        prompts = []
+
+        def fake(url, api_key, timeout, payload=None):
+            prompts.append(payload["messages"][1]["content"])
+            return replies[len(prompts) - 1]
+        with patch("nightshift.executors.local.request_json", side_effect=fake):
+            result = self.editor.implement(self.plan, self.root)
+        self.assertTrue(result.ok, result.stderr)
+        self.assertIn("calc.py no longer parses: IndentationError", prompts[1])
+        self.assertIn("    2: return a + b", prompts[1])
+        self.assertEqual((self.root / "calc.py").read_text(), "def add(a, b):\n    return a + b\n")
+
+    def test_python_that_stays_broken_fails_the_attempt_and_a_file_broken_before_isnt_blamed(self):
+        self.plan = Plan("fix", "Make add add.", ["calc.py", "old.py"])
+        (self.root / "old.py").write_text("def broken(:\n")
+        result, sent = self.run_with(reply({"summary": "x", "edits": [
+            {"path": "calc.py", "search": "    return a - b", "replace": "return a + b"},
+            {"path": "old.py", "search": "def broken(:", "replace": "def broken(:  # still"}]}))
+        self.assertFalse(result.ok)
+        self.assertEqual(len(sent), 3)
+        self.assertIn("calc.py no longer parses", result.stderr)
+        self.assertNotIn("old.py no longer parses", result.stderr)
 
     def test_no_edits_is_no_change_with_the_model_s_reason(self):
         result, _ = self.run_with(reply({"summary": "Already adds.", "edits": []}))
