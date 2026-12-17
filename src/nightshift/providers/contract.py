@@ -132,7 +132,11 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
         "For a passed outcome, review the supplied results: return completed when the task is done or, "
         "on a checklist step, when that step's own description is met, even though later steps remain "
         "(each is planned on its own afterwards, so never plan a later step's work here); when it is only partly done or not right, return implement with a plan for what's left, "
-        "keeping the passed change; return blocked only for a reason a guess can't fix. "
+        "keeping the passed change; return blocked only for a reason a guess can't fix. A review sees "
+        "the change, the checks and the files you read with read_files, not the whole repository: "
+        "what that can't confirm is not a reason to block; judge from what you have and list what you "
+        "couldn't confirm in assumptions. blocked_once in a review's feedback means your last review "
+        "blocked: unless the reason is one a guess can't fix, review again and return completed or implement. "
         "Never instruct the executor to run commands, access secrets, or edit outside those paths.\n"
         + json.dumps(data)
     )

@@ -865,6 +865,13 @@ class Supervisor:
             **({"step_progress": self.step_progress(task)} if can_resplit else {}),
         }, can_resplit=can_resplit)
         task, review = self.ask_architect(task, request)
+        if review.status == "blocked":
+            # As with a plan, once more for a best judgement: a review that can't confirm everything
+            # (it sees the change and the files it reads, not the whole repository) shouldn't end a
+            # task whose change passed its checks.
+            task = self.record_assumptions(task, review)
+            task, review = self.ask_architect(task, replace(request, feedback={
+                **request.feedback, "blocked_once": review.summary}))
         task = self.record_assumptions(task, review)
         report = task.report
         resized = can_resplit and review.status == "implement" and self.resize_steps(review)

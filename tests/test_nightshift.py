@@ -1636,6 +1636,23 @@ class Workspace(unittest.TestCase):
         self.assertEqual(assumption_lines(task), ["- Step 5: Charge on every 2nd attack.",
                                                   "- Step 2 of the brief is optional."])
 
+    def test_a_review_that_blocks_is_asked_once_more_for_its_judgement(self):
+        seen = []
+
+        class UnsureReviewer(MockArchitect):
+            def decide(self, request):
+                if request.feedback.get("outcome") == "passed":
+                    seen.append(request.feedback.get("blocked_once"))
+                    if len(seen) == 1:
+                        return Decision("blocked", "I can't audit the whole repository from here.")
+                    return Decision("completed", "Done.", assumptions=["No repository-wide audit was run."])
+                return super().decide(request)
+
+        self.add()
+        task = self.run_one(architect=UnsureReviewer())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(seen, [None, "I can't audit the whole repository from here."])
+
     def test_a_task_that_cant_be_guessed_is_still_blocked(self):
         class NeedsSecret(MockArchitect):
             def decide(self, request):
