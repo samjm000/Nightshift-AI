@@ -97,46 +97,66 @@ def apply_operations(root: Path, operations: list[dict], list_files: Callable[[s
     if problems:
         return set(), problems
     touched = set()
-    # What every file the operations touch holds now, so a failure part-way can put it all back.
-    saved: dict[str, bytes | None] = {}
-    for action, source, target in work:
-        for name in (source, target):
-            if name and name not in saved:
-                path = root / name
-                saved[name] = path.read_bytes() if path.is_file() else None
-    try:
-        for action, source, target in work:
-            origin = root / source
-            if action == "copy" and target in done and (root / target).is_file():
-                # Copied by an earlier attempt on the step, whose edits to the copy stand: a plan that
-                # repeats the copy keeps them rather than copying over them.
-                continue
-            if action in {"copy", "move"}:
-                destination = root / target
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(origin, destination)
-                touched.add(target)
-            if action in {"move", "delete"}:
-                origin.unlink()
-                touched.add(source)
-                # Folders left empty go too, as they would in Git, and so do folders left holding only
-                # Python's caches: one left behind would still import, as an empty namespace package.
-                parent = origin.parent
-                while parent != root and parent.is_dir() and only_caches(parent):
-                    shutil.rmtree(parent)
-                    parent = parent.parent
-    except OSError as error:
-        for name, data in saved.items():
+    # A journal of what's been done, with a backup of each file before it's overwritten or removed,
+    # so a failure part-way can put everything back as it was (modes included).
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="nightshift-ops-") as scratch:
+        backups: dict[str, Path] = {}
+        created_files: list[Path] = []
+        created_folders: list[Path] = []
+
+        def back_up(name: str) -> None:
             path = root / name
-            try:
-                if data is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(data)
-            except OSError:
-                pass
-        return set(), [f"The file operations stopped part-way and were undone: {error}"]
+            if name not in backups and path.is_file():
+                copy = Path(scratch) / str(len(backups))
+                shutil.copy2(path, copy)
+                backups[name] = copy
+
+        try:
+            for action, source, target in work:
+                origin = root / source
+                if action == "copy" and target in done and (root / target).is_file():
+                    # Copied by an earlier attempt on the step, whose edits to the copy stand: a plan that
+                    # repeats the copy keeps them rather than copying over them.
+                    continue
+                if action in {"copy", "move"}:
+                    destination = root / target
+                    missing = [folder for folder in destination.parents
+                               if not folder.exists() and root in folder.parents]
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    created_folders += reversed(missing)
+                    if destination.is_file():
+                        back_up(target)
+                    elif target not in backups:
+                        created_files.append(destination)
+                    # copy2 keeps the file's mode (an executable stays one), as git mv would.
+                    shutil.copy2(origin, destination)
+                    touched.add(target)
+                if action in {"move", "delete"}:
+                    back_up(source)
+                    origin.unlink()
+                    touched.add(source)
+                    # Folders left empty go too, as they would in Git, and so do folders left holding
+                    # only Python's caches: one left behind would still import, as an empty namespace package.
+                    parent = origin.parent
+                    while parent != root and parent.is_dir() and only_caches(parent):
+                        shutil.rmtree(parent)
+                        parent = parent.parent
+        except OSError as error:
+            for path in created_files:
+                path.unlink(missing_ok=True)
+            for name, copy in backups.items():
+                try:
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(copy, root / name)
+                except OSError:
+                    pass
+            for folder in reversed(created_folders):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
+            return set(), [f"The file operations stopped part-way and were undone: {error}"]
     return touched, []
 
 

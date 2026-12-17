@@ -203,11 +203,11 @@ class FileOperations(unittest.TestCase):
         real = __import__("shutil").copyfile
         calls = []
 
-        def flaky(source, target):
+        def flaky(source, target, **options):
             calls.append(target)
-            if len(calls) == 2:
+            if str(target).endswith("lib/b.py"):
                 raise OSError("disk full")
-            return real(source, target)
+            return real(source, target, **options)
         with patch("nightshift.file_operations.shutil.copyfile", side_effect=flaky):
             touched, problems = apply_operations(self.root, [
                 {"action": "move", "from": "pkg/a.py", "to": "lib/a.py"},
@@ -217,6 +217,7 @@ class FileOperations(unittest.TestCase):
         self.assertEqual((self.root / "pkg" / "a.py").read_text(), before)
         self.assertEqual((self.root / "pkg" / "b.py").read_text(), "bee\n")
         self.assertFalse((self.root / "lib" / "a.py").exists())
+        self.assertFalse((self.root / "lib").exists())
 
     def test_a_bad_operation_does_nothing(self):
         from nightshift.file_operations import apply_operations

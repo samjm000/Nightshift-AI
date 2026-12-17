@@ -200,6 +200,22 @@ class LocalEditorTests(unittest.TestCase):
             {"path": "calc.py", "search": "\treturn a - b", "replace": "\tc = 1\n    return a + b"}]})
         self.assertTrue(result.ok, result.stderr)
 
+    def test_a_repair_pass_that_resends_the_first_pass_s_edits_does_not_apply_them_twice(self):
+        insert = {"path": "calc.py", "search": "def add(a, b):", "replace": "def add(a, b):\n    a = a"}
+        self.editor.applied = set()
+        first, _ = self.scripted({"summary": "x", "edits": [insert]})
+        again, _ = self.scripted({"summary": "y", "edits": [insert]})
+        self.editor.applied = None
+        self.assertTrue(again.ok, again.stderr)
+        self.assertEqual((self.root / "calc.py").read_text().count("a = a"), 1)
+
+    def test_a_real_indentation_error_in_a_tab_file_is_still_sent_back(self):
+        (self.root / "calc.py").write_text("def add(a, b):\n\tx = a\n\ty = b\n\tz = 0\n\treturn a - b\n")
+        result, prompts = self.scripted({"summary": "x", "edits": [
+            {"path": "calc.py", "search": "\treturn a - b", "replace": "\tif a:\n\treturn a - b"}]})
+        self.assertFalse(result.ok)
+        self.assertIn("no longer parses", prompts[1])
+
     def test_no_edits_is_no_change_with_the_model_s_reason(self):
         result, _ = self.run_with(reply({"summary": "Already adds.", "edits": []}))
         self.assertTrue(result.ok)

@@ -115,7 +115,7 @@ def build_prompt(request: ArchitectRequest, *, images_shown: bool = False) -> st
         "changed file again to keep and fix its edits; a file left out of the plan is put back as it was "
         "before the step. Files copied, moved or deleted by file_operations stay so. When the checks "
         "fail, the local writer first gets one pass at fixing its own change from their errors; "
-        "repair_pass in feedback says how that went, and the checks shown are from after it. "
+        "repair_pass in feedback says how that went and whether the checks shown are from before or after it. "
         "A failed check's errors lists the lines from anywhere in its output that say what went wrong; "
         "its stdout and stderr are only the end of the output. An "
         "outcome of no_changes means the executor edited nothing; its reply says why, often that the files "

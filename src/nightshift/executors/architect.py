@@ -376,7 +376,7 @@ def syntax_problems(worktree: Path, before: dict[str, str | None], failed: dict[
     a second, rather than by the whole test suite, so the writer can fix them within the attempt.
     A file that didn't parse before isn't blamed on the edits."""
     import ast
-    from ..indentation import style
+    from ..indentation import repair, style
     problems = []
     for name, original in before.items():
         if not name.endswith(".py"):
@@ -396,8 +396,8 @@ def syntax_problems(worktree: Path, before: dict[str, str | None], failed: dict[
         try:
             ast.parse(text, name)
         except (TabError, IndentationError) as error:
-            if original is not None and style(original) == "tabs":
-                # Spaces in a tab-indented file: NightShift's indentation repair fixes these after the edit.
+            if original is not None and style(original) == "tabs" and parses(repair(original, text)[0]):
+                # Spaces in a tab-indented file that NightShift's indentation repair fixes after the edit.
                 continue
             problems.append(syntax_report(name, text, error))
             failed.setdefault(name, []).append(problems[-1])
@@ -420,13 +420,14 @@ class EditRounds:
     applied doesn't count), and a file the edits broke stays owed until it parses, so an edit the
     model leaves out of its retry isn't forgotten. A retry is shown the edits that missed."""
 
-    def __init__(self, plan: Plan, worktree: Path):
+    def __init__(self, plan: Plan, worktree: Path, applied: set[tuple[str, str, str]] | None = None):
         self.plan, self.worktree = plan, worktree
         self.before = file_texts(worktree, plan.files)
         self.misses: dict[str, list[tuple[str, dict]]] = {}
         self.broken: list[str] = []
         self.outside: list[str] = []
-        self.applied: set[tuple[str, str, str]] = set()
+        # Edits applied so far in the attempt; shared with a repair pass, which may send them again.
+        self.applied: set[tuple[str, str, str]] = set() if applied is None else applied
         self.skipped: list[str] = []
         self.broken_files: set[str] = set()
 
@@ -436,7 +437,7 @@ class EditRounds:
         done: list[dict] = []
         problems = apply_edits(edits, self.plan, self.worktree, self.skipped, failed, missed,
                                already=self.applied, done=done)
-        self.applied |= {(edit.get("path", ""), edit.get("search", ""), edit.get("replace", "")) for edit in done}
+        self.applied.update((edit.get("path", ""), edit.get("search", ""), edit.get("replace", "")) for edit in done)
         # Every edit named a file outside the plan: nothing applied, and the model should hear why.
         self.outside = [item for item in problems if not any(item in found for found in failed.values())]
         for edit in done:
@@ -473,6 +474,15 @@ class EditRounds:
     @property
     def files(self) -> list[str]:
         return sorted(name for name in {*self.misses, *self.broken_files} if name in self.plan.files)
+
+
+def parses(text: str) -> bool:
+    import ast
+    try:
+        ast.parse(text)
+    except (SyntaxError, ValueError):
+        return False
+    return True
 
 
 def syntax_report(name: str, text: str, error: SyntaxError) -> str:

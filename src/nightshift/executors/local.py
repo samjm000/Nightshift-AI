@@ -128,7 +128,7 @@ class LocalEditor(AiderExecutor):
         summary = str(answer.get("summary", "")).strip()
         if not edits:
             return Result(argv, 0, (summary or "The local model made no edits.") + tokens, "", False, seconds)
-        rounds = EditRounds(plan, worktree)
+        rounds = EditRounds(plan, worktree, getattr(self, "applied", None))
         rounds.apply(edits)
         timed_out = False
         for _ in range(EDIT_RETRIES if rounds.problems else 0):
@@ -159,10 +159,10 @@ class LocalEditor(AiderExecutor):
         return Result(argv, 0, summary + note + tokens, "", False, seconds)
 
 
-# HTTP errors about one request (too long for the context, out of memory on it): the next attempt,
-# with a different plan, may well succeed. Others (a missing model, a proxy whose server is down)
-# would fail every attempt, so they stop the night.
-PER_REQUEST_CODES = {400, 413, 422, 500}
+# HTTP errors about one request (too long for the context, out of memory on it) or a passing state
+# (a model still loading, all slots busy, a gateway timing out): the next attempt may well succeed.
+# Others (a missing model, a refused key) would fail every attempt, so they stop the night.
+PER_REQUEST_CODES = {400, 413, 422, 500, 502, 503, 504}
 
 
 def attempt_failure(error: NightShiftError) -> bool:

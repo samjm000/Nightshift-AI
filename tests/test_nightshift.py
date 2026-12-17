@@ -1323,6 +1323,7 @@ class Workspace(unittest.TestCase):
             def implement(self, plan, worktree):
                 BadPass.calls += 1
                 if BadPass.calls % 2 == 0:
+                    (worktree / plan.files[0]).write_text("half a fix\n", encoding="utf-8")
                     return Result(["mock"], 1, "", "The edits that worked were applied; these need another go:\nx",
                                   False, 1.0)
                 (worktree / plan.files[0]).write_text("Not yet\n", encoding="utf-8")
@@ -1343,6 +1344,9 @@ class Workspace(unittest.TestCase):
         self.assertFalse(first["executor"]["timed_out"])
         self.assertEqual(first["executor"]["duration_seconds"], 2.0)
         self.assertTrue(any(item and "need another go" in item for item in seen))
+        # The pass's half-done edit was undone: what stands is what the checks ran on.
+        self.assertTrue(first["repair"]["undone"])
+        self.assertEqual(first["standing"], ["nightshift-demo.txt (+1 -0)"])
 
     def test_a_repair_pass_that_changes_nothing_reruns_no_checks(self):
         class SameAgain(MockExecutor):

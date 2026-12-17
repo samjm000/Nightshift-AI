@@ -547,6 +547,7 @@ class Supervisor:
                 before_edit = self.plan_originals(root, plan, accepted_tree)
                 # One time limit for the local attempt, its editor's retries and repair pass included.
                 self.executor.deadline = monotonic() + self.config.executor.timeout_seconds
+                self.executor.applied = set()
                 result = self.executor.implement(writer_plan, root)
                 # Small models write spaces into tab-indented files, which then don't parse.
                 if repaired := indentation.repair_files(root, before_edit):
@@ -615,8 +616,16 @@ class Supervisor:
                 if fix.ok and tree == tried:
                     break  # The pass changed nothing: the checks already ran on these files.
                 if not fix.ok or not changed:
-                    # The attempt stays what it was (its change failed the checks); what went wrong with
-                    # the pass is kept with the pass, and the next plan hears it.
+                    # The attempt stays what it was (its change failed the checks): the pass's partial
+                    # edits are undone, so the files are the ones the checks ran on, and what went wrong
+                    # with the pass is kept with it for the next plan.
+                    for name in self.git.run(root, "diff", "--name-only", "--no-renames", "-z",
+                                             tried, tree).split("\0"):
+                        if name:
+                            self.git.restore(root, tried, name)
+                    tree = self.stage_step(root, scope, accepted_tree, accepted_paths)
+                    changed = tree != untouched
+                    attempt["repair"]["undone"] = True
                     break
                 before = self.git.untracked(root)
                 tests = validate(self.runner, root, self.config.validation.commands,
@@ -629,7 +638,7 @@ class Supervisor:
                 if self.stage_step(root, scope, accepted_tree, accepted_paths) != tree:
                     raise NightShiftError("Validation changed the proposed files.", "permission")
                 passed = all(test.ok for test in tests)
-            self.executor.deadline = None
+            self.executor.deadline = self.executor.applied = None
             attempt["outcome"] = "passed" if passed else "failed" if changed or not result.ok else "no_changes"
             attempt["finished_at"] = timestamp()
             if not passed and changed:
@@ -1381,7 +1390,14 @@ class Supervisor:
         repair = (attempt.get("repair") or {}).get("executor") or {}
         if repair:
             # The writer's own pass at the failed checks, and how it went.
-            feedback["repair_pass"] = ("it fixed nothing the checks could confirm" if repair.get("returncode") == 0
-                                       else (repair.get("stderr") or "it failed")[-1500:])
+            if attempt.get("outcome") == "passed":
+                feedback["repair_pass"] = "it fixed the failing checks; the checks shown are from after it"
+            elif attempt["repair"].get("undone"):
+                feedback["repair_pass"] = ("it failed and its edits were undone; the checks shown are from "
+                                           "before it: " + (repair.get("stderr") or "")[-1500:])
+            elif attempt["repair"].get("tests"):
+                feedback["repair_pass"] = "it changed the files, but the checks shown, from after it, still fail"
+            else:
+                feedback["repair_pass"] = "it changed nothing; the checks shown are from before it"
         return feedback
 
