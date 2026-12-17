@@ -504,7 +504,7 @@ class Supervisor:
             if plan.operations:
                 touched, problems = apply_operations(root, plan.operations,
                                                      lambda folder: self.git.files_under(root, folder), shareable,
-                                                     done=operated)
+                                                     done=operated & self.git.changed_paths(root))
                 if problems:
                     operations_failed = Result(["nightshift", "file operations"], 1, "",
                                                "No file operations were carried out:\n" + "\n".join(problems),
@@ -589,6 +589,9 @@ class Supervisor:
                 repair_plan = replace(writer_plan, instructions=writer_plan.instructions.rstrip() + "\n\n"
                                       + REPAIR_NOTE + "\n".join(errors))
                 before_edit = self.plan_originals(root, plan, accepted_tree)
+                # The checks' time isn't the writer's: the pass gets it back on the attempt's clock.
+                if getattr(self.executor, "deadline", None):
+                    self.executor.deadline += sum(test.duration_seconds for test in tests)
                 fix = self.executor.implement(repair_plan, root)
                 if repaired := indentation.repair_files(root, before_edit):
                     attempt.setdefault("indentation_repaired", {}).update(repaired)
@@ -601,7 +604,6 @@ class Supervisor:
                 attempt["repair"] = {"executor": asdict(fix), "tests": []}
                 merged = attempt["executor"]
                 merged["duration_seconds"] = (merged.get("duration_seconds") or 0) + fix.duration_seconds
-                merged["timed_out"] = bool(merged.get("timed_out")) or fix.timed_out
                 if any(executor_tokens(fix.stdout)):
                     sent, received = executor_tokens(fix.stdout)
                     tokens = attempt.setdefault("tokens", {"sent": 0, "received": 0})
@@ -613,11 +615,8 @@ class Supervisor:
                 if fix.ok and tree == tried:
                     break  # The pass changed nothing: the checks already ran on these files.
                 if not fix.ok or not changed:
-                    # The pass's own problems (edits that didn't apply, a timeout) are the attempt's.
-                    attempt["executor"].update(returncode=fix.returncode,
-                                               stderr=(fix.stderr or merged.get("stderr", "")))
-                    result = Result(result.argv, fix.returncode, result.stdout, fix.stderr, fix.timed_out,
-                                    merged["duration_seconds"])
+                    # The attempt stays what it was (its change failed the checks); what went wrong with
+                    # the pass is kept with the pass, and the next plan hears it.
                     break
                 before = self.git.untracked(root)
                 tests = validate(self.runner, root, self.config.validation.commands,
@@ -637,7 +636,9 @@ class Supervisor:
                 # What the failed attempt leaves in place for the next plan to build on.
                 attempt["standing"] = self.standing_changes(root, untouched, tree)
                 # And what it wrote itself, file by file, credited to its writer if the step keeps it.
-                attempt["own_lines"] = self.lines_by_file(root, self.line_base(report, attempt, accepted_tree), tree)
+                attempt["own_base"] = self.line_base(report, attempt, accepted_tree)
+                attempt["end_tree"] = tree
+                attempt["own_lines"] = self.lines_by_file(root, attempt["own_base"], tree)
             if passed:
                 attempt["validated_tree"] = tree
             task = self.update(task, report=redact(report))
@@ -842,7 +843,7 @@ class Supervisor:
         if self.stage_step(root, scope, accepted_tree, accepted_paths) != tree:
             raise NightShiftError("Validated files changed before review.", "permission")
         attempt["lines"] = self.lines_changed(root, report, attempt, accepted_tree, tree)
-        self.credit_standing(report, attempt)
+        self.credit_standing(report, attempt, root, tree)
         report["diff_stat"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat")
         report["patch"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", output_limit=32_000)
         patch = (self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv",
@@ -942,11 +943,11 @@ class Supervisor:
                 changes.append(f"{parts[2]} (+{parts[0]} -{parts[1]})")
         return changes[:limit] + ([f"... and {len(changes) - limit} more"] if len(changes) > limit else [])
 
-    @staticmethod
-    def credit_standing(report: dict, attempt: dict) -> None:
+    def credit_standing(self, report: dict, attempt: dict, root: Path | None = None, final: str | None = None) -> None:
         """Credit the edits failed attempts left standing, which the attempt that passed built on, to
         whoever wrote them: the attempts since the step's last kept work, for files no later attempt
-        dropped (a file left out of a plan is put back, so its edits don't stand)."""
+        dropped (a file left out of a plan is put back, so its edits don't stand), and only the lines
+        that are still so in the passed files (a later attempt may have rewritten them)."""
         same = [item for item in report["attempts"]
                 if item.get("step") == attempt.get("step") and item.get("run", 0) == attempt.get("run", 0)]
         since = []
@@ -961,10 +962,44 @@ class Supervisor:
             stood = set(earlier["own_lines"])
             for item in later:
                 stood &= {*(item.get("scope") or item["plan"]["files"]), *item.get("operation_paths", [])}
-            if stood:
-                earlier["lines"] = {"added": sum(earlier["own_lines"][name][0] for name in stood),
-                                    "removed": sum(earlier["own_lines"][name][1] for name in stood)}
+            if not stood:
+                continue
+            if root is not None and final and earlier.get("own_base") and earlier.get("end_tree"):
+                lines = self.surviving_lines(root, earlier["own_base"], earlier["end_tree"], final, stood)
+            else:
+                lines = {"added": sum(earlier["own_lines"][name][0] for name in stood),
+                         "removed": sum(earlier["own_lines"][name][1] for name in stood)}
+            if lines["added"] or lines["removed"]:
+                earlier["lines"] = lines
                 earlier["standing_kept"] = True
+
+    def surviving_lines(self, root: Path, base: str, end: str, final: str, names: set[str]) -> dict:
+        """Of the lines an attempt added and removed (base to end), those still added or still gone
+        in the final files."""
+        from collections import Counter
+        added = removed = 0
+        for name in sorted(names):
+            try:
+                diff = self.git.run(root, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv",
+                                    base, end, "--", f":(literal){name}")
+            except NightShiftError:
+                continue
+            try:
+                text = self.git.run(root, "show", f"{final}:{name}")
+            except NightShiftError:
+                text = ""
+            have, still = Counter(text.splitlines()), Counter(text.splitlines())
+            for line in diff.splitlines():
+                if line.startswith("+") and not line.startswith("+++"):
+                    if have[line[1:]] > 0:
+                        have[line[1:]] -= 1
+                        added += 1
+                elif line.startswith("-") and not line.startswith("---"):
+                    if still[line[1:]] > 0:
+                        still[line[1:]] -= 1
+                    else:
+                        removed += 1
+        return {"added": added, "removed": removed}
 
     def lines_by_file(self, root: Path, base: str, tree: str) -> dict[str, list[int]]:
         try:
@@ -1343,5 +1378,10 @@ class Supervisor:
             feedback["reverted_outside_plan"] = attempt["outside_plan"]
         if attempt.get("standing"):
             feedback["standing_changes"] = attempt["standing"]
+        repair = (attempt.get("repair") or {}).get("executor") or {}
+        if repair:
+            # The writer's own pass at the failed checks, and how it went.
+            feedback["repair_pass"] = ("it fixed nothing the checks could confirm" if repair.get("returncode") == 0
+                                       else (repair.get("stderr") or "it failed")[-1500:])
         return feedback
 

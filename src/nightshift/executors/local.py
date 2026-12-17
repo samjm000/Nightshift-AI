@@ -5,6 +5,7 @@ when a block doesn't match (the architect hears why and plans again), and edits 
 whitespace still apply."""
 import json
 import os
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -158,12 +159,20 @@ class LocalEditor(AiderExecutor):
         return Result(argv, 0, summary + note + tokens, "", False, seconds)
 
 
+# HTTP errors about one request (too long for the context, out of memory on it): the next attempt,
+# with a different plan, may well succeed. Others (a missing model, a proxy whose server is down)
+# would fail every attempt, so they stop the night.
+PER_REQUEST_CODES = {400, 413, 422, 500}
+
+
 def attempt_failure(error: NightShiftError) -> bool:
     """A local-model error that fails only this attempt: the attempt's time ran out, or the server
     refused this one request (a prompt past the loaded context, an out-of-memory 500). A server
     that's down, refuses the key or has no such model stops the night, as no attempt can succeed."""
     message = str(error).lower()
-    return "timed out" in message or (error.kind == "inference" and "returned http" in message)
+    code = re.search(r"returned http (\d+)", message)
+    return "timed out" in message or (error.kind == "inference" and code is not None
+                                      and int(code.group(1)) in PER_REQUEST_CODES)
 
 
 def failure_text(error: NightShiftError) -> str:

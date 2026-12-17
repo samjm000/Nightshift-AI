@@ -173,9 +173,13 @@ class AiderExecutor(Executor):
         size = 0
         for name in plan.files:
             path = safe_path(worktree, name)
-            if not path.is_file():
-                # A file the plan's own copy or move creates arrives with its source's size.
-                path = safe_path(worktree, operation_source(plan, name) or name)
+            if not path.is_file() and (source := operation_source(plan, name)):
+                # A file the plan's own copy or move creates arrives with its source's size. A bad
+                # source path is left for the operations to report to the architect.
+                try:
+                    path = safe_path(worktree, source)
+                except NightShiftError:
+                    continue
             if path.is_file():
                 size += path.stat().st_size
         if size + len(plan.instructions) <= limit:

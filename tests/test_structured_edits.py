@@ -195,6 +195,29 @@ class FileOperations(unittest.TestCase):
         plan = Plan("s", "i", ["lib/a.py"], [{"action": "copy", "from": "pkg", "to": "lib"}])
         self.assertEqual(operation_source(plan, "lib/a.py"), "pkg/a.py")
 
+    def test_operations_that_fail_part_way_are_undone(self):
+        from unittest.mock import patch
+        from nightshift.file_operations import apply_operations
+        (self.root / "pkg" / "b.py").write_text("bee\n")
+        before = (self.root / "pkg" / "a.py").read_text()
+        real = __import__("shutil").copyfile
+        calls = []
+
+        def flaky(source, target):
+            calls.append(target)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            return real(source, target)
+        with patch("nightshift.file_operations.shutil.copyfile", side_effect=flaky):
+            touched, problems = apply_operations(self.root, [
+                {"action": "move", "from": "pkg/a.py", "to": "lib/a.py"},
+                {"action": "move", "from": "pkg/b.py", "to": "lib/b.py"}], self.files, lambda name: True)
+        self.assertEqual(touched, set())
+        self.assertIn("undone", problems[0])
+        self.assertEqual((self.root / "pkg" / "a.py").read_text(), before)
+        self.assertEqual((self.root / "pkg" / "b.py").read_text(), "bee\n")
+        self.assertFalse((self.root / "lib" / "a.py").exists())
+
     def test_a_bad_operation_does_nothing(self):
         from nightshift.file_operations import apply_operations
         touched, problems = apply_operations(self.root, [

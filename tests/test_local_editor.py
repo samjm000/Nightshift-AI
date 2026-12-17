@@ -170,6 +170,36 @@ class LocalEditorTests(unittest.TestCase):
         self.assertEqual(prompts, [])
         self.editor.deadline = None
 
+    def test_re_sending_an_applied_edit_does_not_settle_a_missed_one(self):
+        good = {"path": "calc.py", "search": "def add(a, b):", "replace": "def add(a, b):  # adds"}
+        miss = {"path": "calc.py", "search": "nope", "replace": "z"}
+        result, prompts = self.scripted({"summary": "x", "edits": [good, miss]}, {"summary": "y", "edits": [good]})
+        self.assertFalse(result.ok)
+        self.assertIn("Edit 2 to calc.py", result.stderr)
+        self.assertEqual((self.root / "calc.py").read_text().count("# adds"), 1)
+
+    def test_an_edit_whose_replacement_is_already_in_the_file_is_not_silently_dropped(self):
+        (self.root / "calc.py").write_text("def add(a, b):\n    return a - b\n\ndef keep():\n    return a + b\n")
+        result, _ = self.scripted({"summary": "x", "edits": [
+            {"path": "calc.py", "search": "nowhere", "replace": "    return a + b"}]})
+        self.assertFalse(result.ok)
+
+    def test_misses_in_two_files_keep_their_own_problems(self):
+        (self.root / "two.py").write_text("x = 1\n")
+        self.plan = Plan("fix", "Change both.", ["calc.py", "two.py"])
+        result, prompts = self.scripted({"summary": "x", "edits": [
+            {"path": "calc.py", "search": "nope-a", "replace": "a"},
+            {"path": "two.py", "search": "nope-b", "replace": "b"},
+            {"path": "calc.py", "search": "nope-c", "replace": "c"}]})
+        self.assertIn('"search": "nope-b"', prompts[1])
+        self.assertIn("Edit 2 to two.py", result.stderr)
+
+    def test_spaces_in_a_tab_indented_file_are_left_to_the_indentation_repair(self):
+        (self.root / "calc.py").write_text("def add(a, b):\n\tx = a\n\ty = b\n\tz = 0\n\treturn a - b\n")
+        result, _ = self.scripted({"summary": "x", "edits": [
+            {"path": "calc.py", "search": "\treturn a - b", "replace": "\tc = 1\n    return a + b"}]})
+        self.assertTrue(result.ok, result.stderr)
+
     def test_no_edits_is_no_change_with_the_model_s_reason(self):
         result, _ = self.run_with(reply({"summary": "Already adds.", "edits": []}))
         self.assertTrue(result.ok)

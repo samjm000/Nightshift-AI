@@ -97,6 +97,13 @@ def apply_operations(root: Path, operations: list[dict], list_files: Callable[[s
     if problems:
         return set(), problems
     touched = set()
+    # What every file the operations touch holds now, so a failure part-way can put it all back.
+    saved: dict[str, bytes | None] = {}
+    for action, source, target in work:
+        for name in (source, target):
+            if name and name not in saved:
+                path = root / name
+                saved[name] = path.read_bytes() if path.is_file() else None
     try:
         for action, source, target in work:
             origin = root / source
@@ -119,8 +126,17 @@ def apply_operations(root: Path, operations: list[dict], list_files: Callable[[s
                     shutil.rmtree(parent)
                     parent = parent.parent
     except OSError as error:
-        # The files done so far are outside the plan's scope, so the attempt undoes them.
-        return set(), [f"The file operations stopped part-way: {error}"]
+        for name, data in saved.items():
+            path = root / name
+            try:
+                if data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+            except OSError:
+                pass
+        return set(), [f"The file operations stopped part-way and were undone: {error}"]
     return touched, []
 
 

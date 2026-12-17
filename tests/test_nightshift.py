@@ -1316,6 +1316,34 @@ class Workspace(unittest.TestCase):
         self.assertIn("repair", attempts[0])
         self.assertEqual(NeverRight.calls, 2 * len([a for a in attempts if a.get("by") == "local"]))
 
+    def test_a_repair_pass_that_fails_leaves_the_attempt_s_own_result(self):
+        class BadPass(MockExecutor):
+            calls = 0
+
+            def implement(self, plan, worktree):
+                BadPass.calls += 1
+                if BadPass.calls % 2 == 0:
+                    return Result(["mock"], 1, "", "The edits that worked were applied; these need another go:\nx",
+                                  False, 1.0)
+                (worktree / plan.files[0]).write_text("Not yet\n", encoding="utf-8")
+                return Result(["mock"], 0, "Wrote it", "", False, 1.0)
+
+        seen = []
+
+        class Listening(MockArchitect):
+            def decide(self, request):
+                seen.append(request.feedback.get("repair_pass"))
+                return super().decide(request)
+
+        self.add()
+        task = self.run_one(architect=Listening(), executor=BadPass())
+        first = task.report["attempts"][0]
+        self.assertEqual(first["outcome"], "failed")
+        self.assertEqual(first["executor"]["returncode"], 0)
+        self.assertFalse(first["executor"]["timed_out"])
+        self.assertEqual(first["executor"]["duration_seconds"], 2.0)
+        self.assertTrue(any(item and "need another go" in item for item in seen))
+
     def test_a_repair_pass_that_changes_nothing_reruns_no_checks(self):
         class SameAgain(MockExecutor):
             def implement(self, plan, worktree):
@@ -1338,7 +1366,7 @@ class Workspace(unittest.TestCase):
             {"step": 1, "outcome": "passed", "by": "architect:codex", "plan": {"files": ["a.py"]}},
         ]
         report = {"attempts": attempts}
-        Supervisor.credit_standing(report, attempts[-1])
+        Supervisor.credit_standing(Supervisor.__new__(Supervisor), report, attempts[-1])
         # b.py was dropped by a later plan, so it was put back: its lines didn't stand.
         self.assertEqual(attempts[0]["lines"], {"added": 40, "removed": 2})
         self.assertEqual(attempts[1]["lines"], {"added": 3, "removed": 1})
@@ -1362,9 +1390,25 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
         first, last = task.report["attempts"][0], task.report["attempts"][-1]
         self.assertEqual(first["outcome"], "failed")
-        self.assertEqual(first["lines"], {"added": 4, "removed": 0})
+        # None of the failed attempt's four lines survived, so it is credited with none of them.
+        self.assertNotIn("standing_kept", first)
         # The passing attempt replaced the four standing lines with one: that's all it wrote.
         self.assertEqual(last["lines"], {"added": 1, "removed": 4})
+
+    def test_only_lines_that_survive_are_credited_to_a_failed_attempt(self):
+        supervisor = Supervisor(self.db, self.config, self.home)
+        target = self.repo / "survive.txt"
+
+        def tree(text):
+            target.write_text(text)
+            git(self.repo, "add", "survive.txt")
+            return git(self.repo, "write-tree")
+        base, end = tree("keep\nold\n"), tree("keep\nnew one\nnew two\n")
+        final = tree("keep\nnew one\nrewritten\n")
+        git(self.repo, "reset", "-q")
+        target.unlink()
+        self.assertEqual(supervisor.surviving_lines(self.repo, base, end, final, {"survive.txt"}),
+                         {"added": 1, "removed": 1})
 
     def test_files_past_the_reading_allowance_are_marked_to_ask_again(self):
         from nightshift import supervisor

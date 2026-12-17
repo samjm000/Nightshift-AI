@@ -103,7 +103,16 @@ def with_files(prompt: str, plan: Plan, worktree: Path,
     parts, budget = [], MAX_INLINE
     shown, room = [], MAX_REFERENCES
     for name in referenced_files(plan, worktree) if references else []:
-        text = safe_path(worktree, name).read_text(encoding="utf-8", errors="replace")
+        path = safe_path(worktree, name)
+        try:
+            if path.stat().st_size > room:
+                continue
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if b"\0" in data[:1024]:
+            continue  # Binary: nothing an editor can read.
+        text = data.decode("utf-8", errors="replace")
         if len(text) > room:
             continue
         room -= len(text)
@@ -367,6 +376,7 @@ def syntax_problems(worktree: Path, before: dict[str, str | None], failed: dict[
     a second, rather than by the whole test suite, so the writer can fix them within the attempt.
     A file that didn't parse before isn't blamed on the edits."""
     import ast
+    from ..indentation import style
     problems = []
     for name, original in before.items():
         if not name.endswith(".py"):
@@ -385,15 +395,15 @@ def syntax_problems(worktree: Path, before: dict[str, str | None], failed: dict[
                 continue
         try:
             ast.parse(text, name)
+        except (TabError, IndentationError) as error:
+            if original is not None and style(original) == "tabs":
+                # Spaces in a tab-indented file: NightShift's indentation repair fixes these after the edit.
+                continue
+            problems.append(syntax_report(name, text, error))
+            failed.setdefault(name, []).append(problems[-1])
         except SyntaxError as error:
-            lines = text.splitlines()
-            where = error.lineno or 0
-            shown = "\n".join(f"{number:>5}: {lines[number - 1]}"
-                              for number in range(max(1, where - 3), min(len(lines), where + 2) + 1))
-            problem = (f"{name} no longer parses: {type(error).__name__}: {error.msg} (line {where}). "
-                       f"Lines around it now:\n{shown}")
-            problems.append(problem)
-            failed.setdefault(name, []).append(problem)
+            problems.append(syntax_report(name, text, error))
+            failed.setdefault(name, []).append(problems[-1])
         except ValueError as error:
             problem = f"{name} no longer parses: {error}"
             problems.append(problem)
@@ -405,35 +415,51 @@ OUTSIDE = "(files outside the plan)"
 
 
 class EditRounds:
-    """What an editor's rounds of edits still owe, across its in-attempt retries. A file's problems
-    clear only when a later round edits that file without new ones, so an edit the model leaves out
-    of its retry isn't forgotten, and a retry is shown the edits that missed."""
+    """What an editor's rounds of edits still owe, across its in-attempt retries. Each missed edit
+    stays owed until a later round applies a new edit to its file (an edit re-sent after it already
+    applied doesn't count), and a file the edits broke stays owed until it parses, so an edit the
+    model leaves out of its retry isn't forgotten. A retry is shown the edits that missed."""
 
     def __init__(self, plan: Plan, worktree: Path):
         self.plan, self.worktree = plan, worktree
         self.before = file_texts(worktree, plan.files)
-        self.outstanding: dict[str, list[str]] = {}
-        self.missed: list[dict] = []
+        self.misses: dict[str, list[tuple[str, dict]]] = {}
+        self.broken: list[str] = []
+        self.outside: list[str] = []
+        self.applied: set[tuple[str, str, str]] = set()
         self.skipped: list[str] = []
+        self.broken_files: set[str] = set()
 
     def apply(self, edits: list[dict]) -> None:
         failed: dict[str, list[str]] = {}
         missed: list[dict] = []
-        problems = apply_edits(edits, self.plan, self.worktree, self.skipped, failed, missed)
-        syntax_problems(self.worktree, self.before, failed)
+        done: list[dict] = []
+        problems = apply_edits(edits, self.plan, self.worktree, self.skipped, failed, missed,
+                               already=self.applied, done=done)
+        self.applied |= {(edit.get("path", ""), edit.get("search", ""), edit.get("replace", "")) for edit in done}
         # Every edit named a file outside the plan: nothing applied, and the model should hear why.
-        self.outstanding.pop(OUTSIDE, None)
-        if outside := [item for item in problems if not any(item in found for found in failed.values())]:
-            failed[OUTSIDE] = outside
-        for name in {edit.get("path") for edit in edits} - failed.keys():
-            self.outstanding.pop(name, None)
-        for name, found in failed.items():
-            self.outstanding[name] = found
-        self.missed = [edit for edit in missed if edit.get("path") in self.outstanding]
+        self.outside = [item for item in problems if not any(item in found for found in failed.values())]
+        for edit in done:
+            # A new edit applied to the file: it settles the oldest edit still owed there.
+            if owed := self.misses.get(edit.get("path", "")):
+                owed.pop(0)
+        # problems lists the misses in edit order, as missed does.
+        for edit, problem in zip(missed, [item for item in problems if item not in self.outside]):
+            self.misses.setdefault(edit.get("path", ""), []).append((problem, edit))
+        self.misses = {name: owed for name, owed in self.misses.items() if owed}
+        broken: dict[str, list[str]] = {}
+        syntax_problems(self.worktree, self.before, broken)
+        self.broken = [item for name in sorted(broken) for item in broken[name]]
+        self.broken_files = set(broken)
 
     @property
     def problems(self) -> list[str]:
-        return [item for name in sorted(self.outstanding) for item in self.outstanding[name]]
+        return ([problem for name in sorted(self.misses) for problem, _ in self.misses[name]]
+                + self.broken + self.outside)
+
+    @property
+    def missed(self) -> list[dict]:
+        return [edit for name in sorted(self.misses) for _, edit in self.misses[name]]
 
     def retry(self, instructions: str | None = None) -> str:
         """The retry request: the task when the model has no memory of it, what still needs doing,
@@ -446,7 +472,16 @@ class EditRounds:
 
     @property
     def files(self) -> list[str]:
-        return sorted(name for name in self.outstanding if name in self.plan.files)
+        return sorted(name for name in {*self.misses, *self.broken_files} if name in self.plan.files)
+
+
+def syntax_report(name: str, text: str, error: SyntaxError) -> str:
+    lines = text.splitlines()
+    where = error.lineno or 0
+    shown = "\n".join(f"{number:>5}: {lines[number - 1]}"
+                      for number in range(max(1, where - 3), min(len(lines), where + 2) + 1))
+    return (f"{name} no longer parses: {type(error).__name__}: {error.msg} (line {where}). "
+            f"Lines around it now:\n{shown}")
 
 
 def problem_report(problems: list[str]) -> str:
@@ -455,7 +490,8 @@ def problem_report(problems: list[str]) -> str:
 
 
 def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str] | None = None,
-                failed: dict[str, list[str]] | None = None, missed: list[dict] | None = None) -> list[str]:
+                failed: dict[str, list[str]] | None = None, missed: list[dict] | None = None,
+                already: set[tuple[str, str, str]] = frozenset(), done: list[dict] | None = None) -> list[str]:
     """Apply search-and-replace edits to the plan's files. Returns the edits that couldn't be applied;
     the rest are written, so a plan with one stale search text loses that edit, not all of them, and
     the next plan builds on what was done. Edits to files outside the plan are left out (the caller
@@ -476,21 +512,26 @@ def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str
         if not search:
             texts[name] = new
             applied.add(name)
+            if done is not None:
+                done.append(edit)
             continue
         found = texts[name].count(search)
-        if (new.strip() and new != search and new in texts[name]
-                and ((found == 0 and new not in search) or (found == 1 and search in new))):
-            # Sent again on a retry after it already applied: applying it twice would duplicate it.
-            # (An insertion keeps its search text, which is then found only inside what it inserted.)
+        if (name, search, new) in already and new in texts[name]:
+            # Sent again on a retry after it already applied this attempt: applying it twice would
+            # duplicate it (an insertion keeps its search text, so it would still be found).
             continue
         if found == 1:
             texts[name] = texts[name].replace(search, new, 1)
             applied.add(name)
+            if done is not None:
+                done.append(edit)
             continue
         if found == 0 and ((loose := loose_replace(texts[name], search, new)) is not None
                            or (loose := close_replace(texts[name], search, new)) is not None):
             texts[name] = loose
             applied.add(name)
+            if done is not None:
+                done.append(edit)
             continue
         problem = (f"Edit {number} to {name}: the search text appears {found} times, not once"
                    + (" (copy more surrounding lines to make it unique)." if found else
