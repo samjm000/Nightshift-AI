@@ -54,7 +54,9 @@ def utilisation(tasks: list[Task]) -> dict:
     is_local = lambda attempt: attempt.get("by", "local") == "local"
     kept = [attempt for attempt in attempts if attempt.get("outcome") in KEPT]
     size = lambda attempt: (attempt.get("lines") or {}).get("added", 0) + (attempt.get("lines") or {}).get("removed", 0)
-    measured = [attempt for attempt in kept if attempt.get("lines") is not None]
+    # Failed attempts whose edits stood in a step that was accepted count for their writer too.
+    measured = [attempt for attempt in attempts if (attempt.get("outcome") in KEPT or attempt.get("standing_kept"))
+                and attempt.get("lines") is not None]
     local_lines = sum(size(attempt) for attempt in measured if is_local(attempt))
     all_lines = sum(size(attempt) for attempt in measured)
     done = [unit for task in tasks for unit in units(task) if unit["done"] and unit["attempts"]]

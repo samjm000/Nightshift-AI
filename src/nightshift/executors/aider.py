@@ -173,6 +173,9 @@ class AiderExecutor(Executor):
         size = 0
         for name in plan.files:
             path = safe_path(worktree, name)
+            if not path.is_file():
+                # A file the plan's own copy or move creates arrives with its source's size.
+                path = safe_path(worktree, operation_source(plan, name) or name)
             if path.is_file():
                 size += path.stat().st_size
         if size + len(plan.instructions) <= limit:
@@ -225,3 +228,16 @@ class AiderExecutor(Executor):
                 error.result = result
                 raise error
         return result
+
+
+def operation_source(plan: Plan, name: str) -> str | None:
+    """The file a plan's copy or move puts at `name`, if one does (a file, or a file in a folder)."""
+    for operation in reversed(plan.operations):
+        if operation.get("action") not in {"copy", "move"}:
+            continue
+        source, target = operation.get("from", "").strip("/"), operation.get("to", "").strip("/")
+        if name == target:
+            return source
+        if target and name.startswith(target + "/"):
+            return source + name[len(target):]
+    return None

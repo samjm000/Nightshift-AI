@@ -111,6 +111,65 @@ class LocalEditorTests(unittest.TestCase):
         self.assertIn("calc.py no longer parses", result.stderr)
         self.assertNotIn("old.py no longer parses", result.stderr)
 
+    def scripted(self, *answers):
+        prompts = []
+
+        def fake(url, api_key, timeout, payload=None):
+            prompts.append(payload["messages"][1]["content"])
+            answer = answers[min(len(prompts), len(answers)) - 1]
+            if isinstance(answer, Exception):
+                raise answer
+            return reply(answer)
+        with patch("nightshift.executors.local.request_json", side_effect=fake):
+            return self.editor.implement(self.plan, self.root), prompts
+
+    def test_a_retry_carries_the_task_and_the_edits_that_missed(self):
+        miss = {"path": "calc.py", "search": "return a * b", "replace": "return a + b"}
+        result, prompts = self.scripted({"summary": "x", "edits": [miss]}, {"summary": "y", "edits": [
+            {"path": "calc.py", "search": "    return a - b", "replace": "    return a + b"}]})
+        self.assertTrue(result.ok, result.stderr)
+        self.assertIn("Make add add.", prompts[1])
+        self.assertIn('"search": "return a * b"', prompts[1])
+
+    def test_an_edit_left_out_of_the_retry_is_still_owed(self):
+        (self.root / "two.py").write_text("x = 1\n")
+        self.plan = Plan("fix", "Change both.", ["calc.py", "two.py"])
+        result, prompts = self.scripted(
+            {"summary": "x", "edits": [{"path": "calc.py", "search": "nope", "replace": "a"},
+                                       {"path": "two.py", "search": "nope", "replace": "b"}]},
+            {"summary": "y", "edits": [{"path": "calc.py", "search": "    return a - b",
+                                        "replace": "    return a + b"}]})
+        self.assertFalse(result.ok)
+        self.assertIn("to two.py", result.stderr)
+        self.assertNotIn("to calc.py", result.stderr)
+
+    def test_an_edit_sent_again_after_it_applied_is_not_applied_twice(self):
+        (self.root / "calc.py").write_text("def add(a, b):\n    total = a + b\n    return total\n")
+        self.plan = Plan("fix", "x", ["calc.py"])
+        insert = {"path": "calc.py", "search": "    total = a + b\n",
+                  "replace": "    total = a + b\n    total += 0\n"}
+        result, prompts = self.scripted(
+            {"summary": "x", "edits": [insert, {"path": "calc.py", "search": "nope", "replace": "z"}]},
+            {"summary": "y", "edits": [insert]})
+        self.assertEqual((self.root / "calc.py").read_text().count("total += 0"), 1)
+
+    def test_a_server_that_refuses_one_request_fails_the_attempt_not_the_night(self):
+        result, _ = self.scripted(NightShiftError("Inference endpoint returned HTTP 400.", "inference"))
+        self.assertFalse(result.ok)
+        self.assertIn("refused this request", result.stderr)
+        with self.assertRaises(NightShiftError):
+            self.scripted(NightShiftError("Inference endpoint unavailable or invalid: Connection refused",
+                                          "inference"))
+
+    def test_retries_share_the_attempt_s_time(self):
+        import time
+        self.editor.deadline = time.monotonic() - 1
+        result, prompts = self.scripted({"summary": "x", "edits": []})
+        self.assertFalse(result.ok)
+        self.assertTrue(result.timed_out)
+        self.assertEqual(prompts, [])
+        self.editor.deadline = None
+
     def test_no_edits_is_no_change_with_the_model_s_reason(self):
         result, _ = self.run_with(reply({"summary": "Already adds.", "edits": []}))
         self.assertTrue(result.ok)

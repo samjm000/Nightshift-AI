@@ -175,6 +175,26 @@ class FileOperations(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertFalse((self.root / "pkg").exists())
 
+    def test_an_operation_onto_itself_is_a_problem_not_a_crash(self):
+        from nightshift.file_operations import apply_operations
+        touched, problems = apply_operations(self.root, [{"action": "move", "from": "pkg/a.py", "to": "pkg/a.py"}],
+                                             self.files, lambda name: True)
+        self.assertEqual(touched, set())
+        self.assertIn("the same path", problems[0])
+
+    def test_a_repeated_copy_keeps_the_edits_made_to_the_copy(self):
+        from nightshift.file_operations import apply_operations
+        (self.root / "copy.py").write_text("edited\n")
+        touched, problems = apply_operations(self.root, [{"action": "copy", "from": "pkg/a.py", "to": "copy.py"}],
+                                             self.files, lambda name: True, done={"copy.py"})
+        self.assertEqual(problems, [])
+        self.assertEqual((self.root / "copy.py").read_text(), "edited\n")
+
+    def test_a_plan_s_size_counts_files_its_operations_create(self):
+        from nightshift.executors.aider import operation_source
+        plan = Plan("s", "i", ["lib/a.py"], [{"action": "copy", "from": "pkg", "to": "lib"}])
+        self.assertEqual(operation_source(plan, "lib/a.py"), "pkg/a.py")
+
     def test_a_bad_operation_does_nothing(self):
         from nightshift.file_operations import apply_operations
         touched, problems = apply_operations(self.root, [

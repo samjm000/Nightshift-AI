@@ -515,7 +515,8 @@ def _local_speed(attempts: list[dict]) -> dict:
 
 
 def _accepted_lines(attempts: list[dict]) -> tuple[int | None, int | None]:
-    kept = [attempt for attempt in attempts if attempt.get("outcome") in {"passed", "incomplete"}
+    kept = [attempt for attempt in attempts if (attempt.get("outcome") in {"passed", "incomplete"}
+                                                or attempt.get("standing_kept"))
             and attempt.get("lines") is not None]
     if not kept:
         return None, None
@@ -529,7 +530,8 @@ def _operation_lines(attempts: list[dict]) -> int:
     """Lines NightShift's own file operations (copies, moves, deletions) changed in kept work:
     credited to neither the local model nor the architect."""
     return sum((attempt["operation_lines"].get("added", 0) or 0) + (attempt["operation_lines"].get("removed", 0) or 0)
-               for attempt in attempts if attempt.get("outcome") in {"passed", "incomplete"}
+               for attempt in attempts if (attempt.get("outcome") in {"passed", "incomplete"}
+                                           or attempt.get("standing_kept"))
                and attempt.get("operation_lines"))
 
 

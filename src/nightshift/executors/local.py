@@ -15,8 +15,7 @@ from ..inference.lmstudio import request_json, server_root
 from ..process import Result
 from ..providers.base import Plan
 from .aider import AiderExecutor, tab_indented
-from .architect import (EDIT_RETRIES, EDIT_SCHEMA, apply_edits, file_texts, problem_report, retry_prompt,
-                        syntax_problems, with_files)
+from .architect import EDIT_RETRIES, EDIT_SCHEMA, EditRounds, problem_report, with_files
 
 SYSTEM = (
     "You are a careful code editor. You change files exactly as the instructions say, and nothing else. "
@@ -65,11 +64,15 @@ class LocalEditor(AiderExecutor):
     def check(self, worktree: Path):
         self.checked = True
 
-    def ask(self, prompt: str) -> tuple[str, int, int]:
-        """The model's reply text and the tokens sent and received."""
+    def ask(self, prompt: str, deadline: float | None = None) -> tuple[str, int, int]:
+        """The model's reply text and the tokens sent and received, within the attempt's time."""
         api_key = os.environ.get("NIGHTSHIFT_INFERENCE_API_KEY")
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
         timeout = self.runner.remaining(self.settings.timeout_seconds)
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise NightShiftError("The local model's attempt timed out.", "inference")
         if self.settings.server == "ollama":
             # Ollama's OpenAI route ignores the context size and cuts long prompts at its small default.
             options = {"num_ctx": self.settings.context_window or 16_384}
@@ -104,14 +107,14 @@ class LocalEditor(AiderExecutor):
         self.check_model()
         argv = ["nightshift", "local edit", self.settings.model]
         started = time.monotonic()
+        # One time limit for the attempt, retries included; a repair pass in the same attempt shares it.
+        deadline = getattr(self, "deadline", None) or started + self.settings.timeout_seconds
         try:
-            text, sent, received = self.ask(edit_prompt(plan, worktree))
+            text, sent, received = self.ask(edit_prompt(plan, worktree), deadline)
         except NightShiftError as error:
-            # A reply that took longer than the attempt's time is the attempt's failure; a server
-            # that's down or refusing stops the night, as no attempt can succeed.
-            if "timed out" not in str(error).lower():
+            if not attempt_failure(error):
                 raise
-            return Result(argv, 1, "", "The local model didn't answer within the attempt's time.", True,
+            return Result(argv, 1, "", failure_text(error), "timed out" in str(error).lower(),
                           time.monotonic() - started)
         seconds = time.monotonic() - started
         # In Aider's words, so the night's token and speed figures read it as before.
@@ -124,37 +127,49 @@ class LocalEditor(AiderExecutor):
         summary = str(answer.get("summary", "")).strip()
         if not edits:
             return Result(argv, 0, (summary or "The local model made no edits.") + tokens, "", False, seconds)
-        skipped: list[str] = []
-        failed: set[str] = set()
-        before = file_texts(worktree, plan.files)
-        problems = apply_edits(edits, plan, worktree, skipped, failed)
-        problems += syntax_problems(worktree, before, failed)
-        for _ in range(EDIT_RETRIES if problems else 0):
-            # The model sees the files as its applied edits left them and sends the missing edits.
-            prompt = with_files(retry_prompt(problems) + "\n\n" + EDIT_RULES, replace(plan, files=sorted(failed)),
-                                worktree, "Here are those files as they are now.", references=False)
+        rounds = EditRounds(plan, worktree)
+        rounds.apply(edits)
+        timed_out = False
+        for _ in range(EDIT_RETRIES if rounds.problems else 0):
+            # Each request stands alone, so the retry carries the task and the edits that missed.
+            prompt = with_files(rounds.retry(plan.instructions) + "\n\n" + EDIT_RULES,
+                                replace(plan, files=rounds.files), worktree,
+                                "Here are those files as they are now.", references=False)
             try:
-                text, more_sent, more_received = self.ask(prompt)
+                text, more_sent, more_received = self.ask(prompt, deadline)
             except NightShiftError as error:
-                if "timed out" not in str(error).lower():
+                if not attempt_failure(error):
                     raise
+                timed_out = "timed out" in str(error).lower()
                 break
             sent, received = sent + more_sent, received + more_received
             answer = parse_answer(text)
             edits = answer.get("edits") if answer else None
             if not edits or not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
                 break
-            failed = set()
-            problems = apply_edits(edits, plan, worktree, skipped, failed)
-            problems += syntax_problems(worktree, before, failed)
-            if not problems:
+            rounds.apply(edits)
+            if not rounds.problems:
                 break
         seconds = time.monotonic() - started
         tokens = f"\nTokens: {sent} sent, {received} received."
-        if problems:
-            return Result(argv, 1, summary + tokens, problem_report(problems), False, seconds)
-        note = ("\n" + "\n".join(skipped)) if skipped else ""
+        if rounds.problems:
+            return Result(argv, 1, summary + tokens, problem_report(rounds.problems), timed_out, seconds)
+        note = ("\n" + "\n".join(rounds.skipped)) if rounds.skipped else ""
         return Result(argv, 0, summary + note + tokens, "", False, seconds)
+
+
+def attempt_failure(error: NightShiftError) -> bool:
+    """A local-model error that fails only this attempt: the attempt's time ran out, or the server
+    refused this one request (a prompt past the loaded context, an out-of-memory 500). A server
+    that's down, refuses the key or has no such model stops the night, as no attempt can succeed."""
+    message = str(error).lower()
+    return "timed out" in message or (error.kind == "inference" and "returned http" in message)
+
+
+def failure_text(error: NightShiftError) -> str:
+    if "timed out" in str(error).lower():
+        return "The local model didn't answer within the attempt's time."
+    return f"The local model's server refused this request: {error}"
 
 
 def local_executor(settings, runner) -> AiderExecutor:

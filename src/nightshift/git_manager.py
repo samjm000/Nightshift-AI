@@ -41,6 +41,12 @@ def github_repository(value: str) -> tuple[str, str]:
         raise NightShiftError("Enter a github.com HTTPS URL or owner/repository.", "configuration") from exc
 
 
+def shareable(name: str) -> bool:
+    """Whether a file may be shown to a model: never secrets, keys or other tools' private folders."""
+    return not any(part.startswith(".env") or part in {".git", ".ssh", ".aws", ".claude"}
+                   or part.endswith((".pem", ".key", ".p12")) for part in name.lower().split("/"))
+
+
 def safe_path(root: Path, name: str) -> Path:
     path = PurePosixPath(name)
     if (not name or name != path.as_posix() or path.is_absolute()
@@ -223,7 +229,10 @@ class Git:
     def files_under(self, path: Path, folder: str) -> list[str]:
         """Files in a folder of the worktree, tracked or new, leaving out what Git ignores."""
         output = self.run(path, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-                          f":(literal){folder}")
+                          f":(literal){folder}", output_limit=16_000_000)
+        if output and not output.endswith("\0"):
+            raise NightShiftError(f"The listing of {folder!r} is too long to move or delete as one folder.",
+                                  "protocol")
         return sorted({name for name in output.split("\0") if name and name.startswith(folder.rstrip("/") + "/")})
 
     def changed_paths(self, path: Path) -> set[str]:

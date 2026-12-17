@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 
 from ..config import ArchitectSettings
 from ..errors import NightShiftError
-from ..git_manager import safe_path
+from ..git_manager import safe_path, shareable
 from ..process import Result, Runner, adapter_failure, require_flags
 from ..providers.base import Plan
 from ..providers.antigravity import WORKSPACE_EXTENSIONS, AntigravityArchitect, settings_profile
@@ -85,7 +85,7 @@ def referenced_files(plan: Plan, worktree: Path) -> list[str]:
              *(item["from"] for item in plan.operations if item.get("action") != "delete")]
     found = []
     for name in dict.fromkeys(named):
-        if name in plan.files:
+        if name in plan.files or not shareable(name):
             continue
         try:
             if safe_path(worktree, name).is_file():
@@ -101,13 +101,13 @@ def with_files(prompt: str, plan: Plan, worktree: Path,
     """The prompt followed by the plan's files as they are now, for an editor that can patch
     files but not read them (Codex with its shell off)."""
     parts, budget = [], MAX_INLINE
-    references, room = [], MAX_REFERENCES
+    shown, room = [], MAX_REFERENCES
     for name in referenced_files(plan, worktree) if references else []:
         text = safe_path(worktree, name).read_text(encoding="utf-8", errors="replace")
         if len(text) > room:
             continue
         room -= len(text)
-        references.append(f"=== {name} (for reference only: read it, don't edit it) ===\n{text}")
+        shown.append(f"=== {name} (for reference only: read it, don't edit it) ===\n{text}")
     budget -= MAX_REFERENCES - room
     for name in plan.files:
         path = safe_path(worktree, name)
@@ -123,7 +123,7 @@ def with_files(prompt: str, plan: Plan, worktree: Path,
             continue
         budget -= len(text)
         parts.append(f"=== {name} ===\n{text}")
-    return prompt + "\n\n" + how + "\n\n" + "\n\n".join(parts + references)
+    return prompt + "\n\n" + how + "\n\n" + "\n\n".join(parts + shown)
 
 
 class ClaudeEditor(Executor):
@@ -362,7 +362,7 @@ def file_texts(worktree: Path, names) -> dict[str, str | None]:
     return found
 
 
-def syntax_problems(worktree: Path, before: dict[str, str | None], failed: set[str]) -> list[str]:
+def syntax_problems(worktree: Path, before: dict[str, str | None], failed: dict[str, list[str]]) -> list[str]:
     """Python files the edits left unparseable, where they parsed before (or are new): caught here in
     a second, rather than by the whole test suite, so the writer can fix them within the attempt.
     A file that didn't parse before isn't blamed on the edits."""
@@ -390,13 +390,63 @@ def syntax_problems(worktree: Path, before: dict[str, str | None], failed: set[s
             where = error.lineno or 0
             shown = "\n".join(f"{number:>5}: {lines[number - 1]}"
                               for number in range(max(1, where - 3), min(len(lines), where + 2) + 1))
-            failed.add(name)
-            problems.append(f"{name} no longer parses: {type(error).__name__}: {error.msg} (line {where}). "
-                            f"Lines around it now:\n{shown}")
+            problem = (f"{name} no longer parses: {type(error).__name__}: {error.msg} (line {where}). "
+                       f"Lines around it now:\n{shown}")
+            problems.append(problem)
+            failed.setdefault(name, []).append(problem)
         except ValueError as error:
-            failed.add(name)
-            problems.append(f"{name} no longer parses: {error}")
+            problem = f"{name} no longer parses: {error}"
+            problems.append(problem)
+            failed.setdefault(name, []).append(problem)
     return problems
+
+
+OUTSIDE = "(files outside the plan)"
+
+
+class EditRounds:
+    """What an editor's rounds of edits still owe, across its in-attempt retries. A file's problems
+    clear only when a later round edits that file without new ones, so an edit the model leaves out
+    of its retry isn't forgotten, and a retry is shown the edits that missed."""
+
+    def __init__(self, plan: Plan, worktree: Path):
+        self.plan, self.worktree = plan, worktree
+        self.before = file_texts(worktree, plan.files)
+        self.outstanding: dict[str, list[str]] = {}
+        self.missed: list[dict] = []
+        self.skipped: list[str] = []
+
+    def apply(self, edits: list[dict]) -> None:
+        failed: dict[str, list[str]] = {}
+        missed: list[dict] = []
+        problems = apply_edits(edits, self.plan, self.worktree, self.skipped, failed, missed)
+        syntax_problems(self.worktree, self.before, failed)
+        # Every edit named a file outside the plan: nothing applied, and the model should hear why.
+        self.outstanding.pop(OUTSIDE, None)
+        if outside := [item for item in problems if not any(item in found for found in failed.values())]:
+            failed[OUTSIDE] = outside
+        for name in {edit.get("path") for edit in edits} - failed.keys():
+            self.outstanding.pop(name, None)
+        for name, found in failed.items():
+            self.outstanding[name] = found
+        self.missed = [edit for edit in missed if edit.get("path") in self.outstanding]
+
+    @property
+    def problems(self) -> list[str]:
+        return [item for name in sorted(self.outstanding) for item in self.outstanding[name]]
+
+    def retry(self, instructions: str | None = None) -> str:
+        """The retry request: the task when the model has no memory of it, what still needs doing,
+        and the edits that missed, so the model knows what each problem refers to."""
+        lines = [f"The task:\n{instructions.strip()}\n"] if instructions else []
+        lines.append(retry_prompt(self.problems))
+        if self.missed:
+            lines.append("\nThe edits of yours that didn't apply:\n" + json.dumps(self.missed, indent=1)[:6000])
+        return "\n".join(lines)
+
+    @property
+    def files(self) -> list[str]:
+        return sorted(name for name in self.outstanding if name in self.plan.files)
 
 
 def problem_report(problems: list[str]) -> str:
@@ -405,7 +455,7 @@ def problem_report(problems: list[str]) -> str:
 
 
 def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str] | None = None,
-                failed: set[str] | None = None) -> list[str]:
+                failed: dict[str, list[str]] | None = None, missed: list[dict] | None = None) -> list[str]:
     """Apply search-and-replace edits to the plan's files. Returns the edits that couldn't be applied;
     the rest are written, so a plan with one stale search text loses that edit, not all of them, and
     the next plan builds on what was done. Edits to files outside the plan are left out (the caller
@@ -428,6 +478,11 @@ def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str
             applied.add(name)
             continue
         found = texts[name].count(search)
+        if (new.strip() and new != search and new in texts[name]
+                and ((found == 0 and new not in search) or (found == 1 and search in new))):
+            # Sent again on a retry after it already applied: applying it twice would duplicate it.
+            # (An insertion keeps its search text, which is then found only inside what it inserted.)
+            continue
         if found == 1:
             texts[name] = texts[name].replace(search, new, 1)
             applied.add(name)
@@ -437,11 +492,14 @@ def apply_edits(edits: list[dict], plan: Plan, worktree: Path, skipped: list[str
             texts[name] = loose
             applied.add(name)
             continue
+        problem = (f"Edit {number} to {name}: the search text appears {found} times, not once"
+                   + (" (copy more surrounding lines to make it unique)." if found else
+                      ": copy it exactly from the file as shown."))
+        problems.append(problem)
         if failed is not None:
-            failed.add(name)
-        problems.append(f"Edit {number} to {name}: the search text appears {found} times, not once"
-                        + (" (copy more surrounding lines to make it unique)." if found else
-                           ": copy it exactly from the file as shown."))
+            failed.setdefault(name, []).append(problem)
+        if missed is not None:
+            missed.append(edit)
     if not problems and not texts and skipped_edits:
         problems = list(skipped_edits)
     for name in sorted(applied):
@@ -489,21 +547,18 @@ class StructuredEditor(Executor):
         edits = answer.get("edits") if isinstance(answer, dict) else None
         if not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
             return Result(argv, 1, "", "The model returned no edits.", False, seconds)
-        skipped: list[str] = []
-        failed: set[str] = set()
-        before = file_texts(worktree, plan.files)
-        problems = apply_edits(edits, plan, worktree, skipped, failed)
-        problems += syntax_problems(worktree, before, failed)
+        rounds = EditRounds(plan, worktree)
+        rounds.apply(edits)
         retries = 0
-        while problems and retries < EDIT_RETRIES:
+        while rounds.problems and retries < EDIT_RETRIES:
             # Like a tool that says at once a patch didn't fit: the same session sees the files as
             # they are now and sends the missing edits, before the attempt is judged.
             retries += 1
             spent = self.last_tokens
             # A session remembers the instructions; without one they are sent again.
-            asked = retry_prompt(problems) if session is not None else (
-                takeover_prompt(plan, self.feedback, EDIT_FINISH) + "\n\n" + retry_prompt(problems))
-            retry = with_files(asked, replace(plan, files=sorted(failed)), worktree,
+            asked = rounds.retry() if session is not None else (
+                takeover_prompt(plan, self.feedback, EDIT_FINISH) + "\n\n" + rounds.retry())
+            retry = with_files(asked, replace(plan, files=rounds.files), worktree,
                                "Here are those files as they are now.", references=False)
             try:
                 answer = self.architect.complete(retry, EDIT_SCHEMA, session=session)
@@ -517,15 +572,13 @@ class StructuredEditor(Executor):
             edits = answer.get("edits") if isinstance(answer, dict) else None
             if not edits or not isinstance(edits, list) or not all(isinstance(edit, dict) for edit in edits):
                 break
-            failed = set()
-            problems = apply_edits(edits, plan, worktree, skipped, failed)
-            problems += syntax_problems(worktree, before, failed)
+            rounds.apply(edits)
         seconds = time.monotonic() - started
         if session is not None:
             remember_files(session, plan, worktree)
-        if problems:
-            return Result(argv, 1, "", problem_report(problems), False, seconds)
-        note = ("\n" + "\n".join(skipped)) if skipped else ""
+        if rounds.problems:
+            return Result(argv, 1, "", problem_report(rounds.problems), False, seconds)
+        note = ("\n" + "\n".join(rounds.skipped)) if rounds.skipped else ""
         return Result(argv, 0, str(answer.get("summary", "")) + note, "", False, seconds)
 
     def end_task(self, task_id: str) -> None:

@@ -16,7 +16,7 @@ from .executors.local import local_executor
 from .executors.architect import editor_for
 from .executors.base import Executor
 from .executors.mock import MockExecutor
-from .git_manager import Git, safe_path
+from .git_manager import Git, safe_path, shareable
 from .process import Result, Runner, redact
 from .providers.base import MAX_PLAN_FILES, Architect, ArchitectConnection, ArchitectRequest, Decision, Plan
 from .providers.contract import MAX_READ_ROUNDS
@@ -405,7 +405,8 @@ class Supervisor:
             takeover = attempt_number > local_limit
             # With rotation on, each written attempt that fails passes to the next architect that can
             # edit; otherwise the same one keeps the step and builds on what it learned.
-            written = (sum(item.get("by", "").startswith("architect:") for item in task.counted_attempts)
+            written = (sum(item.get("by", "").startswith("architect:") and not item.get("no_writer")
+                       for item in task.counted_attempts)
                        if self.config.execution.rotate_writers else 0)
             writer = self.takeover_by(task.architect, written) if takeover else None
             if takeover and writer is None and local_limit == 0:
@@ -472,7 +473,8 @@ class Supervisor:
                     raise NightShiftError(f"{skipped} None of tonight's architects can take over (only Claude "
                                           f"Code and Codex can edit files).", "attempt_limit")
                 takeover = True
-            used = sum(item.get("by", "").startswith("architect:") for item in task.counted_attempts)
+            used = sum(item.get("by", "").startswith("architect:") and not item.get("no_writer")
+                       for item in task.counted_attempts)
             if takeover and used >= takeovers:
                 raise NightShiftError(f"{skipped or ('Architects only.' if not local_limit else 'The local model used all its attempts.')} The architect has "
                                       f"already written {used} attempts on this step.", "attempt_limit")
@@ -495,11 +497,14 @@ class Supervisor:
             attempts.append(attempt)
             report.pop("requeued", None)
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
+            # The files as this attempt finds them: its own lines, and its operations', count from here.
+            attempt["start_tree"] = self.stage_step(root, scope, accepted_tree, accepted_paths)
             # Copies, moves and deletions are NightShift's to do, not the writer's: done exactly, first.
             operations_failed, writer_plan = None, plan
             if plan.operations:
                 touched, problems = apply_operations(root, plan.operations,
-                                                     lambda folder: self.git.files_under(root, folder), shareable)
+                                                     lambda folder: self.git.files_under(root, folder), shareable,
+                                                     done=operated)
                 if problems:
                     operations_failed = Result(["nightshift", "file operations"], 1, "",
                                                "No file operations were carried out:\n" + "\n".join(problems),
@@ -507,13 +512,13 @@ class Supervisor:
                 else:
                     scope |= touched
                     operated |= touched
-                    if kept := self.git.keep_tracked(root, touched):
-                        attempt["kept_where_ignored"] = kept
+                    if forced := self.git.keep_tracked(root, touched):
+                        attempt["kept_where_ignored"] = forced
                     attempt["operation_paths"] = sorted(touched)
                     attempt["scope"] = sorted(scope)
-                    base = self.line_base(report, attempt, accepted_tree)
                     attempt["operations_tree"] = self.stage_step(root, scope, accepted_tree, accepted_paths)
-                    attempt["operation_lines"] = self.lines_between(root, base, attempt["operations_tree"])
+                    attempt["operation_lines"] = self.lines_between(root, attempt["start_tree"],
+                                                                    attempt["operations_tree"])
                     writer_plan = replace(plan, instructions=plan.instructions.rstrip() + "\n\n"
                                           + describe_operations(plan.operations))
                 task = self.update(task, report=redact(report))
@@ -540,6 +545,8 @@ class Supervisor:
                     attempt["architect_tokens"] = editor.last_tokens
             else:
                 before_edit = self.plan_originals(root, plan, accepted_tree)
+                # One time limit for the local attempt, its editor's retries and repair pass included.
+                self.executor.deadline = monotonic() + self.config.executor.timeout_seconds
                 result = self.executor.implement(writer_plan, root)
                 # Small models write spaces into tab-indented files, which then don't parse.
                 if repaired := indentation.repair_files(root, before_edit):
@@ -623,11 +630,14 @@ class Supervisor:
                 if self.stage_step(root, scope, accepted_tree, accepted_paths) != tree:
                     raise NightShiftError("Validation changed the proposed files.", "permission")
                 passed = all(test.ok for test in tests)
+            self.executor.deadline = None
             attempt["outcome"] = "passed" if passed else "failed" if changed or not result.ok else "no_changes"
             attempt["finished_at"] = timestamp()
             if not passed and changed:
                 # What the failed attempt leaves in place for the next plan to build on.
                 attempt["standing"] = self.standing_changes(root, untouched, tree)
+                # And what it wrote itself, file by file, credited to its writer if the step keeps it.
+                attempt["own_lines"] = self.lines_by_file(root, self.line_base(report, attempt, accepted_tree), tree)
             if passed:
                 attempt["validated_tree"] = tree
             task = self.update(task, report=redact(report))
@@ -832,6 +842,7 @@ class Supervisor:
         if self.stage_step(root, scope, accepted_tree, accepted_paths) != tree:
             raise NightShiftError("Validated files changed before review.", "permission")
         attempt["lines"] = self.lines_changed(root, report, attempt, accepted_tree, tree)
+        self.credit_standing(report, attempt)
         report["diff_stat"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat")
         report["patch"] = self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", output_limit=32_000)
         patch = (self.git.run(root, "diff", "--cached", "--no-ext-diff", "--no-textconv",
@@ -905,6 +916,9 @@ class Supervisor:
         to nobody."""
         if attempt.get("operations_tree"):
             return attempt["operations_tree"]
+        if attempt.get("start_tree"):
+            # Earlier failed attempts' edits stand in it: they're credited to their own writers.
+            return attempt["start_tree"]
         for earlier in reversed(report["attempts"][:-1]):
             if earlier.get("step") != attempt.get("step") or earlier.get("run", 0) != attempt.get("run", 0):
                 continue
@@ -927,6 +941,43 @@ class Supervisor:
             if len(parts) >= 3:
                 changes.append(f"{parts[2]} (+{parts[0]} -{parts[1]})")
         return changes[:limit] + ([f"... and {len(changes) - limit} more"] if len(changes) > limit else [])
+
+    @staticmethod
+    def credit_standing(report: dict, attempt: dict) -> None:
+        """Credit the edits failed attempts left standing, which the attempt that passed built on, to
+        whoever wrote them: the attempts since the step's last kept work, for files no later attempt
+        dropped (a file left out of a plan is put back, so its edits don't stand)."""
+        same = [item for item in report["attempts"]
+                if item.get("step") == attempt.get("step") and item.get("run", 0) == attempt.get("run", 0)]
+        since = []
+        for item in reversed(same[:-1]):
+            if item.get("kept_tree"):
+                break
+            since.insert(0, item)
+        for index, earlier in enumerate(since):
+            if earlier.get("outcome") != "failed" or not earlier.get("own_lines"):
+                continue
+            later = [*since[index + 1:], attempt]
+            stood = set(earlier["own_lines"])
+            for item in later:
+                stood &= {*(item.get("scope") or item["plan"]["files"]), *item.get("operation_paths", [])}
+            if stood:
+                earlier["lines"] = {"added": sum(earlier["own_lines"][name][0] for name in stood),
+                                    "removed": sum(earlier["own_lines"][name][1] for name in stood)}
+                earlier["standing_kept"] = True
+
+    def lines_by_file(self, root: Path, base: str, tree: str) -> dict[str, list[int]]:
+        try:
+            numstat = self.git.run(root, "diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv",
+                                   base, tree)
+        except NightShiftError:
+            return {}
+        found = {}
+        for line in numstat.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+                found[parts[2]] = [int(parts[0]), int(parts[1])]
+        return found
 
     def lines_between(self, root: Path, base: str, tree: str) -> dict | None:
         try:
@@ -1294,7 +1345,3 @@ class Supervisor:
             feedback["standing_changes"] = attempt["standing"]
         return feedback
 
-
-def shareable(name: str) -> bool:
-    return not any(part.startswith(".env") or part in {".git", ".ssh", ".aws", ".claude"}
-                   or part.endswith((".pem", ".key", ".p12")) for part in name.lower().split("/"))

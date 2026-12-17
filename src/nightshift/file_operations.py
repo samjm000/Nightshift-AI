@@ -55,6 +55,8 @@ def expand(view: View, operation: dict) -> list[tuple[str, str, str]]:
     checked(view.root, source)
     if action != "delete":
         checked(view.root, target)
+        if source == target:
+            raise NightShiftError(f"{action} {source!r}: 'from' and 'to' are the same path.", "protocol")
     if view.is_file(source):
         files = [(action, source, target)]
     elif names := view.files_under(source):
@@ -72,7 +74,7 @@ def expand(view: View, operation: dict) -> list[tuple[str, str, str]]:
 
 
 def apply_operations(root: Path, operations: list[dict], list_files: Callable[[str], list[str]],
-                     allowed: Callable[[str], bool]) -> tuple[set[str], list[str]]:
+                     allowed: Callable[[str], bool], done: set[str] = frozenset()) -> tuple[set[str], list[str]]:
     """Carry out the operations in order, all or none. Returns the paths they changed and the problems
     found; nothing is touched unless there are none."""
     if len(operations) > MAX_OPERATIONS:
@@ -95,22 +97,30 @@ def apply_operations(root: Path, operations: list[dict], list_files: Callable[[s
     if problems:
         return set(), problems
     touched = set()
-    for action, source, target in work:
-        origin = root / source
-        if action in {"copy", "move"}:
-            destination = root / target
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(origin, destination)
-            touched.add(target)
-        if action in {"move", "delete"}:
-            origin.unlink()
-            touched.add(source)
-            # Folders left empty go too, as they would in Git, and so do folders left holding only
-            # Python's caches: one left behind would still import, as an empty namespace package.
-            parent = origin.parent
-            while parent != root and parent.is_dir() and only_caches(parent):
-                shutil.rmtree(parent)
-                parent = parent.parent
+    try:
+        for action, source, target in work:
+            origin = root / source
+            if action == "copy" and target in done and (root / target).is_file():
+                # Copied by an earlier attempt on the step, whose edits to the copy stand: a plan that
+                # repeats the copy keeps them rather than copying over them.
+                continue
+            if action in {"copy", "move"}:
+                destination = root / target
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(origin, destination)
+                touched.add(target)
+            if action in {"move", "delete"}:
+                origin.unlink()
+                touched.add(source)
+                # Folders left empty go too, as they would in Git, and so do folders left holding only
+                # Python's caches: one left behind would still import, as an empty namespace package.
+                parent = origin.parent
+                while parent != root and parent.is_dir() and only_caches(parent):
+                    shutil.rmtree(parent)
+                    parent = parent.parent
+    except OSError as error:
+        # The files done so far are outside the plan's scope, so the attempt undoes them.
+        return set(), [f"The file operations stopped part-way: {error}"]
     return touched, []
 
 

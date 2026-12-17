@@ -1329,6 +1329,43 @@ class Workspace(unittest.TestCase):
         self.assertEqual(first["repair"]["tests"], [])
         self.assertEqual(len(check_runs(first)), 1)
 
+    def test_edits_failed_attempts_left_standing_are_credited_to_their_writers(self):
+        attempts = [
+            {"step": 1, "outcome": "failed", "by": "local", "plan": {"files": ["a.py", "b.py"]},
+             "own_lines": {"a.py": [40, 2], "b.py": [5, 0]}},
+            {"step": 1, "outcome": "failed", "by": "local", "plan": {"files": ["a.py"]},
+             "own_lines": {"a.py": [3, 1]}},
+            {"step": 1, "outcome": "passed", "by": "architect:codex", "plan": {"files": ["a.py"]}},
+        ]
+        report = {"attempts": attempts}
+        Supervisor.credit_standing(report, attempts[-1])
+        # b.py was dropped by a later plan, so it was put back: its lines didn't stand.
+        self.assertEqual(attempts[0]["lines"], {"added": 40, "removed": 2})
+        self.assertEqual(attempts[1]["lines"], {"added": 3, "removed": 1})
+        self.assertTrue(attempts[0]["standing_kept"])
+        from nightshift.experiments import _accepted_lines
+        attempts[-1]["lines"] = {"added": 10, "removed": 0}
+        self.assertEqual(_accepted_lines(attempts), (46, 10))
+
+    def test_a_passing_attempt_is_credited_only_with_its_own_lines(self):
+        class Wrong(MockExecutor):
+            calls = 0
+
+            def implement(self, plan, worktree):
+                Wrong.calls += 1
+                text = "Demo task\n" if Wrong.calls > 2 else "Not yet\none\ntwo\nthree\n"
+                (worktree / plan.files[0]).write_text(text, encoding="utf-8")
+                return Result(["mock"], 0, "Wrote it", "", False, 0)
+
+        self.add()
+        task = self.run_one(executor=Wrong())
+        self.assertEqual(task.status, State.COMPLETED, task.report.get("error"))
+        first, last = task.report["attempts"][0], task.report["attempts"][-1]
+        self.assertEqual(first["outcome"], "failed")
+        self.assertEqual(first["lines"], {"added": 4, "removed": 0})
+        # The passing attempt replaced the four standing lines with one: that's all it wrote.
+        self.assertEqual(last["lines"], {"added": 1, "removed": 4})
+
     def test_files_past_the_reading_allowance_are_marked_to_ask_again(self):
         from nightshift import supervisor
         root = Path(tempfile.mkdtemp())
