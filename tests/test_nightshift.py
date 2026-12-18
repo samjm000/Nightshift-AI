@@ -960,6 +960,7 @@ class Workspace(unittest.TestCase):
         self.assertNotIn("resizes", task.report)
         self.assertTrue(all(step.get("completed_at") for step in task.report["steps"]))
 
+    @patch("nightshift.supervisor.SAME_PLAN_RETRY", False)
     def test_architect_resizes_a_step_after_two_failed_attempts(self):
         seen = []
 
@@ -1186,6 +1187,7 @@ class Workspace(unittest.TestCase):
         self.assertIn("No module named 'pathology.extraction.model_handler'",
                       takeover_prompt(Plan("s", "i", ["a.py"]), feedback))
 
+    @patch("nightshift.supervisor.SAME_PLAN_RETRY", False)
     def test_the_next_plan_hears_what_a_failed_attempt_left_in_place(self):
         seen = []
 
@@ -1225,6 +1227,7 @@ class Workspace(unittest.TestCase):
         supervisor.plan(decision, self.repo, Plan("edit", "Edit it.", ["README.md"]), base)
         self.assertNotEqual((self.repo / "README.md").read_text(), "edited by a failed attempt\n")
 
+    @patch("nightshift.supervisor.SAME_PLAN_RETRY", False)
     def test_a_plan_of_file_operations_alone_runs_with_earlier_edits_standing(self):
         class Wrong(MockExecutor):
             calls = 0
@@ -1636,6 +1639,58 @@ class Workspace(unittest.TestCase):
         self.assertEqual(assumption_lines(task), ["- Step 5: Charge on every 2nd attack.",
                                                   "- Step 2 of the brief is optional."])
 
+    def test_a_failed_local_go_gets_the_same_plan_again_without_an_architect_call(self):
+        plans = []
+
+        class Counting(MockArchitect):
+            def decide(self, request):
+                if request.feedback.get("outcome") != "passed":
+                    plans.append(request.attempt)
+                return super().decide(request)
+
+        class SecondGo(MockExecutor):
+            calls = 0
+
+            def implement(self, plan, worktree):
+                SecondGo.calls += 1
+                text = "Demo task\n" if "didn't pass" in plan.instructions else "Not yet\n"
+                (worktree / plan.files[0]).write_text(text, encoding="utf-8")
+                return Result(["mock"], 0, "Wrote it", "", False, 1.0)
+
+        self.add()
+        task = self.run_one(architect=Counting(), executor=SecondGo())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(len(plans), 1)
+        second = task.report["attempts"][1]
+        self.assertEqual(second["planned_by"], "same_plan")
+        self.assertIn("didn't pass", second["plan"]["instructions"])
+        record = Supervisor.track_record(task)
+        self.assertEqual((record["plans"], record["passed_first_go"], record["passed_on_second_go"]), (1, 0, 1))
+
+    def test_a_review_s_plan_for_what_is_left_is_carried_out_without_asking_again(self):
+        from nightshift.providers.base import Plan as P
+        asked = []
+
+        class Increment(MockArchitect):
+            reviews = 0
+
+            def decide(self, request):
+                asked.append(request.feedback.get("outcome"))
+                if request.feedback.get("outcome") == "passed":
+                    Increment.reviews += 1
+                    if Increment.reviews == 1:
+                        return Decision("implement", "Half done.", P("Rest", "Demo task", ["second.txt"]))
+                    return Decision("completed", "Done.")
+                return super().decide(request)
+
+        self.add()
+        task = self.run_one(architect=Increment())
+        self.assertEqual(task.status, State.COMPLETED)
+        # Plan, review (unfinished, with a plan), review: no second planning call.
+        self.assertEqual(asked, [None, "passed", "passed"])
+        self.assertEqual(task.report["attempts"][1]["planned_by"], "review")
+        self.assertEqual(task.report["attempts"][1]["plan"]["files"], ["second.txt"])
+
     def test_a_review_that_blocks_is_asked_once_more_for_its_judgement(self):
         seen = []
 
@@ -2022,6 +2077,7 @@ class Workspace(unittest.TestCase):
               patch.object(runner, "run", return_value=error)):
             self.assertFalse(editor.implement(Plan("Fix", "Fix", ["a.py"]), Path(directory)).ok)
 
+    @patch("nightshift.supervisor.SAME_PLAN_RETRY", False)
     def test_repair_receives_failure_and_can_complete(self):
         class RepairingArchitect(MockArchitect):
             def decide(self, request):

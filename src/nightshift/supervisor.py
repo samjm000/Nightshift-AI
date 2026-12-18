@@ -48,15 +48,36 @@ READ_BUDGET = 240_000
 # their errors, before the architect is asked to plan again: each new plan and review costs the
 # architect far more than another pass costs the local model.
 LOCAL_REPAIRS = 1
+# A local writer whose first go at a plan fails gets one more go at the same plan before the
+# architect plans again.
+SAME_PLAN_RETRY = True
+RETRY_NOTE = ("Your last go at these instructions didn't pass; its edits are still in the files, which "
+              "you see as they are now. Finish the instructions and fix what went wrong:\n")
+
+
+def retry_notes(feedback: dict) -> str:
+    """What went wrong with a failed attempt, for its writer's second go at the same plan."""
+    parts = []
+    executor = feedback.get("executor") or {}
+    if executor.get("returncode"):
+        parts.append((executor.get("stderr") or executor.get("stdout") or "").strip()[-1500:])
+    for test in feedback.get("tests", []):
+        if test.get("returncode"):
+            errors = test.get("errors") or [(test.get("stdout", "") + "\n" + test.get("stderr", "")).strip()[-1500:]]
+            parts.append("\n".join(errors)[-2500:])
+    return "\n".join(part for part in parts if part)
+
+
 REPAIR_NOTE = ("Your change above was applied, but the checks then failed. Fix the files so the checks "
                "pass, keeping to the instructions above. The errors:\n")
 NOT_SENT = "(not sent:"
 
 
 def session_key(task: Task) -> str:
-    """Architect sessions last one checklist step: each step starts with the full briefing, and
-    its history is only about that step."""
-    return f"{task.id}:step{task.next_step or 0}"
+    """One architect session per task, across its checklist steps: a new step is a short message in
+    a session that already knows the task, not a full briefing (written to the cache afresh) each
+    time. A session that has run long starts over with the full briefing (see MAX_TURNS)."""
+    return task.id
 
 
 class Supervisor:
@@ -430,7 +451,13 @@ class Supervisor:
                 feedback = {**feedback, "step_progress": self.step_progress(task)}
             request = self.request(task, root, number, previous_plan, {**feedback, "takeover": takeover}
                                    if takeover else feedback, can_split=can_split, can_resplit=can_resplit)
-            task, decision = self.ask_architect(task, request)
+            ready, ready_kind = (None, "") if takeover else self.ready_decision(task, previous_plan, feedback)
+            if ready is not None:
+                # Already planned: by a review that found the passing change unfinished, or the last
+                # plan again for a local writer whose first go at it failed. No architect call.
+                decision = ready
+            else:
+                task, decision = self.ask_architect(task, request)
             if decision.status == "blocked" or (decision.status == "failed" and not previous):
                 # Nobody can answer overnight: once more, asking for a best guess unless a guess can't help.
                 # Giving up before anything was tried gets the same second chance.
@@ -494,6 +521,9 @@ class Supervisor:
                 attempt["scope"] = sorted(scope)
             if skipped:
                 attempt["skipped_local"] = skipped
+            if ready is not None and not skipped:
+                attempt["planned_by"] = ready_kind
+            attempt["plan_kb"] = self.plan_kb(root, plan)
             attempts.append(attempt)
             report.pop("requeued", None)
             task = self.update(task, State.IMPLEMENTING, attempts=number, report=redact(report))
@@ -669,6 +699,42 @@ class Supervisor:
             except (OSError, UnicodeError):
                 continue
         return found
+
+    @staticmethod
+    def plan_kb(root: Path, plan: Plan) -> int:
+        """How much file text a plan hands its writer, as the files stand before it."""
+        size = 0
+        for name in plan.files:
+            try:
+                path = safe_path(root, name)
+                size += path.stat().st_size if path.is_file() else 0
+            except (NightShiftError, OSError):
+                continue
+        return round(size / 1024)
+
+    def ready_decision(self, task: Task, previous_plan: Plan | None, feedback: dict) -> tuple[Decision | None, str]:
+        """A plan for the next local attempt that needs no architect call, or None.
+
+        A review that found a passing change unfinished already planned what's left: that plan is
+        the next one. And a local writer whose first go at a plan failed its checks (not one that ran
+        out of time, which says the plan is too big) gets a second go at the same plan, with what went
+        wrong, before the architect plans again: the architect's planning is the expensive part."""
+        previous = task.step_attempts
+        if not previous or previous_plan is None:
+            return None, ""
+        last = previous[-1]
+        if last.get("outcome") == "incomplete" and (ahead := last.get("next_plan")):
+            return Decision("implement", last.get("review", ""), Plan(**ahead)), "review"
+        executor = last.get("executor") or {}
+        if (SAME_PLAN_RETRY and last.get("by") == "local" and last.get("outcome") == "failed"
+                and not last.get("planned_by")
+                and not executor.get("timed_out") and not last.get("no_writer") and previous_plan.files):
+            notes = retry_notes(feedback)
+            if notes:
+                return Decision("implement", "The same plan again, with what went wrong.", replace(
+                    previous_plan, operations=[],
+                    instructions=previous_plan.instructions.rstrip() + "\n\n" + RETRY_NOTE + notes)), "same_plan"
+        return None, ""
 
     def originals(self, root: Path, plan: Plan, accepted_tree: str) -> dict[str, str]:
         """The plan's files as they were before this step's attempts, where those attempts changed
@@ -864,6 +930,9 @@ class Supervisor:
             **self.feedback(attempt), "patch": redact(patch),
             **({"step_progress": self.step_progress(task)} if can_resplit else {}),
         }, can_resplit=can_resplit)
+        # A review has the patch, and reads whole files when it needs them: the files' openings,
+        # which planning uses to find its way around, would only add to what it is sent.
+        request = replace(request, excerpts={})
         task, review = self.ask_architect(task, request)
         if review.status == "blocked":
             # As with a plan, once more for a best judgement: a review that can't confirm everything
@@ -893,6 +962,10 @@ class Supervisor:
             latest = report["attempts"][-1]
             latest.pop("validated_tree")
             latest.update(outcome="incomplete", review=review.summary, kept_tree=tree)
+            if review.status == "implement" and review.plan and review.plan.instructions.strip() \
+                    and (review.plan.files or review.plan.operations):
+                # The review planned what's left: the next attempt carries it out without asking again.
+                latest["next_plan"] = asdict(review.plan)
             return self.update(task, State.PLANNING, report=redact(report))
         if review.status != "completed" and not resized:
             raise self.decision_error(review, "Architect declined validation results.")
@@ -1314,7 +1387,7 @@ class Supervisor:
                   if command]
         return ArchitectRequest(redact(description), number, tracked[:600], redact(excerpts),
                                 previous, redact(feedback), step=step, brief=redact(brief), images=images,
-                                local_model=self.local_model(root, tracked), can_split=can_split,
+                                local_model=self.local_model(root, tracked, task), can_split=can_split,
                                 can_resplit=can_resplit,
                                 session=session_key(task), checks=redact(checks))
 
@@ -1356,8 +1429,9 @@ class Supervisor:
             budget -= min(len(data), limit)
         return found
 
-    def local_model(self, root: Path, tracked: list[str]) -> dict:
-        """What the local model can hold, for plans that fit it: the limit and the larger files."""
+    def local_model(self, root: Path, tracked: list[str], task: Task | None = None) -> dict:
+        """What the local model can hold, for plans that fit it: the limit and the larger files; and
+        how its plans have gone on this task so far, for steps sized to what it manages."""
         limit = self.executor.plan_limit_bytes()
         if not limit:
             return {}
@@ -1372,7 +1446,29 @@ class Supervisor:
                  "larger_files_kb": larger}
         if styles := indentation.by_extension(root, tracked):
             model["indentation"] = styles
+        if task is not None and (record := self.track_record(task)):
+            model["track_record"] = record
         return model
+
+    @staticmethod
+    def track_record(task: Task, recent: int = 12) -> dict:
+        """The local writer's plans on this task: how many passed their checks on its first go, and
+        the latest plans' sizes and outcomes."""
+        local = [item for item in task.report.get("attempts", [])
+                 if item.get("by") == "local" and not item.get("no_writer") and item.get("outcome")]
+        firsts = [item for item in local if item.get("planned_by") != "same_plan"]
+        if not firsts:
+            return {}
+        passing = {"passed", "incomplete"}
+        return {
+            "plans": len(firsts),
+            "passed_first_go": sum(item["outcome"] in passing for item in firsts),
+            "passed_on_second_go": sum(item["outcome"] in passing for item in local
+                                       if item.get("planned_by") == "same_plan"),
+            "timed_out": sum(bool((item.get("executor") or {}).get("timed_out")) for item in local),
+            "latest": [{"step": item.get("step"), "files": len(item["plan"]["files"]),
+                        "kb": item.get("plan_kb"), "outcome": item["outcome"]} for item in local[-recent:]],
+        }
 
     @staticmethod
     def feedback(attempt: dict) -> dict:

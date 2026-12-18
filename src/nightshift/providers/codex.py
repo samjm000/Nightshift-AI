@@ -7,7 +7,7 @@ from ..errors import NightShiftError
 from ..process import Runner, adapter_failure, require_flags
 from .base import Architect, ArchitectRequest, Decision
 from .codex_sessions import CodexSessions, Session, thread_id, this_turn
-from .contract import SCHEMA, build_prompt, continue_prompt, parse_decision, request_fields
+from .contract import SCHEMA, build_prompt, continue_prompt, parse_decision, request_fields, remembered
 from .codex_settings import environment as codex_environment, settings_info
 
 FLAGS = ["--json", "--sandbox", "--ephemeral", "--ignore-user-config", "--ignore-rules",
@@ -51,7 +51,7 @@ class CodexArchitect(Architect):
         if session := self.sessions.get(key):
             try:
                 output = self.complete(continue_prompt(session.sent, request), SCHEMA, (), session=session)
-                session.sent = request_fields(request)
+                session.sent = remembered(session.sent, request)
                 return output
             except NightShiftError as error:
                 self.sessions.end(key)

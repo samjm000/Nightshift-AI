@@ -98,7 +98,8 @@ def changes(sent: dict, data: dict) -> dict:
         if value == before:
             continue
         if key in {"excerpts", "files_read"} and isinstance(value, dict) and isinstance(before, dict):
-            delta[key] = {name: text for name, text in value.items() if before.get(name) != text}
+            if fresh := {name: text for name, text in value.items() if before.get(name) != text}:
+                delta[key] = fresh
         elif key == "ledger" and isinstance(value, str) and isinstance(before, str) and before \
                 and value.startswith(before):
             delta["ledger_added"] = value[len(before):]
