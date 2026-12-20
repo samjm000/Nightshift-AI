@@ -478,8 +478,8 @@ class Supervisor:
             if decision.status == "completed" and task.next_step is not None and not self.git.changed_paths(root):
                 # The architect found this step already done by the code as it is: nothing to change.
                 return self.skip_step(task, root, decision)
-            task, plan = self.planned(task, request, decision, can_split, root, previous_plan,
-                                      accepted_tree, kept_files | operated)
+            task, plan, planned_by = self.planned(task, request, decision, can_split, root, previous_plan,
+                                                  accepted_tree, kept_files | operated, planned_by=ready_kind)
             too_large = "" if takeover else self.executor.too_large(plan, root)
             if too_large:
                 # One more plan, told it didn't fit, before the architect writes it instead.
@@ -488,8 +488,8 @@ class Supervisor:
                 }))
                 task = self.record_assumptions(task, decision)
                 task = self.take_steps(task, decision, can_split)
-                task, plan = self.planned(task, request, decision, can_split, root, previous_plan,
-                                          accepted_tree, kept_files | operated)
+                task, plan, planned_by = self.planned(task, request, decision, can_split, root, previous_plan,
+                                                      accepted_tree, kept_files | operated)
                 too_large = self.executor.too_large(plan, root)
             skipped = too_large or ("The local model changed nothing or ran out of time in its last two "
                                     "attempts." if idle >= 2 and not takeover else "")
@@ -521,8 +521,8 @@ class Supervisor:
                 attempt["scope"] = sorted(scope)
             if skipped:
                 attempt["skipped_local"] = skipped
-            if ready is not None and not skipped:
-                attempt["planned_by"] = ready_kind
+            if planned_by:
+                attempt["planned_by"] = planned_by
             attempt["plan_kb"] = self.plan_kb(root, plan)
             attempts.append(attempt)
             report.pop("requeued", None)
@@ -723,12 +723,11 @@ class Supervisor:
         if not previous or previous_plan is None:
             return None, ""
         last = previous[-1]
-        if last.get("outcome") == "incomplete" and (ahead := last.get("next_plan")):
+        if last.get("outcome") == "incomplete" and last.get("kept_tree") and (ahead := last.get("next_plan")):
             return Decision("implement", last.get("review", ""), Plan(**ahead)), "review"
-        executor = last.get("executor") or {}
         if (SAME_PLAN_RETRY and last.get("by") == "local" and last.get("outcome") == "failed"
-                and not last.get("planned_by")
-                and not executor.get("timed_out") and not last.get("no_writer") and previous_plan.files):
+                and last.get("planned_by") != "same_plan" and not self.writer_timed_out(last)
+                and not last.get("no_writer") and previous_plan.files):
             notes = retry_notes(feedback)
             if notes:
                 return Decision("implement", "The same plan again, with what went wrong.", replace(
@@ -930,9 +929,6 @@ class Supervisor:
             **self.feedback(attempt), "patch": redact(patch),
             **({"step_progress": self.step_progress(task)} if can_resplit else {}),
         }, can_resplit=can_resplit)
-        # A review has the patch, and reads whole files when it needs them: the files' openings,
-        # which planning uses to find its way around, would only add to what it is sent.
-        request = replace(request, excerpts={})
         task, review = self.ask_architect(task, request)
         if review.status == "blocked":
             # As with a plan, once more for a best judgement: a review that can't confirm everything
@@ -1303,11 +1299,11 @@ class Supervisor:
 
     def planned(self, task: Task, request: ArchitectRequest, decision: Decision, can_split: bool,
                 root: Path, previous: Plan | None, accepted_tree: str,
-                kept: set[str] = frozenset()) -> tuple[Task, Plan]:
+                kept: set[str] = frozenset(), *, planned_by: str = "") -> tuple[Task, Plan, str]:
         """The decision's plan, checked. A plan that breaks the rules (no instructions, no files or
         too many) goes back to the architect once, told why, before the task fails."""
         try:
-            return task, self.plan(decision, root, previous, accepted_tree, kept)
+            return task, self.plan(decision, root, previous, accepted_tree, kept), planned_by
         except NightShiftError as exc:
             if exc.kind != "protocol":
                 raise
@@ -1316,7 +1312,7 @@ class Supervisor:
             }))
             task = self.record_assumptions(task, decision)
             task = self.take_steps(task, decision, can_split)
-            return task, self.plan(decision, root, previous, accepted_tree, kept)
+            return task, self.plan(decision, root, previous, accepted_tree, kept), ""
 
     def plan(self, decision: Decision, root: Path, previous: Plan | None, accepted_tree: str,
              kept: set[str] = frozenset()) -> Plan:
@@ -1451,6 +1447,12 @@ class Supervisor:
         return model
 
     @staticmethod
+    def writer_timed_out(attempt: dict) -> bool:
+        executor = attempt.get("executor") or {}
+        repair = (attempt.get("repair") or {}).get("executor") or {}
+        return bool(executor.get("timed_out") or repair.get("timed_out"))
+
+    @staticmethod
     def track_record(task: Task, recent: int = 12) -> dict:
         """The local writer's plans on this task: how many passed their checks on its first go, and
         the latest plans' sizes and outcomes."""
@@ -1465,7 +1467,7 @@ class Supervisor:
             "passed_first_go": sum(item["outcome"] in passing for item in firsts),
             "passed_on_second_go": sum(item["outcome"] in passing for item in local
                                        if item.get("planned_by") == "same_plan"),
-            "timed_out": sum(bool((item.get("executor") or {}).get("timed_out")) for item in local),
+            "timed_out": sum(Supervisor.writer_timed_out(item) for item in local),
             "latest": [{"step": item.get("step"), "files": len(item["plan"]["files"]),
                         "kb": item.get("plan_kb"), "outcome": item["outcome"]} for item in local[-recent:]],
         }

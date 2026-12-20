@@ -1691,6 +1691,67 @@ class Workspace(unittest.TestCase):
         self.assertEqual(task.report["attempts"][1]["planned_by"], "review")
         self.assertEqual(task.report["attempts"][1]["plan"]["files"], ["second.txt"])
 
+    def test_a_review_plan_can_be_retried_after_the_writer_fails(self):
+        asked = []
+
+        class Increment(MockArchitect):
+            def decide(self, request):
+                asked.append(request.feedback.get("outcome"))
+                if request.feedback.get("outcome") == "passed" and request.attempt == 1:
+                    return Decision("implement", "Half done.", Plan("Rest", "Demo task", ["second.txt"]))
+                return super().decide(request)
+
+        class SecondGo(MockExecutor):
+            def implement(self, plan, worktree):
+                if plan.files == ["second.txt"] and "Could not finish" not in plan.instructions:
+                    return Result(["mock"], 1, "", "Could not finish", False, 0)
+                return super().implement(plan, worktree)
+
+        self.add()
+        task = self.run_one(architect=Increment(), executor=SecondGo())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertEqual(asked, [None, "passed", "passed"])
+        self.assertEqual([item.get("planned_by") for item in task.report["attempts"]],
+                         [None, "review", "same_plan"])
+
+    def test_a_writer_timeout_during_repair_goes_back_to_the_architect(self):
+        class SlowRepair(MockExecutor):
+            calls = 0
+
+            def implement(self, plan, worktree):
+                self.calls += 1
+                if self.calls == 1:
+                    (worktree / plan.files[0]).write_text("Not yet\n", encoding="utf-8")
+                    return Result(["mock"], 0, "Wrote it", "", False, 1)
+                if self.calls == 2:
+                    return Result(["mock"], 1, "", "Repair timed out", True, 1)
+                return super().implement(plan, worktree)
+
+        self.add()
+        task = self.run_one(executor=SlowRepair())
+        self.assertEqual(task.status, State.COMPLETED)
+        self.assertNotIn("planned_by", task.report["attempts"][1])
+        self.assertEqual(len(task.report["architect_calls"]), 3)
+        self.assertEqual(Supervisor.track_record(task)["timed_out"], 1)
+
+    def test_replanning_an_invalid_review_plan_records_the_actual_source(self):
+        class Increment(MockArchitect):
+            def decide(self, request):
+                outcome = request.feedback.get("outcome")
+                if outcome == "passed" and request.attempt == 1:
+                    return Decision("implement", "Half done.", Plan("Rest", "Demo task", ["../outside.txt"]))
+                if outcome == "invalid_plan":
+                    return Decision("implement", "Fixed path.", Plan("Rest", "Demo task", ["second.txt"]))
+                return super().decide(request)
+
+        self.add()
+        task = self.run_one(architect=Increment())
+        self.assertEqual(task.status, State.COMPLETED)
+        second = task.report["attempts"][1]
+        self.assertEqual(second["plan"]["files"], ["second.txt"])
+        self.assertNotIn("planned_by", second)
+        self.assertEqual(len(task.report["architect_calls"]), 4)
+
     def test_a_review_that_blocks_is_asked_once_more_for_its_judgement(self):
         seen = []
 

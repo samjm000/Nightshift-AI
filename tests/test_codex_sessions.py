@@ -87,7 +87,8 @@ class Sessions(unittest.TestCase):
     def test_a_session_that_cannot_resume_is_replaced_with_the_full_briefing(self):
         adapter = CodexArchitect(ArchitectSettings("codex", executable="codex"), self.runner)
         adapter.checked = True
-        request = ArchitectRequest("Write a greeting", 1, [], {}, session="task1")
+        request = ArchitectRequest("Write a greeting", 1, ["a.py"], {"a.py": "old excerpt"}, session="task1")
+        review = replace(request, step=1, excerpts={"a.py": "current excerpt"}, feedback={"outcome": "passed"})
 
         def flaky(argv, cwd, timeout, **kwargs):
             if "resume" in argv:
@@ -96,11 +97,13 @@ class Sessions(unittest.TestCase):
             return self.respond(argv, cwd, timeout, **kwargs)
         with patch.object(self.runner, "run", side_effect=flaky):
             adapter.decide(request)
-            decision = adapter.decide(replace(request, attempt=2))
+            decision = adapter.decide(review)
         self.assertEqual(decision.plan.files, ["hello.txt"])
         self.assertIn("resume", self.calls[1][0])
+        self.assertNotIn("current excerpt", self.calls[1][1])
         self.assertNotIn("resume", self.calls[2][0])
         self.assertIn("You are the architect", self.calls[2][1])
+        self.assertIn("current excerpt", self.calls[2][1])
 
     def test_the_editing_session_resends_only_changed_files(self):
         worktree = Path(tempfile.mkdtemp())

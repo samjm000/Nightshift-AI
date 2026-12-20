@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -7,7 +8,7 @@ from ..errors import NightShiftError
 from ..process import Runner, adapter_failure, require_flags
 from .base import Architect, ArchitectRequest, Decision
 from .codex_sessions import CodexSessions, Session, thread_id, this_turn
-from .contract import SCHEMA, build_prompt, continue_prompt, parse_decision, request_fields, remembered
+from .contract import SCHEMA, build_prompt, continue_prompt, parse_decision, remembered, request_fields
 from .codex_settings import environment as codex_environment, settings_info
 
 FLAGS = ["--json", "--sandbox", "--ephemeral", "--ignore-user-config", "--ignore-rules",
@@ -49,9 +50,14 @@ class CodexArchitect(Architect):
         key = request.session
         spent = None
         if session := self.sessions.get(key):
+            # A resumed review has the patch and the session's planning excerpts. A fresh
+            # session below gets the full briefing, including the excerpts.
+            followup = request
+            if request.feedback.get("outcome") == "passed":
+                followup = replace(request, excerpts={})
             try:
-                output = self.complete(continue_prompt(session.sent, request), SCHEMA, (), session=session)
-                session.sent = remembered(session.sent, request)
+                output = self.complete(continue_prompt(session.sent, followup), SCHEMA, (), session=session)
+                session.sent = remembered(session.sent, followup)
                 return output
             except NightShiftError as error:
                 self.sessions.end(key)
